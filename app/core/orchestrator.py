@@ -18,7 +18,7 @@ from app.core import matching, ranking, writer
 from app.core.executors import api_anything, cache, hermes, page_images
 from app.core.executors.base import Blocked, TaskSpec, Unavailable
 from app.core.lang import country_name
-from app.core.regions import CURRENCY_REGION, EUROZONE, pick_providers, shopping_region
+from app.core.regions import CURRENCY_REGION, EUROZONE, pick_providers, shopping_region, store_currency
 from app.core.schemas import DiscoverResult, Intent, result_model
 from app.db import repo
 from app.db.postgrest import db, eq, gte
@@ -134,7 +134,8 @@ class SearchRun:
         return bool(row and row["status"] == "cancelled")
 
     def _spec(self, task_type: str, provider: dict, **kw) -> TaskSpec:
-        return TaskSpec(task_type=task_type, provider=provider, country=self.country, currency=self.currency,
+        return TaskSpec(task_type=task_type, provider=provider, country=self.country,
+                        currency=store_currency(provider) or self.currency,
                         session_key=f"{self.search_id}:{provider['id']}",
                         context={"budget_max": self.intent.budget_max}, **kw)
 
@@ -302,45 +303,58 @@ class SearchRun:
 
     # ---- photos: every top product should end with a gallery (up to 12 images merged across its offers)
     async def fill_images(self, product_ids: list[str] | None = None) -> None:
-        """For the top `images_fill_top` ranked products with < 3 images: read the images of their offer pages
-        directly (no agent, 0 tokens). Only when that finds nothing and the product has fewer than
+        """Every ranked product with < 3 images (up to `images_direct_max`) gets its offer pages read directly
+        (no agent, 0 tokens; concurrency capped by `images_direct_concurrency`). A product whose own offers give
+        nothing is tried on the other offers of the same product (e.g. the same item at another store). Only for
+        the top `images_fill_top` products, and only when that finds nothing and the product has fewer than
         `images_hermes_below` images, an images task goes to the agent (Hermes, ~50k tokens), a few at a time."""
         s = self.settings
         try:
             ranked = await self.write_results()
             ids = [r.product["id"] for r in ranked] or list(product_ids or [])
-            products, offers = await repo.products_with_offers(ids[: s.images_fill_top])
+            ids = ids[: max(s.images_direct_max, s.images_fill_top)]
+            products, offers = await repo.products_with_offers(ids)
         except Exception:
             log.exception("image fill: loading products failed")
             return
         by_id = {p["id"]: p for p in products}
         best = {r.product["id"]: (r.best_offer or {}).get("id") for r in ranked}
-        need = [by_id[i] for i in ids[: s.images_fill_top]
+        top = set(ids[: s.images_fill_top])
+        need = [by_id[i] for i in ids
                 if i in by_id and i not in self._images_planned
                 and len(by_id[i].get("images") or []) < cache.MIN_IMAGES]
         if not need:
             return
         hermes_sem = asyncio.Semaphore(max(1, s.images_hermes_concurrency))
+        fetch_sem = asyncio.Semaphore(max(1, s.images_direct_concurrency))
+
+        async def fetch(o: dict) -> list[str]:
+            async with fetch_sem:
+                return await page_images.fetch_images(o["url"], country=self.country,
+                                                      session_key=f"{self.search_id}:{o['provider_id']}")
 
         async def one(product: dict) -> None:
             self._images_planned.add(product["id"])
             prod_offers = sorted(offers.get(product["id"], []), key=lambda o: o.get("id") != best.get(product["id"]))
             prod_offers = [o for o in prod_offers if o.get("url") and o.get("provider_id") in self.providers_by_id]
-            found: list[str] = []
             if page_images.enabled():
-                pages = await asyncio.gather(*(
-                    page_images.fetch_images(o["url"], country=self.country,
-                                             session_key=f"{self.search_id}:{o['provider_id']}")
-                    for o in prod_offers[:3]), return_exceptions=True)
-                for imgs in pages:
-                    if isinstance(imgs, list):
-                        found += imgs
+                found: list[str] = []
+                for chunk in (prod_offers[:3], prod_offers[3:6]):  # then the product's remaining offers
+                    pages = await asyncio.gather(*(fetch(o) for o in chunk), return_exceptions=True)
+                    for imgs in pages:
+                        if isinstance(imgs, list):
+                            found += imgs
+                    if found:
+                        break
                 if found:
                     await matching.apply_enrichment("images", {"images": found}, product_id=product["id"],
                                                     offer_id=None)
                     return
+                log.info("image fill: no direct images for product %s (%d offers tried)", product["id"],
+                         len(prod_offers[:6]))
             have = len(product.get("images") or [])
-            if have >= s.images_hermes_below or s.hermes_mode == "off" or not prod_offers:
+            if (product["id"] not in top or have >= s.images_hermes_below or s.hermes_mode == "off"
+                    or not prod_offers):
                 return
             o = prod_offers[0]
             spec = self._spec("images", self.providers_by_id[o["provider_id"]], url=o["url"],

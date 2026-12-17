@@ -1,10 +1,12 @@
 """Small data-access helpers shared by API routes and workers."""
 
+import logging
 import time
 from datetime import UTC, date, datetime, timedelta
 
 from app.db.postgrest import db, eq, in_
 
+log = logging.getLogger(__name__)
 _providers_cache: tuple[float, list[dict]] | None = None
 
 
@@ -96,3 +98,23 @@ async def notify(user_id: str, type_: str, title: str, body: str, *, product_id:
         "product_id": product_id, "data": data or {},
     })
     return rows[0]
+
+
+# ---- user memory (facts the user shared: name, country, likes) in profiles.memory (jsonb)
+_memory_retry_at = 0.0
+
+
+async def save_memory(user_id: str, memory: dict) -> bool:
+    """Store the user's memory facts. Tolerant: when `profiles.memory` doesn't exist yet (migration
+    20261217000100_profile_memory.sql not applied) the error is swallowed and the chat falls back to the
+    conversation history for recall. Returns True when stored."""
+    global _memory_retry_at
+    if not memory or time.monotonic() < _memory_retry_at:
+        return False
+    try:
+        await db.update("profiles", {"memory": memory}, {"id": eq(user_id)})
+        return True
+    except Exception as e:  # noqa: BLE001 - missing column / RLS: memory is best effort
+        _memory_retry_at = time.monotonic() + 600  # don't hammer the database every turn
+        log.info("profile memory not saved (apply the profile_memory migration?): %s", e)
+        return False

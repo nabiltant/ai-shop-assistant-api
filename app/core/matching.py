@@ -3,6 +3,7 @@
 import re
 from datetime import UTC, datetime
 
+from app.core.regions import store_currency
 from app.core.schemas import DiscoverItem, clean_images
 from app.db.postgrest import db, eq
 
@@ -84,7 +85,7 @@ async def upsert_item(item: DiscoverItem, provider: dict, currency: str) -> tupl
                 "provider_id": provider["id"],
                 "url": item.url,
                 "price": item.price,
-                "currency": item.currency or currency,
+                "currency": item.currency or store_currency(provider) or currency,
                 "last_checked_at": _now(),
             },
             upsert=True,

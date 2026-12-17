@@ -5,6 +5,11 @@ arrays in page scripts, JSON-LD `image`, `og:image` / `twitter:image` / `link re
 absolute https, AliExpress thumbnail suffixes (`.jpg_50x50.jpg`, `.jpg_220x220q75.jpg_.webp`) are stripped to
 the full-size image, tiny thumbnails / icons are dropped (schemas.clean_images) and the list is deduped.
 
+AliExpress item pages are tried as canonical `https://www.aliexpress.com/item/<id>.html`, the mobile
+`https://m.aliexpress.com/item/<id>.html` and the stored URL (first one that yields images wins); `window.runParams`
+/ `imageModule` / `"imagePathList"` / `"imageUrl"` are parsed. Bot-check / redirect pages are detected and logged
+with the reason (status, final URL, size) instead of failing silently.
+
 Used as the "page" step of the executor ladder for `images` tasks (before api-anything / Hermes) and by the
 post-discover photo fill (orchestrator.SearchRun.fill_images). Never bypasses bot protection: a CAPTCHA page
 simply yields no images.
@@ -46,6 +51,11 @@ _LD_JSON = re.compile(r"""<script\b[^>]*type\s*=\s*["']application/ld\+json["'][
                       re.IGNORECASE | re.DOTALL)
 _ARRAYS = re.compile(r""""(?:imagePathList|images|imageList|imageUrls|galleryImages|gallery|summImagePathList)"\s*:"""
                      r"""\s*\[([^\]]{0,30000})\]""")
+_KV = re.compile(r""""(?:imageUrl|imgUrl|image_url|imageURL|mainImageUrl|bigImageUrl|originalImageUrl)"\s*:"""
+                 r"""\s*"((?:https?:)?(?:\\?/){2}[^"\s]+)\"""")
+_ALI_ID = re.compile(r"(?:/item/(?:[^/?#]*/)?|productId=|/i/)(\d{6,})")
+_BOT_MARKERS = ("_____tmd_____", "/punish", "x5secdata", "x5step", "captcha", "slide to verify", "unusual traffic",
+                "robot check", "verify you are human", "access denied", "type the characters")
 _HIRES = re.compile(r""""(?:hiRes|large|mainUrl|zoomUrl|data-old-hires)"\s*:\s*"([^"]+)"|data-old-hires="([^"]+)\"""")
 _QUOTED = re.compile(r""""((?:https?:)?(?:\\?/){2}[^"\s]+?)"|'((?:https?:)?//[^'\s]+?)'""")
 _IMG_EXT = re.compile(r"\.(?:jpe?g|png|webp|avif)(?:[?_#]|$)", re.IGNORECASE)
@@ -120,6 +130,10 @@ def extract_images(page: str, base_url: str = "", limit: int = LIMIT) -> list[st
             u = q.group(1) or q.group(2)
             if _IMG_EXT.search(u) or "alicdn" in u or "/images/" in u:
                 raw.append(u)
+    for m in _KV.finditer(page):
+        u = m.group(1)
+        if _IMG_EXT.search(u) or "alicdn" in u:
+            raw.append(u)
     for block in _LD_JSON.findall(page):
         try:
             _ld_images(json.loads(block.strip()), raw)
@@ -137,30 +151,69 @@ def enabled() -> bool:
     return s.images_direct_fetch and s.hermes_mode != "mock"  # mock mode never touches real sites
 
 
-async def fetch_html(url: str, *, country: str | None = None, session_key: str = "") -> str:
+def candidate_urls(url: str) -> list[str]:
+    """Pages worth trying for one offer: AliExpress items as canonical + mobile + stored URL, others as stored."""
+    out = [url]
+    host = url.split("/", 3)[2].lower() if url.count("/") >= 2 else ""
+    if "aliexpress" in host:
+        m = _ALI_ID.search(url)
+        if m:
+            out = [f"https://www.aliexpress.com/item/{m.group(1)}.html",
+                   f"https://m.aliexpress.com/item/{m.group(1)}.html", url]
+    return list(dict.fromkeys(out))
+
+
+def bot_check(page: str, final_url: str = "") -> str | None:
+    """Why this page is a bot-check / redirect wall instead of a product page (None when it looks fine)."""
+    probe = (final_url + " " + page[:6000]).lower()
+    for marker in _BOT_MARKERS:
+        if marker in probe:
+            return marker
+    return None
+
+
+async def _get(url: str, *, country: str | None, session_key: str) -> httpx.Response:
     proxy = proxy_url(country, session_key or url)
     if proxy:
         async with httpx.AsyncClient(proxy=proxy, headers=HEADERS, follow_redirects=True,
                                      timeout=httpx.Timeout(TIMEOUT_S, connect=4.0)) as c:
-            r = await c.get(url)
-    else:
-        c = client("pages", headers=HEADERS, follow_redirects=True, timeout=httpx.Timeout(TIMEOUT_S, connect=4.0))
-        r = await c.get(url)
+            return await c.get(url)
+    c = client("pages", headers=HEADERS, follow_redirects=True, timeout=httpx.Timeout(TIMEOUT_S, connect=4.0))
+    return await c.get(url)
+
+
+async def fetch_html(url: str, *, country: str | None = None, session_key: str = "") -> str:
+    r = await _get(url, country=country, session_key=session_key)
     if r.status_code >= 400:
         raise Unavailable(f"page {r.status_code}")
     return r.text[:MAX_BYTES]
 
 
 async def fetch_images(url: str, *, country: str | None = None, session_key: str = "") -> list[str]:
-    """Images of one offer page; [] on any error (never raises)."""
+    """Images of one offer (AliExpress: canonical / mobile / stored URL, first with images wins); [] on any
+    error (never raises). Every miss is logged with its reason."""
     if not url or not url.startswith(("http://", "https://")):
         return []
-    try:
-        page = await fetch_html(url, country=country, session_key=session_key)
-    except (httpx.HTTPError, Unavailable) as e:
-        log.info("page images: %s: %s", url[:120], e)
-        return []
-    return extract_images(page, url)
+    for u in candidate_urls(url):
+        try:
+            r = await _get(u, country=country, session_key=session_key)
+        except httpx.HTTPError as e:
+            log.info("page images: %s failed: %s", u[:120], type(e).__name__)
+            continue
+        if r.status_code >= 400:
+            log.info("page images: %s -> HTTP %s", u[:120], r.status_code)
+            continue
+        page, final = r.text[:MAX_BYTES], str(r.url)
+        reason = bot_check(page, final)
+        if reason in _BOT_MARKERS[:3]:  # redirected to a punish / captcha wall: its og:image is a logo
+            log.info("page images: %s -> bot check (%s), final %s", u[:120], reason, final[:100])
+            continue
+        images = extract_images(page, final)
+        if images:
+            return images
+        log.info("page images: %s -> no images (%s, %d bytes, final %s)", u[:120],
+                 f"bot check: {reason}" if reason else "no image data", len(page), final[:100])
+    return []
 
 
 async def run(spec: TaskSpec) -> ExecResult:

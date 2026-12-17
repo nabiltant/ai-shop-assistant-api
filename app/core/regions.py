@@ -4,10 +4,15 @@ REGION_PREFERENCES lists, per country, the store regions in order of preference.
 (providers.country is null: AliExpress, eBay, ...), "EU" = any euro-area store. Stores of regions that are not
 listed are skipped (a Moroccan user never gets amazon.de results). Blocked / failed stores are always skipped.
 A country that is not in the table gets [its own country, "*", "US"] (euro-area countries: [own, "*", "DE", "FR"]).
+"ANY" = every other store. Countries without a store of their own (MA, DZ, TN, EG, ...) list nearby regions
+and end with ANY, so they never end up with a single store (e.g. AliExpress only) while other stores are active:
+their links are localized to the user's marketplace by ASIN (links.localize_url) and offers keep the store's own
+currency (STORE_CURRENCY). pick_providers also reserves slots so one region cannot take all of `limit`.
 Keep this table in sync with the README ("Stores per user").
 """
 
 GLOBAL = "*"
+ANY = "ANY"
 EURO = "EU"
 
 EUROZONE = {"DE", "AT", "FR", "IT", "ES", "NL", "BE", "IE", "PT", "FI", "LU", "GR", "SK", "SI", "EE", "LV", "LT",
@@ -15,9 +20,10 @@ EUROZONE = {"DE", "AT", "FR", "IT", "ES", "NL", "BE", "IE", "PT", "FI", "LU", "G
 
 REGION_PREFERENCES: dict[str, list[str]] = {
     # North Africa: global stores ship there; French / Spanish stores next
-    "MA": [GLOBAL, "FR", "ES"],
-    "DZ": [GLOBAL, "FR"],
-    "TN": [GLOBAL, "FR"],
+    "MA": [GLOBAL, "FR", "ES", "DE", ANY],
+    "DZ": [GLOBAL, "FR", "ES", "DE", ANY],
+    "TN": [GLOBAL, "FR", "DE", "ES", ANY],
+    "EG": [GLOBAL, "AE", "DE", "FR", ANY],
     # DACH
     "DE": ["DE", GLOBAL],
     "AT": ["AT", "DE", GLOBAL],
@@ -44,6 +50,17 @@ CURRENCY_REGION = {"EUR": "DE", "USD": "US", "GBP": "GB", "INR": "IN", "CAD": "C
                    "CHF": "CH", "PLN": "PL", "SEK": "SE", "MXN": "MX", "BRL": "BR", "MAD": "MA", "DZD": "DZ",
                    "TND": "TN", "AED": "AE", "SAR": "SA"}
 _ALIAS = {"UK": "GB"}
+
+# Currency a store's prices come in when the store's data doesn't say (DE store -> EUR, even for a MAD user)
+STORE_CURRENCY = {"DE": "EUR", "AT": "EUR", "FR": "EUR", "ES": "EUR", "IT": "EUR", "NL": "EUR", "BE": "EUR",
+                  "IE": "EUR", "PT": "EUR", "FI": "EUR", "LU": "EUR", "GR": "EUR", "US": "USD", "GB": "GBP",
+                  "UK": "GBP", "IN": "INR", "CA": "CAD", "AU": "AUD", "JP": "JPY", "CH": "CHF", "PL": "PLN",
+                  "SE": "SEK", "MX": "MXN", "BR": "BRL", "AE": "AED", "SA": "SAR", "MA": "MAD", "TR": "TRY"}
+
+
+def store_currency(provider: dict | None) -> str | None:
+    """The currency of a country-specific store (None for global stores: they price in the user's currency)."""
+    return STORE_CURRENCY.get(cc((provider or {}).get("country")))
 
 
 def cc(code: str | None) -> str:
@@ -73,19 +90,36 @@ def preferences(country: str | None, currency: str | None) -> list[str]:
 def _tier(provider_country: str | None, prefs: list[str]) -> int | None:
     pc = cc(provider_country)
     for i, pref in enumerate(prefs):
-        if (pref == GLOBAL and not pc) or (pref == EURO and pc in EUROZONE) or (pc and pc == pref):
+        if pref == ANY or (pref == GLOBAL and not pc) or (pref == EURO and pc in EUROZONE) or (pc and pc == pref):
             return i
     return None
 
 
 def pick_providers(providers: list[dict], country: str | None, currency: str | None, limit: int) -> list[dict]:
     """Stores for this user in REGION_PREFERENCES order (priority order inside a region). Stores of other regions
-    are skipped; blocked / failed stores are skipped too. No store at all for the region -> all stores."""
+    are skipped (unless the table says ANY); blocked / failed stores are skipped too. Never a single store when
+    other usable stores exist, and when more stores qualify than `limit`, every region keeps a slot (one
+    AliExpress + one Amazon + ... before a second store of the same region)."""
     prefs = preferences(country, currency)
-    tiers = {id(p): _tier(p.get("country"), prefs) for p in providers}
-    eligible = sorted((p for p in providers if tiers[id(p)] is not None), key=lambda p: tiers[id(p)])
-    if not eligible:  # no store for this region at all: better some results than none
-        eligible = list(providers)
-    usable = [p for p in eligible if p.get("setup_status") not in ("blocked", "failed")]
-    eligible = usable or eligible
-    return eligible[:limit]
+    usable_all = [p for p in providers if p.get("setup_status") not in ("blocked", "failed")]
+    pool = usable_all or list(providers)
+    tiers = {id(p): _tier(p.get("country"), prefs) for p in pool}
+    eligible = sorted((p for p in pool if tiers[id(p)] is not None), key=lambda p: tiers[id(p)])
+    if len(eligible) < min(2, len(pool)):  # one store (or none) for the region: add the rest, nearest first
+        eligible += [p for p in pool if tiers[id(p)] is None]
+    if len(eligible) <= limit:
+        return eligible
+    # reserve slots: the best store of every region first (in preference order), then fill by preference
+    chosen: list[dict] = []
+    seen: set[str] = set()
+    for p in eligible:
+        region = cc(p.get("country")) or GLOBAL
+        if region not in seen and len(chosen) < limit:
+            seen.add(region)
+            chosen.append(p)
+    for p in eligible:
+        if len(chosen) >= limit:
+            break
+        if p not in chosen:
+            chosen.append(p)
+    return sorted(chosen, key=eligible.index)

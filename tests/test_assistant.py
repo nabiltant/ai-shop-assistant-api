@@ -301,7 +301,8 @@ async def test_progress_mentions_country_generically(fake, monkeypatch):  # noqa
     fake.t("providers").append({"id": "aliexpress", "name": "AliExpress", "domain": "aliexpress.com",
                                 "country": None, "priority": 5, "is_enabled": True})
     msg = await _search(fake, "argan oil", monkeypatch)
-    assert fake.t("searches")[0]["providers"] == ["aliexpress"]  # no German store for a Moroccan user
+    provs = fake.t("searches")[0]["providers"]
+    assert provs[0] == "aliexpress" and "amazon_de" in provs  # never AliExpress alone: Amazon DE is next
     progress = [v["content"] for t, v in fake.updates if t == "messages" and "Scanning" in str(v.get("content"))]
     assert progress and "in Morocco" in progress[0]
     assert "in Morocco" in msg["content"] and "aliexpress" not in msg["content"].lower()
@@ -316,10 +317,15 @@ PROVS = [
 
 
 @pytest.mark.parametrize(("country", "currency", "expected"), [
-    ("MA", "MAD", ["aliexpress", "ebay", "amazon_fr", "cdiscount", "amazon_es"]),
-    (None, "MAD", ["aliexpress", "ebay", "amazon_fr", "cdiscount", "amazon_es"]),
-    ("DZ", "EUR", ["aliexpress", "ebay", "amazon_fr", "cdiscount"]),
-    ("TN", None, ["aliexpress", "ebay", "amazon_fr", "cdiscount"]),
+    # MA: global, FR, ES, DE, then any other store (never AliExpress/eBay alone)
+    ("MA", "MAD", ["aliexpress", "ebay", "amazon_fr", "cdiscount", "amazon_es", "amazon_de", "amazon_com",
+                   "amazon_ae", "amazon_uk"]),
+    (None, "MAD", ["aliexpress", "ebay", "amazon_fr", "cdiscount", "amazon_es", "amazon_de", "amazon_com",
+                   "amazon_ae", "amazon_uk"]),
+    ("DZ", "EUR", ["aliexpress", "ebay", "amazon_fr", "cdiscount", "amazon_es", "amazon_de", "amazon_com",
+                   "amazon_ae", "amazon_uk"]),
+    ("TN", None, ["aliexpress", "ebay", "amazon_fr", "cdiscount", "amazon_de", "amazon_es", "amazon_com",
+                  "amazon_ae", "amazon_uk"]),
     ("DE", "EUR", ["amazon_de", "aliexpress", "ebay"]),
     ("AT", "EUR", ["amazon_de", "aliexpress", "ebay"]),
     ("BE", "EUR", ["amazon_fr", "cdiscount", "aliexpress", "ebay"]),
@@ -329,6 +335,31 @@ PROVS = [
 ])
 def test_region_map(country, currency, expected):
     assert [p["id"] for p in regions.pick_providers(PROVS, country, currency, 10)] == expected
+
+
+def test_morocco_mixes_stores_within_the_limit():
+    """AliExpress (global) must not take every slot: one store per region first, Amazon DE included."""
+    provs = [{"id": "aliexpress", "country": None}, {"id": "ebay", "country": None},
+             {"id": "temu", "country": None}, {"id": "amazon_de", "country": "DE"},
+             {"id": "amazon_in", "country": "IN", "setup_status": "partial"}]
+    ids = [p["id"] for p in regions.pick_providers(provs, "MA", "MAD", 3)]
+    assert ids == ["aliexpress", "ebay", "amazon_de"] or ids[0] == "aliexpress" and "amazon_de" in ids
+    assert "amazon_de" in ids and len(ids) == 3
+    ids2 = [p["id"] for p in regions.pick_providers(provs, "MA", "MAD", 2)]
+    assert ids2 == ["aliexpress", "amazon_de"]
+
+
+def test_only_one_regional_store_adds_the_rest_and_skips_blocked():
+    provs = [{"id": "aliexpress", "country": None}, {"id": "amazon_de", "country": "DE"},
+             {"id": "otto", "country": "DE", "setup_status": "blocked"}]
+    assert [p["id"] for p in regions.pick_providers(provs, "KE", "USD", 5)] == ["aliexpress", "amazon_de"]
+    assert [p["id"] for p in regions.pick_providers(provs[:1] + provs[2:], "MA", "MAD", 5)] == ["aliexpress"]
+
+
+def test_store_currency_labels_offers_in_the_store_currency():
+    assert regions.store_currency({"country": "DE"}) == "EUR"
+    assert regions.store_currency({"country": None}) is None
+    assert regions.store_currency({"country": "UK"}) == "GBP"
 
 
 # ------------------------------------------------------------------ links

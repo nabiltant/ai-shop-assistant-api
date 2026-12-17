@@ -83,7 +83,9 @@ class Settings(BaseSettings):
     # Product photos: after discover, the top N products with < 3 images get their gallery from the offer pages
     # (cheap direct page fetch first; Hermes images task only when that finds nothing and the product has fewer
     # than `images_hermes_below` images, max `images_hermes_concurrency` at a time; ~50k tokens each)
-    images_fill_top: int = 6
+    images_fill_top: int = 6  # Hermes (agent) images tasks only for the top N; the direct fetch covers every result
+    images_direct_concurrency: int = 6
+    images_direct_max: int = 40
     images_direct_fetch: bool = True
     images_hermes_below: int = 1
     images_hermes_concurrency: int = 2

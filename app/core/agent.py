@@ -21,7 +21,7 @@ import logging
 from dataclasses import dataclass, field
 
 from app.core import lang as lang_mod
-from app.core import llm
+from app.core import llm, smalltalk
 from app.core.context import ConversationContext
 from app.core.schemas import FollowUp, Intent, ScheduleDraft
 
@@ -48,7 +48,9 @@ Every turn, return ONLY one JSON object (no prose around it):
                      "change": "cheaper|budget|brands|exclude|must_have|more|premium|null"},
  "schedule": null | {"title": "<short>", "prompt": "<what to do each run>", "frequency": "daily|weekly|custom",
                      "time_of_day": "HH:MM", "days_of_week": [0-6, 0=Sunday], "cron_expression": null},
- "quick_replies": ["<2-4 very short suggestions the user might tap next, in their language>"]}
+ "quick_replies": ["<2-4 very short suggestions the user might tap next, in their language>"],
+ "memory": {"name": "<user's name if they just told you, else null>", "country": "<or null>",
+            "likes": ["<things they just said they like/prefer>"]}}
 
 Choosing kind:
 - research: the user wants a product you have NOT researched yet ("argan oil", "I want argan oil", "a gift for my
@@ -65,6 +67,14 @@ Choosing kind:
 - chat: greetings, thanks, small talk, questions about you, general product questions ("is argan oil good for
   hair?": answer helpfully, then offer to find some), complaints. If the user complains ("why do you repeat?",
   "you are not smart"), apologise briefly and specifically, then move the conversation forward.
+  Talk like a friendly person, then steer to shopping: ALWAYS end a chat reply with a short, varied shopping
+  question ("What product are you looking for today?"). "my name is Nabil" -> "Nice to meet you, Nabil! What
+  product are you looking for today?"; "what is my name?" -> "Your name is Nabil. What can I help you find?";
+  "how are you" / "who made you" / "are you AI" -> a brief friendly answer + the shopping question.
+
+Memory: the "Known facts about the user" line (and the whole conversation above) is what you remember about
+them: use it (their name now and then, not in every message), and never ask for something they already told you.
+Put facts the user shares in THIS message in "memory" (null / [] when nothing new).
 
 Rules:
 - Reply in the user's language (Arabic, Moroccan Darija, French, English, German, Spanish...). If they write
@@ -86,13 +96,17 @@ class AgentTurn:
     intent: Intent | None = None
     title: str | None = None
     quick_replies: list[str] = field(default_factory=list)
+    memory: dict = field(default_factory=dict)  # facts learned from this message: name, country, likes
 
 
-def _context_message(ctx: ConversationContext, currency: str, country: str | None) -> str:
+def _context_message(ctx: ConversationContext, currency: str, country: str | None,
+                     memory: dict | None = None) -> str:
     where = lang_mod.country_name(country)
     lines = [f"User profile: shops from {where or 'unknown country'}"
              f"{f' ({country.upper()})' if country else ''}, currency {currency}. Prices you mention must come from "
              "the research data below."]
+    facts = smalltalk.facts_line(memory or {})
+    lines.append(f"Known facts about the user: {facts}." if facts else "Known facts about the user: none yet.")
     block = ctx.llm_block()
     if block:
         lines.append(block)
@@ -104,10 +118,11 @@ def _context_message(ctx: ConversationContext, currency: str, country: str | Non
     return "\n".join(lines)
 
 
-def build_messages(message: str, ctx: ConversationContext, currency: str, country: str | None) -> list[dict]:
+def build_messages(message: str, ctx: ConversationContext, currency: str, country: str | None,
+                   memory: dict | None = None) -> list[dict]:
     msgs = [{"role": "system", "content": AGENT_SYSTEM},
-            {"role": "system", "content": _context_message(ctx, currency, country)}]
-    for h in ctx.history[-12:]:
+            {"role": "system", "content": _context_message(ctx, currency, country, memory)}]
+    for h in ctx.history[-24:]:  # the whole recent conversation, so it can talk about what was said before
         if h.get("role") in ("user", "assistant") and h.get("content"):
             msgs.append({"role": h["role"], "content": str(h["content"])[:1500]})
     msgs.append({"role": "user", "content": message})
@@ -122,6 +137,21 @@ def _clean_list(v, limit: int, size: int = 60) -> list[str]:
         if isinstance(x, str) and x.strip() and len(x.strip()) <= size and x.strip() not in out:
             out.append(x.strip())
     return out[:limit]
+
+
+def _clean_memory(v) -> dict:
+    """Facts the model says it learned from this message (validated: short strings only)."""
+    if not isinstance(v, dict):
+        return {}
+    out: dict = {}
+    for key in ("name", "country"):
+        x = v.get(key)
+        if isinstance(x, str) and 1 < len(x.strip()) <= 40 and x.strip().lower() not in ("null", "none", "unknown"):
+            out[key] = x.strip()
+    likes = _clean_list(v.get("likes"), 3, 40)
+    if likes:
+        out["likes"] = likes
+    return out
 
 
 def parse_turn(data: dict, ctx: ConversationContext, currency: str, message: str) -> AgentTurn:
@@ -158,7 +188,8 @@ def parse_turn(data: dict, ctx: ConversationContext, currency: str, message: str
                                       "language": language})
 
     turn = AgentTurn(kind=kind, reply=reply, language=language,
-                     quick_replies=_clean_list(data.get("quick_replies"), 4, 40))
+                     quick_replies=_clean_list(data.get("quick_replies"), 4, 40),
+                     memory=_clean_memory(data.get("memory")))
     if kind == "research":
         intent = make_intent("research")
         if fu and fu.type == "refine" and base:
@@ -195,8 +226,10 @@ def parse_turn(data: dict, ctx: ConversationContext, currency: str, message: str
     return turn
 
 
-async def run_turn(message: str, ctx: ConversationContext, *, currency: str, country: str | None) -> AgentTurn:
-    raw = await llm.complete(build_messages(message, ctx, currency, country), temperature=0.6, max_tokens=2000)
+async def run_turn(message: str, ctx: ConversationContext, *, currency: str, country: str | None,
+                   memory: dict | None = None) -> AgentTurn:
+    raw = await llm.complete(build_messages(message, ctx, currency, country, memory), temperature=0.6,
+                             max_tokens=2000)
     turn = parse_turn(llm.extract_json(raw), ctx, currency, message)
     last = next((h["content"] for h in reversed(ctx.history) if h.get("role") == "assistant"), None)
     if last and turn.reply.strip() == str(last).strip():

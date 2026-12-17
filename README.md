@@ -55,9 +55,30 @@ Simple CRUD (saved products, tracking, notifications, profile) goes **directly f
 |---|---|---|
 | `{"type": "chat", "quick_replies": ["Find wireless headphones", "Best laptop under €800", ...]}` | greetings, thanks, small talk, general questions, and **answers about the previous research** (see Follow-ups) | none |
 | `{"type": "chat", "action": {"kind": "track", "product_id": "<uuid>"}, "quick_replies": [...]}` | "Track price" / "alert me when it drops" after a research: the app can highlight / open the Track button of that product (text: "Tap **Track** on …") | optional: the app tracks `product_id` like the card's Track button |
+| `{"type": "chat", "compare": {...}, "quick_replies": [...]}` | "Compare top 2 / top 3 / 1 and 3" after a research: a short text + **structured data for a comparison table with images** (shape below) | the app renders `compare`; the text is the intro + verdict |
 | `{"type": "research_offer", "state": "pending", "offer": {"query", "title", "budget_max", "currency", "category", "must_have": [], "brands": [], "exclude_brands": [], "refines"?: "cheaper", "intent": {...}}}` | the message is about a product, or refines the previous research ("cheaper options", "other brands", …) | `POST /v1/messages/{id}/research` → `state` becomes `accepted` (+ `search_id`) or `declined` |
 | `{"type": "schedule_confirm", "state": "pending", "schedule": {title, prompt, frequency, time_of_day, days_of_week, cron_expression, timezone}}` | recurring request | `POST /v1/messages/{id}/schedule` → `state` `accepted` (+ `schedule_id`) or `declined` |
 | `{"type": "search_answer", "quick_replies"?: ["Which is best?", "Compare top 2", "Cheaper options", "Track price"]}` | the NEW assistant message inserted when a research offer is accepted (has `search_id`, starts `streaming` with "Researching…") | live research (below); every quick reply is understood as a follow-up |
+
+**`compare` shape** (additive field of a `chat` message; 2 or 3 products, `refs` = ranks: "compare 1 and 3", "compare top 3"):
+```json
+{"products": [{"product_id": "<uuid>", "title": "Short cleaned title (max ~60 chars)", "image": "<first image url>" | null,
+               "images": ["<url>", ...], "price": 4.19 | null, "currency": "EUR", "original_price": 5.99 | null,
+               "rating": 4.6 | null, "review_count": 1200 | null, "in_stock": true | false | null,
+               "delivery_eta": "3-5 days" | null, "badge": "best_price" | null, "specs": {"Capacity": "2 L"}}],
+ "rows": [{"label": "Price", "values": ["€4.19", "€5.79"], "winner": 0},
+          {"label": "Rating", "values": ["4.2★", "4.6★"], "winner": 1},
+          {"label": "Reviews", ...}, {"label": "Delivery", ...}, {"label": "Stock", "values": ["In stock", "In stock"], "winner": null},
+          {"label": "Capacity", "values": ["2 L", "3 L"], "winner": null}],
+ "verdict": "I'd pick #2: it has the lower price and more reviews.", "winner_index": 1}
+```
+`values[i]` belongs to `products[i]`; `winner` is the winning index per row or `null` (tie / unknown); rows with
+no data at all are omitted, spec rows are only the specs every compared product has (max 5, never a winner).
+Winner logic: lowest price (compared in EUR-equivalent, each value keeps its own currency), highest rating, more
+reviews, faster delivery, in stock; `winner_index` = most weighted row wins (price / rating / stock 2, reviews /
+delivery 1), ties go to the better-ranked product. The text is short ("Here's the head-to-head. **#1** wins on
+price; **#2** wins on rating and reviews. I'd pick #2: ...") and never lists full store titles: all follow-up
+answers use short titles (cut at the first comma / spaced dash / bracket, max ~60 chars).
 
 Declining a research offer inserts a short `chat` reply. White-label: no assistant text, ranking `reason` or
 progress line ever names a store or domain ("Scanning 4 trusted stores…", "Comparing 12 offers…").
@@ -76,6 +97,20 @@ texts are the model's own words (same metadata).
   stored data plus general product knowledge, proposes research for products it hasn't researched, never invents
   prices / stock, never names stores, answers in the user's language (Arabic, Darija, French, English, German...)
   and uses **bold** for product names and prices. Any error / timeout (~20 s) / invalid JSON -> the rules below.
+- **Memory** (both paths): facts the user shares (name, country, likes) are stored in `profiles.memory` (jsonb;
+  migration `supabase/migrations/20261217000100_profile_memory.sql` in the Expo repo). Without the column the
+  save error is swallowed and the facts are re-read from the conversation history. The LLM prompt always has the
+  line "Known facts about the user: ..." and the last 24 messages; the model also returns `memory` (facts of
+  the current message). It must end chat replies with a shopping question.
+- **Small-talk engine** (`app/core/smalltalk.py`, rule path): "my name is Nabil" -> "Nice to meet you, Nabil! What
+  product are you looking for today?"; "what is my name?" -> "Your name is Nabil. What can I help you find?"
+  (profile memory, else history); "my name is nabil and you?" = introduction + who the assistant is + question;
+  also "how are you", "are you a robot", "who made you", "where are you from", compliments, jokes, "what can you
+  do", thanks / bye / ok; names are extracted from "my name is / I'm / I am / call me / je m'appelle / ana / smiti
+  / ich heiße / me llamo / اسمي" (never "I'm looking for..."). EN / FR / AR / DE / ES + Latin Darija; variants
+  rotate (never the same text within the last replies); the name is used only now and then; unknown non-product
+  text gets "I'm not sure I got that, but I'm great at finding products..." variants. Every reply ends with a
+  shopping question. Messages with a product request still become research offers (name remembered).
 - **Rules** (no LLM, or fallback): small talk and complaints get varied replies (several variants per reply type,
   never the same text twice in a row in a conversation); "why do you repeat?", "you are not smart", "?" get a
   specific apology. Any product-like message becomes a research offer: shopping verbs + a noun phrase ("I want
@@ -129,6 +164,7 @@ app/
   core/
     agent.py         LLM conversational agent: one JSON call per chat turn (chat | research | schedule | answer)
     intent.py        intent: chat | research | schedule | answer (rule-based classifier, the fallback)
+    smalltalk.py     rule-based small talk + user memory (name, country, likes), steers back to shopping
     lang.py          rough language detection for rule-based replies + country names
     regions.py       which stores a user gets (country -> ordered store regions)
     links.py         offer links rewritten for the user's country (GET /v1/go)
@@ -220,13 +256,22 @@ for this use, and the native Messages API would be the long-term option. Check `
 **Stores per user** (`app/core/regions.py`): the profile `country` (ISO-2, set in the app) is the source of truth.
 When it is empty, the profile currency points to a region (EUR -> DE, USD -> US, GBP -> GB, INR -> IN,
 CAD -> CA, MAD -> MA, DZD -> DZ, TND -> TN, AED -> AE, SAR -> SA, ...). Stores are picked in this order
-(`*` = global stores, `providers.country` null: AliExpress, eBay, ...); stores of regions not listed are skipped,
-blocked / failed stores are always skipped, at most `MAX_PROVIDERS_PER_SEARCH`:
+(`*` = global stores, `providers.country` null: AliExpress, eBay, ...; `ANY` = every other store); stores of regions
+not listed are skipped, blocked / failed stores are always skipped, at most `MAX_PROVIDERS_PER_SEARCH`.
+**Never one store only**: when fewer than 2 stores qualify, the other usable stores are added. **Mixing**: when
+more stores qualify than the limit, one store per region comes first (e.g. AliExpress + Amazon DE + Amazon FR),
+then the rest by preference, so AliExpress can't take every slot. Countries without a store of their own
+(MA, DZ, TN, EG, ...) fall back to nearby stores: Amazon DE results are fine there: the link is localized to the
+user's Amazon marketplace by ASIN (`/v1/go`), offers are stored in the store's own currency (a DE store -> EUR,
+shown as "€4.19" to a MAD user; global stores -> the user's currency) and compared in EUR-equivalent
+(`ranking.to_eur`, approximate static rates) for ranking, badges and "cheapest"/compare:
 
 | User country | Store regions, in order |
 |---|---|
-| MA | `*`, FR, ES |
-| DZ, TN | `*`, FR |
+| MA | `*`, FR, ES, DE, `ANY` |
+| DZ | `*`, FR, ES, DE, `ANY` |
+| TN | `*`, FR, DE, ES, `ANY` |
+| EG | `*`, AE, DE, FR, `ANY` |
 | DE | DE, `*` |
 | AT / CH | AT / CH, DE, `*` |
 | FR | FR, `*` |
@@ -240,7 +285,7 @@ blocked / failed stores are always skipped, at most `MAX_PROVIDERS_PER_SEARCH`:
 | SA | SA, AE, `*` |
 | no country, currency EUR | DE, `*`, any euro-area store |
 | other euro-area country | own, `*`, DE, FR |
-| any other country | own, `*`, US |
+| any other country | own, `*`, US (+ any other store when that leaves a single one) |
 | nothing known | `*`, US |
 
 If no store matches at all, every enabled store is used (better some results than none). Research progress and
@@ -270,10 +315,15 @@ every other country amazon.com. `/v1/go` uses the profile country, or the curren
    set, reading `og:image` / `twitter:image` / JSON-LD `image` / Amazon `hiRes` / AliExpress `imagePathList` and
    `"images": [...]` arrays; AliExpress `_50x50` style suffixes are stripped to the full-size image), then
    api-anything, then Hermes;
-3. after discover, the top `IMAGES_FILL_TOP` (6) ranked products with < 3 images get the direct page fetch over
-   up to 3 of their offers, whatever the store. Only when that finds nothing and the product has fewer than
-   `IMAGES_HERMES_BELOW` (1) images, a Hermes images task runs (~50k tokens each, `IMAGES_HERMES_CONCURRENCY` at
-   a time). Direct fetches are recorded as executor `api_anything` tier 1 in `agent_tasks` (the table's check
+3. after discover, **every ranked product** (up to `IMAGES_DIRECT_MAX`, 40) with < 3 images gets the direct page
+   fetch (at most `IMAGES_DIRECT_CONCURRENCY`, 6, pages at once) over up to 3 of its offers, then, if nothing was
+   found, its other offers (e.g. the same product at another store). AliExpress items are fetched as the canonical
+   `https://www.aliexpress.com/item/<id>.html`, then `https://m.aliexpress.com/item/<id>.html`, then the stored URL;
+   `window.runParams` / `imageModule` / `"imagePathList"` / `"imageUrl"` are parsed, bot-check / punish pages are
+   detected and logged (`page images: <url> -> bot check ...` / `no images (...)` at INFO, so a store that blocks
+   the server is visible in the logs). Only for the top `IMAGES_FILL_TOP` (6) products, only when the direct fetch
+   found nothing and the product has fewer than `IMAGES_HERMES_BELOW` (1) images, a Hermes images task runs
+   (~50k tokens each, `IMAGES_HERMES_CONCURRENCY` at a time). Direct fetches are recorded as executor `api_anything` tier 1 in `agent_tasks` (the table's check
    constraint has no separate value). `IMAGES_DIRECT_FETCH=false` disables them; `HERMES_MODE=mock` never
    fetches real pages.
 

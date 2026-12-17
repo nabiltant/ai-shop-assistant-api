@@ -499,6 +499,107 @@ def _find_feature(r: ResultItem, feature: str) -> tuple[str, str] | None:
     return None
 
 
+# ------------------------------------------------------------------ compare (structured, rendered as a table)
+def _compare_picks(ctx: ConversationContext, refs: list[int]) -> list[ResultItem]:
+    picks: list[ResultItem] = []
+    for n in (refs or [1, 2]):
+        p = ctx.by_rank(n)
+        if p and p not in picks:
+            picks.append(p)
+    if len(picks) < 2:  # "compare" with one ref: that one against the top pick
+        picks += [r for r in ctx.results if r not in picks][: 2 - len(picks)]
+    return picks[:3]
+
+
+def _winner(values: list[float | None], *, lowest: bool) -> int | None:
+    known = [(v, i) for i, v in enumerate(values) if v is not None]
+    if len(known) < 2:
+        return None
+    best = (min if lowest else max)(v for v, _ in known)
+    idx = [i for v, i in known if abs(v - best) < 1e-9]
+    return idx[0] if len(idx) == 1 else None
+
+
+def _spec_key(k: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", k.lower()).strip()
+
+
+def compare(picks: list[ResultItem]) -> tuple[str, dict]:
+    """(text, metadata.compare) for 2-3 results: products, table rows with a winner per row, a one-sentence
+    verdict and the overall winner. Winner logic: lowest price, highest rating, more reviews, faster delivery,
+    in stock (prices compared in EUR-equivalent; each row shows the offer's own currency)."""
+    products = [{
+        "product_id": p.product_id, "title": p.short, "image": p.images[0] if p.images else None,
+        "images": p.images[:8], "price": p.price, "currency": p.currency, "original_price": p.original_price,
+        "rating": p.rating, "review_count": p.review_count, "in_stock": p.in_stock,
+        "delivery_eta": p.delivery_eta, "badge": p.badge, "specs": dict(list(p.specs.items())[:6]),
+    } for p in picks]
+    n = len(picks)
+    na = "n/a"
+    days = [delivery_days(p.delivery_eta) for p in picks]
+    stock_score = [None if p.in_stock is None else (1.0 if p.in_stock else 0.0) for p in picks]
+    stock_win = _winner(stock_score, lowest=False)
+    rows: list[dict] = []
+    wins: dict[str, int | None] = {}
+
+    def add(key: str, label: str, values: list[str], win: int | None, known: bool = True) -> None:
+        wins[key] = win
+        if known:
+            rows.append({"label": label, "values": values, "winner": win})
+
+    add("price", "Price", [p.price_text if p.price is not None else na for p in picks],
+        _winner([p.eur for p in picks], lowest=True), any(p.price is not None for p in picks))
+    add("rating", "Rating", [f"{p.rating:.1f}★" if p.rating is not None else na for p in picks],
+        _winner([p.rating for p in picks], lowest=False), any(p.rating is not None for p in picks))
+    add("reviews", "Reviews", [f"{p.review_count:,}" if p.review_count else na for p in picks],
+        _winner([float(p.review_count) if p.review_count else None for p in picks], lowest=False),
+        any(p.review_count for p in picks))
+    add("delivery", "Delivery", [p.delivery_eta or na for p in picks], _winner(days, lowest=True),
+        any(p.delivery_eta for p in picks))
+    add("stock", "Stock", ["In stock" if p.in_stock else ("Out of stock" if p.in_stock is False else na)
+                           for p in picks], stock_win, any(p.in_stock is not None for p in picks))
+    # spec rows present on every product (same key), up to 5
+    keys = {_spec_key(k): k for k in picks[0].specs}
+    for norm, label in keys.items():
+        if len(rows) >= 10:
+            break
+        vals = [next((v for k, v in p.specs.items() if _spec_key(k) == norm), None) for p in picks]
+        if all(vals) and sum(1 for r in rows if r.get("spec")) < 5:
+            rows.append({"label": label[:30], "values": [v[:60] for v in vals], "winner": None, "spec": True})
+    for r in rows:
+        r.pop("spec", None)
+
+    weight = {"price": 2.0, "rating": 2.0, "reviews": 1.0, "delivery": 1.0, "stock": 2.0}
+    score = [0.0] * n
+    for key, w in weight.items():
+        if wins.get(key) is not None:
+            score[wins[key]] += w
+    best = max(range(n), key=lambda i: (score[i], -i))  # ties: the better-ranked product
+    why = {"price": "the lower price", "rating": "the higher rating", "reviews": "more reviews",
+           "delivery": "faster delivery", "stock": "stock availability"}
+    mine = [why[k] for k in weight if wins.get(k) == best]
+    tag = f"#{picks[best].rank}"
+    if mine:
+        verdict = f"I'd pick {tag}: it has {_join(mine)}."
+        cost = picks[best].price is not None and any(
+            p is not picks[best] and p.price is not None and p.eur < picks[best].eur for p in picks)
+        if cost:
+            cheaper = min((p for p in picks if p.price is not None), key=lambda p: p.eur)
+            verdict += f" #{cheaper.rank} is cheaper ({cheaper.price_text}) if price matters most."
+    else:
+        verdict = f"They're very close, so I'd start with #{picks[0].rank}, my top-ranked pick."
+        best = 0
+    parts = []
+    for i, p in enumerate(picks):
+        won = [lbl for lbl, k in (("price", "price"), ("rating", "rating"), ("reviews", "reviews"),
+                                  ("delivery", "delivery"), ("stock", "stock")) if wins.get(k) == i]
+        if won:
+            parts.append(f"**#{p.rank}** wins on {_join(won)}")
+    text = "Here's the head-to-head. " + ("; ".join(parts) + ". " if parts else "") + verdict
+    data = {"products": products, "rows": rows, "verdict": verdict, "winner_index": best}
+    return text, data
+
+
 def _pick(ctx: ConversationContext, refs: list[int]) -> ResultItem:
     return (ctx.by_rank(refs[0]) if refs else None) or ctx.results[0]
 
@@ -513,55 +614,43 @@ def answer(intent: Intent, ctx: ConversationContext, currency: str = "EUR") -> t
 
     if fu.type == "track":
         r = _pick(ctx, fu.refs)
-        text = (f"Tap **Track** on {_b(r.title)} and I'll let you know when the price drops"
+        text = (f"Tap **Track** on {_b(r.short)} and I'll let you know when the price drops"
                 f" (now {_b(r.price_text)}).") if r.price is not None else \
-            f"Tap **Track** on {_b(r.title)} and I'll let you know when the price drops."
+            f"Tap **Track** on {_b(r.short)} and I'll let you know when the price drops."
         return text, {"type": "chat", "action": {"kind": "track", "product_id": r.product_id},
                       "quick_replies": ["Compare top 2", "Cheaper options", "Which is best?"]}
 
     if fu.type == "compare":
-        picks = [p for p in (ctx.by_rank(n) for n in (fu.refs or [1, 2])) if p][:4]
+        picks = _compare_picks(ctx, fu.refs)
         if len(picks) < 2:
-            return f"I only found one good match: {_b(top.title)}, {_line(top)}.", meta
-        lines = ["Here's how they compare:"]
-        for p in picks:
-            stock = "in stock" if p.in_stock else ("out of stock" if p.in_stock is False else "stock unknown")
-            spec = _key_specs(p)
-            lines.append(f"• #{p.rank} {_b(p.title)}: {_line(p)}, {stock}" + (f". {spec}" if spec else ""))
-        cheaper = min((p for p in picks if p.price is not None), key=lambda p: p.price, default=None)
-        rated = max((p for p in picks if p.rating is not None), key=lambda p: p.rating, default=None)
-        verdict = [f"#{picks[0].rank} ranks best overall"]
-        if cheaper and cheaper is not picks[0]:
-            verdict.append(f"#{cheaper.rank} is cheaper")
-        if rated and rated is not picks[0] and rated is not cheaper:
-            verdict.append(f"#{rated.rank} is rated higher")
-        lines.append(_join(verdict).capitalize() + ".")
-        return "\n".join(lines), meta
+            return f"I only found one good match: {_b(top.short)}, {_line(top)}.", meta
+        text, data = compare(picks)
+        return text, {**meta, "compare": data}
 
     if fu.type == "best" and fu.refs and fu.refs[0] != 1 and ctx.by_rank(fu.refs[0]):
         r = ctx.by_rank(fu.refs[0])
-        text = f"{_b(r.title)} is a solid option ranked #{r.rank}: {r.reason or _line(r)}."
-        text += f" My top pick is still {_b(top.title)} at {_b(top.price_text)}."
+        text = f"{_b(r.short)} is a solid option ranked #{r.rank}: {r.reason or _line(r)}."
+        text += f" My top pick is still {_b(top.short)} at {_b(top.price_text)}."
         return text, meta
 
     if fu.type == "best":
         r = top
         why = r.reason or _line(r)
-        alt = next((x for x in res[1:] if x.price is not None and r.price is not None and x.price < r.price), None)
-        text = f"I'd go for {_b(r.title)}: it ranks best overall on price, specs, reviews and delivery ({why})."
+        alt = next((x for x in res[1:] if x.price is not None and r.price is not None and x.eur < r.eur), None)
+        text = f"I'd go for {_b(r.short)}: it ranks best overall on price, specs, reviews and delivery ({why})."
         if alt:
-            text += f" On a tighter budget, {_b(alt.title)} costs {_b(alt.price_text)}."
+            text += f" On a tighter budget, {_b(alt.short)} costs {_b(alt.price_text)}."
         return text, meta
 
     if fu.type == "cheapest":
         priced = [r for r in res if r.price is not None]
         if not priced:
             return "I don't have prices for these yet. Pull to refresh the products, or ask me to look again.", meta
-        r = min(priced, key=lambda x: x.price)
-        text = f"The cheapest is {_b(r.title)} at {_b(r.price_text)}" + (
+        r = min(priced, key=lambda x: x.eur)
+        text = f"The cheapest is {_b(r.short)} at {_b(r.price_text)}" + (
             f" ({r.rating:.1f}★)." if r.rating is not None else ".")
         if r is not top:
-            text += f" My overall pick is still {_b(top.title)} at {_b(top.price_text)}."
+            text += f" My overall pick is still {_b(top.short)} at {_b(top.price_text)}."
         return text, meta
 
     if fu.type == "top_rated":
@@ -570,14 +659,14 @@ def answer(intent: Intent, ctx: ConversationContext, currency: str = "EUR") -> t
             return "I don't have ratings for these products yet.", meta
         r = max(rated, key=lambda x: (x.rating, x.review_count or 0))
         rc = f" from {r.review_count:,} reviews" if r.review_count else ""
-        return f"The best rated is {_b(r.title)}: {r.rating:.1f}★{rc}, {_b(r.price_text)}.", meta
+        return f"The best rated is {_b(r.short)}: {r.rating:.1f}★{rc}, {_b(r.price_text)}.", meta
 
     if fu.type == "fastest":
         timed = [r for r in res if delivery_days(r.delivery_eta) is not None]
         if not timed:
             return "I don't have delivery times for these yet. Open a product to see each offer.", meta
         r = min(timed, key=lambda x: delivery_days(x.delivery_eta))
-        return f"Fastest delivery: {_b(r.title)}, {r.delivery_eta}, for {_b(r.price_text)}.", meta
+        return f"Fastest delivery: {_b(r.short)}, {r.delivery_eta}, for {_b(r.price_text)}.", meta
 
     if fu.type == "feature" and fu.feature and fu.change == "any":
         hits = [(r, h) for r in res if (h := _find_feature(r, fu.feature))]
@@ -586,45 +675,45 @@ def answer(intent: Intent, ctx: ConversationContext, currency: str = "EUR") -> t
         lines = [f"These mention **{fu.feature}**:"]
         for r, (where, value) in hits[:4]:
             detail = "" if where == "title" else f" ({where}: {value})"
-            lines.append(f"• #{r.rank} {_b(r.title)}, {_b(r.price_text)}{detail}")
+            lines.append(f"• #{r.rank} {_b(r.short)}, {_b(r.price_text)}{detail}")
         return "\n".join(lines), meta
 
     if fu.type == "stock" and fu.change == "any":
         avail = [r for r in res if r.in_stock]
         if not avail:
             return "I don't have confirmed stock for these right now. Open a product to see each offer.", meta
-        lines = ["In stock right now:"] + [f"• #{r.rank} {_b(r.title)}, {_b(r.price_text)}" for r in avail[:5]]
+        lines = ["In stock right now:"] + [f"• #{r.rank} {_b(r.short)}, {_b(r.price_text)}" for r in avail[:5]]
         return "\n".join(lines), meta
 
     r = _pick(ctx, fu.refs)
     if fu.type == "price":
         if r.price is None:
-            return f"I don't have a current price for {_b(r.title)} yet.", meta
+            return f"I don't have a current price for {_b(r.short)} yet.", meta
         was = f" (was {money(r.original_price, r.currency)})" if r.original_price and r.original_price > r.price \
             else ""
-        return f"{_b(r.title)} is {_b(r.price_text)}{was}, the lowest price I found across trusted stores.", meta
+        return f"{_b(r.short)} is {_b(r.price_text)}{was}, the lowest price I found across trusted stores.", meta
     if fu.type == "stock":
         state = {True: "is in stock", False: "is currently out of stock"}.get(r.in_stock, "has no stock info yet")
-        text = f"{_b(r.title)} {state}."
+        text = f"{_b(r.short)} {state}."
         if r.in_stock is False:
             alt = next((x for x in res if x.in_stock and x is not r), None)
             if alt:
-                text += f" {_b(alt.title)} is available at {_b(alt.price_text)}."
+                text += f" {_b(alt.short)} is available at {_b(alt.price_text)}."
         return text, meta
     if fu.type == "delivery":
         if not r.delivery_eta:
-            return f"I don't have a delivery estimate for {_b(r.title)} yet. Open it to see each offer.", meta
-        return f"{_b(r.title)}: delivery in {r.delivery_eta} with the best offer ({_b(r.price_text)}).", meta
+            return f"I don't have a delivery estimate for {_b(r.short)} yet. Open it to see each offer.", meta
+        return f"{_b(r.short)}: delivery in {r.delivery_eta} with the best offer ({_b(r.price_text)}).", meta
     if fu.type == "feature" and fu.feature:
         hit = _find_feature(r, fu.feature)
         if hit:
             where, value = hit
             if where == "title":
-                return f"Yes, {_b(r.title)} mentions **{fu.feature}** in its product name.", meta
-            return f"{_b(r.title)}: {where}: **{value}**.", meta
+                return f"Yes, {_b(r.short)} mentions **{fu.feature}** in its product name.", meta
+            return f"{_b(r.short)}: {where}: **{value}**.", meta
         return _unknown_feature(fu.feature, r, ctx, currency)
     # detail
-    lines = [f"#{r.rank} {_b(r.title)}: {_line(r)}."]
+    lines = [f"#{r.rank} {_b(r.short)}: {_line(r)}."]
     spec = _key_specs(r, 5)
     if spec:
         lines.append(f"Specs: {spec}.")
@@ -645,7 +734,7 @@ def _unknown_feature(feature: str, r: ResultItem, ctx: ConversationContext, curr
     what = intent_mod.pretty(new.query)
     title = intent_mod.offer_title(new.query)
     _, meta = writer.research_offer(new, title, what)
-    text = (f"I don't have that detail for {_b(r.title)} in the data I collected. Want me to research "
+    text = (f"I don't have that detail for {_b(r.short)} in the data I collected. Want me to research "
             f"{_b(plural(what))} with “{feature}” confirmed? I'll check specs and reviews across trusted stores.")
     return text, meta
 

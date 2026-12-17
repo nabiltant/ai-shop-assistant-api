@@ -75,8 +75,8 @@ _SMALL_TALK: list[tuple[str, re.Pattern]] = [
     ("bot", re.compile(r"\b(are|r)\s+(you|u)\s+(a\s+|an\s+)?(bot|robot|human|real|real\s+person|ai|machine|"
                        r"chatgpt|person)\b|\bt'?es\s+un\s+(robot|bot)\b|هل\s+أنت\s+(روبوت|انسان|إنسان)",
                        re.IGNORECASE)),
-    ("greeting", re.compile(rf"^\W*{_GREET}(\s+(there|everyone|all|friend|buddy|bot|assistant|again))?[\s\W]*$",
-                            re.IGNORECASE)),
+    ("greeting", re.compile(rf"^\W*{_GREET}(\s+(there|everyone|all|friend|buddy|bot|assistant|again|bro|man|dude|"
+                            r"mate|sis|habibi|khouya|sahbi|boss))?[\s\W]*$", re.IGNORECASE)),
     ("thanks", re.compile(r"\b(thanks?|thank\s+(you|u)|thx|ty|cheers|appreciate it|merci|danke|gracias|"
                           r"chokran|shukran)\b|شكرا|شكراً", re.IGNORECASE)),
     ("bye", re.compile(r"^\W*(bye+|goodbye|good\s*night|see\s+(you|ya)|cya|later)\b", re.IGNORECASE)),

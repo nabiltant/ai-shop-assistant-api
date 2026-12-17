@@ -9,6 +9,19 @@ from app.core.schemas import Intent
 W_PRICE, W_SPEC, W_RATING, W_DELIVERY, W_TRUST = 0.35, 0.25, 0.20, 0.10, 0.10
 _SYMBOL = {"EUR": "€", "USD": "$", "GBP": "£", "INR": "₹", "CAD": "CA$", "AUD": "A$", "JPY": "¥"}
 
+# Approximate value of 1 unit in EUR. Only used to COMPARE prices of offers in different currencies (an
+# AliExpress price in MAD vs an Amazon price in EUR); displayed prices always keep the offer's own currency.
+_EUR_PER_UNIT = {"EUR": 1.0, "USD": 0.92, "GBP": 1.17, "MAD": 0.093, "DZD": 0.0069, "TND": 0.30, "EGP": 0.019,
+                 "INR": 0.011, "CAD": 0.67, "AUD": 0.60, "JPY": 0.0062, "CHF": 1.05, "AED": 0.25, "SAR": 0.245,
+                 "PLN": 0.23, "SEK": 0.088, "TRY": 0.027, "MXN": 0.05, "BRL": 0.17}
+
+
+def to_eur(value: float | None, currency: str | None) -> float | None:
+    """Value in EUR for comparisons (unknown currency: unchanged)."""
+    if value is None:
+        return None
+    return float(value) * _EUR_PER_UNIT.get((currency or "").upper(), 1.0)
+
 
 @dataclass
 class Ranked:
@@ -28,9 +41,10 @@ class Ranked:
 
 
 def landed_price(offer: dict) -> float | None:
+    """Price + shipping in EUR-equivalent, so offers in different currencies compare fairly."""
     if offer.get("price") is None:
         return None
-    return float(offer["price"]) + float(offer.get("shipping_cost") or 0)
+    return to_eur(float(offer["price"]) + float(offer.get("shipping_cost") or 0), offer.get("currency"))
 
 
 def delivery_days(eta: str | None) -> float | None:
@@ -111,8 +125,9 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
             price_s = 0.2
         else:
             price_s = 1.0 if hi == lo else 1 - (lp - lo) / (hi - lo)
-            if intent.budget_max and lp > intent.budget_max:
-                price_s = max(0.0, price_s - 0.6 * min(1.0, lp / intent.budget_max - 1) - 0.2)
+            budget = to_eur(intent.budget_max, intent.currency) if intent.budget_max else None
+            if budget and lp > budget:
+                price_s = max(0.0, price_s - 0.6 * min(1.0, lp / budget - 1) - 0.2)
         days = delivery_days(r.best_offer.get("delivery_eta")) if r.best_offer else None
         delivery_s = 0.5 if days is None else 1 - min(days, 7) / 7
         prio = providers.get(r.best_offer["provider_id"], {}).get("priority", 100) if r.best_offer else 100

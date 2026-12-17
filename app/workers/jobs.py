@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 
 from app.agent import setup as agent_setup
 from app.config import get_settings
-from app.core import agent, followup, matching, ranking, writer
+from app.core import agent, followup, matching, ranking, smalltalk, writer
 from app.core import context as context_mod
 from app.core import intent as intent_mod
 from app.core import lang as lang_mod
@@ -38,19 +38,41 @@ async def process_chat_turn(
         profile = await repo.get_profile(user_id)
         currency = profile.get("currency") or "EUR"
         country = profile.get("country")
-        ctx = await context_mod.load(conversation_id, current=message)
+        ctx = await context_mod.load(conversation_id, current=message, history_limit=24)
+
+        # user memory: what the user tells us (name, country, likes) is remembered across conversations
+        stored = profile.get("memory") if isinstance(profile.get("memory"), dict) else {}
+        facts = smalltalk.extract_facts(message)
+        memory = smalltalk.merge_memory(stored, facts)
+        if memory != stored:
+            await repo.save_memory(user_id, memory)
+        known = smalltalk.known_facts(memory, ctx.history)  # + facts from the conversation history
 
         if get_settings().llm_enabled:
             try:
-                turn = await agent.run_turn(message, ctx, currency=currency, country=country)
+                turn = await agent.run_turn(message, ctx, currency=currency, country=country, memory=known)
+                if turn.memory:
+                    new = smalltalk.merge_memory(memory, turn.memory)
+                    if new != memory:
+                        await repo.save_memory(user_id, new)
                 await _write_agent_turn(turn, ctx, profile, message, assistant_message_id)
                 return
             except Exception as e:  # noqa: BLE001 - the rules always answer
                 log.warning("LLM agent failed, using rules: %s", e)
 
-        intent = await intent_mod.parse(message, history=ctx.history, currency=currency, country=country,
+        sig = intent_mod.Signals(message)
+        product_ask = bool(sig.shop_verb or sig.budget is not None or sig.brands or sig.models)
+        if smalltalk.is_personal(message) and not product_ask:  # "my name is X", "how are you", "and you?"...
+            reply = smalltalk.respond(message, ctx.history, memory=known, facts=facts)
+            if reply:
+                await _write_smalltalk(reply, ctx, currency, assistant_message_id)
+                return
+
+        # "I'm Nabil and I want argan oil": the introduction is remembered, the rest is the request
+        request = smalltalk.strip_intro(message) if facts.get("name") and product_ask else message
+        intent = await intent_mod.parse(request, history=ctx.history, currency=currency, country=country,
                                         context=ctx, use_llm=False)
-        language = intent.language or lang_mod.detect(message)
+        language = intent.language or lang_mod.detect(request)
 
         if intent.kind == "schedule" and intent.schedule:
             await _write_schedule(intent.schedule, profile, assistant_message_id)
@@ -64,6 +86,16 @@ async def process_chat_turn(
 
         base = ctx.base_intent
         if intent.kind in ("chat", "answer"):
+            reply = smalltalk.respond(message, ctx.history, memory=known, facts=facts)
+            if reply:
+                await _write_smalltalk(reply, ctx, currency, assistant_message_id)
+                return
+            if not base and intent_mod.chat_topic(message) is None:  # unknown text: friendly, never a template loop
+                text = smalltalk.fallback(ctx.history, language=smalltalk.reply_language(message),
+                                          name=known.get("name"))
+                await writer.set_message(assistant_message_id, status="complete", content=text,
+                                         metadata=writer.chat_metadata(currency))
+                return
             what = intent_mod.pretty(base.query) if base else ""
             await writer.reply_chat(
                 assistant_message_id, message, ctx.history, topic=intent_mod.chat_topic(message), currency=currency,
@@ -93,6 +125,13 @@ async def process_chat_turn(
         log.exception("chat turn failed")
         await writer.set_message(assistant_message_id, status="error",
                                  content="Sorry, I couldn't process that. Please try again.")
+
+
+async def _write_smalltalk(reply: smalltalk.Reply, ctx: context_mod.ConversationContext, currency: str,
+                           assistant_message_id: str) -> None:
+    quick = followup.followup_quick_replies() if ctx.has_results else writer.quick_replies(currency)
+    await writer.set_message(assistant_message_id, status="complete", content=reply.text,
+                             metadata={"type": "chat", "quick_replies": quick})
 
 
 async def _write_schedule(d, profile: dict, assistant_message_id: str, content: str | None = None) -> None:

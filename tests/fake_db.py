@@ -1,7 +1,7 @@
 """In-memory stand-in for the PostgREST client, enough to run the whole pipeline in tests."""
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 UNIQUE = {
     "products": ("fingerprint",),
@@ -23,8 +23,16 @@ DEFAULTS = {
 }
 
 
+_last = [datetime.now(UTC)]
+
+
 def _now() -> str:
-    return datetime.now(UTC).isoformat()
+    """Strictly increasing (the Windows clock is coarse: rows created back to back must not tie)."""
+    t = datetime.now(UTC)
+    if t <= _last[0]:
+        t = _last[0] + timedelta(microseconds=1)
+    _last[0] = t
+    return t.isoformat()
 
 
 def _match(row: dict, filters: dict[str, str]) -> bool:

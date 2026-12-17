@@ -113,10 +113,14 @@ async def test_compare_top_2(researched):
     f, conv_id, ctx = researched
     msg = await _say(f, conv_id, "compare top 2")
     assert msg["metadata"]["type"] == "chat"
-    assert ctx.results[0].title in msg["content"] and ctx.results[1].title in msg["content"]
-    assert "€" in msg["content"] and "**" in msg["content"]
+    cmp = msg["metadata"]["compare"]  # structured data: the app renders a table with images
+    assert [p["product_id"] for p in cmp["products"]] == [ctx.results[0].product_id, ctx.results[1].product_id]
+    assert cmp["winner_index"] in (0, 1) and cmp["verdict"] and cmp["rows"][0]["label"] == "Price"
+    assert cmp["products"][0]["image"] and cmp["products"][0]["images"]
+    assert "head-to-head" in msg["content"]
+    assert ctx.results[0].title not in msg["content"]  # no bullet list of full titles in the text
     msg = await _say(f, conv_id, "Compare the first two")
-    assert ctx.results[1].title in msg["content"]
+    assert len(msg["metadata"]["compare"]["products"]) == 2
 
 
 async def test_which_one_is_best(researched):
@@ -322,3 +326,66 @@ async def test_llm_path_gets_context_and_falls_back(monkeypatch):
         assert i.kind == "research" and i.followup.change == "cheaper" and i.query == "hydration bladder"
     finally:
         get_settings.cache_clear()
+
+
+# ------------------------------------------------------------------ compare data
+def _cmp_ctx() -> ConversationContext:
+    imgs = ["https://img.example/a1.jpg", "https://img.example/a2.jpg"]
+    results = [
+        ResultItem(rank=1, product_id="p1", images=imgs, price=5.79, currency="EUR", rating=4.6, review_count=1200,
+                   title="Sony WH-1000XM5 Wireless Headphones, Noise Cancelling, Over Ear - Black, Bluetooth, 30h",
+                   specs={"Capacity": "2 L", "Material": "TPU"}, delivery_eta="1-2 days", in_stock=True),
+        ResultItem(rank=2, product_id="p2", price=4.19, currency="EUR", rating=4.2, review_count=300,
+                   title="Bose Bladder 3L", specs={"capacity": "3 L"}, delivery_eta="3-5 days", in_stock=True),
+        ResultItem(rank=3, product_id="p3", price=60.0, currency="MAD", rating=None, title="JBL Bladder"),
+    ]
+    return ConversationContext(search={"id": "s1", "query": "bladder"}, search_intent=Intent(query="bladder"),
+                               results=results)
+
+
+def test_compare_shape_and_winners():
+    ctx = _cmp_ctx()
+    text, meta = followup.answer(Intent(kind="answer", query="x", followup=followup.FollowUp(type="compare",
+                                                                                           refs=[1, 2])), ctx)
+    c = meta["compare"]
+    assert meta["type"] == "chat" and set(c) == {"products", "rows", "verdict", "winner_index"}
+    p0, p1 = c["products"]
+    assert p0["title"] == "Sony WH-1000XM5 Wireless Headphones" and len(p0["title"]) <= 60
+    assert p0["image"] == "https://img.example/a1.jpg" and p0["images"] == ["https://img.example/a1.jpg",
+                                                                              "https://img.example/a2.jpg"]
+    assert p1["image"] is None and p1["images"] == []
+    assert set(p0) == {"product_id", "title", "image", "images", "price", "currency", "original_price", "rating",
+                       "review_count", "in_stock", "delivery_eta", "badge", "specs"}
+    rows = {r["label"]: r for r in c["rows"]}
+    assert rows["Price"] == {"label": "Price", "values": ["€5.79", "€4.19"], "winner": 1}
+    assert rows["Rating"]["values"] == ["4.6★", "4.2★"] and rows["Rating"]["winner"] == 0
+    assert rows["Reviews"]["winner"] == 0 and rows["Delivery"]["winner"] == 0
+    assert rows["Stock"]["values"] == ["In stock", "In stock"] and rows["Stock"]["winner"] is None
+    assert rows["Capacity"]["values"] == ["2 L", "3 L"] and "Material" not in rows  # only specs both have
+    assert c["winner_index"] == 0 and "#1" in c["verdict"] and c["verdict"] in text
+    assert "head-to-head" in text and "Sony WH-1000XM5 Wireless Headphones, Noise" not in text
+
+
+def test_compare_three_and_refs():
+    ctx = _cmp_ctx()
+    fu = followup.detect("compare top 3", ctx)
+    assert fu.followup.type == "compare" and fu.followup.refs == [1, 2, 3]
+    _, meta = followup.answer(fu, ctx)
+    c = meta["compare"]
+    assert len(c["products"]) == 3 and all(len(r["values"]) == 3 for r in c["rows"])
+    assert c["rows"][0]["winner"] == 1  # 60 MAD (~5.6 EUR) vs 5.79 / 4.19 EUR: compared in EUR-equivalent
+    fu = followup.detect("compare 1 and 3", ctx)
+    assert fu.followup.refs == [1, 3]
+    _, meta = followup.answer(fu, ctx)
+    assert [p["product_id"] for p in meta["compare"]["products"]] == ["p1", "p3"]
+    assert meta["compare"]["rows"][0]["values"] == ["€5.79", "60.00 MAD"]
+
+
+def test_short_titles_in_followups():
+    from app.core.context import short_title
+
+    assert short_title("Apple iPhone 15 Pro 256GB, Titanium, Unlocked") == "Apple iPhone 15 Pro 256GB"
+    assert short_title("Sony WH-1000XM5 - Black") == "Sony WH-1000XM5"
+    assert len(short_title("x" * 20 + " " + "word " * 30)) <= 61
+    text, _ = followup.answer(Intent(kind="answer", query="x", followup=followup.FollowUp(type="best")), _cmp_ctx())
+    assert "Sony WH-1000XM5 Wireless Headphones, Noise" not in text

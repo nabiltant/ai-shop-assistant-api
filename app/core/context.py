@@ -6,6 +6,7 @@ offer updates that offer). Everything here is white-label: no store / provider n
 """
 
 import logging
+import re
 import statistics
 from dataclasses import dataclass, field
 
@@ -20,6 +21,20 @@ log = logging.getLogger(__name__)
 
 MAX_RESULTS = 8
 _SPEC_LIMIT = 8
+_TITLE_CUT = re.compile(r"\s*(?:,|\s[-–—|/]\s|\s\(|\s\[|:\s)")
+
+
+def short_title(title: str | None, cap: int = 60) -> str:
+    """'Hydration Bladder 2L, BPA free, for hiking - Black' -> 'Hydration Bladder 2L' (cut at the first comma /
+    spaced dash / bracket, capped at ~60 chars on a word boundary)."""
+    t = " ".join((title or "").split())
+    m = _TITLE_CUT.search(t, 8)
+    if m:
+        t = t[: m.start()]
+    t = t.strip(" ,-–—|/:")
+    if len(t) > cap:
+        t = t[:cap].rsplit(" ", 1)[0].rstrip(" ,-–—|/:") + "…"
+    return t or (title or "Product")[:cap]
 
 
 @dataclass
@@ -38,6 +53,16 @@ class ResultItem:
     specs: dict[str, str] = field(default_factory=dict)
     badge: str | None = None
     reason: str = ""
+    images: list[str] = field(default_factory=list)
+
+    @property
+    def short(self) -> str:
+        return short_title(self.title)
+
+    @property
+    def eur(self) -> float | None:
+        """Price in EUR-equivalent (for comparing offers priced in different currencies)."""
+        return ranking.to_eur(self.price, self.currency)
 
     @property
     def price_text(self) -> str:
@@ -133,6 +158,7 @@ async def _results(search_id: str) -> list[ResultItem]:
             in_stock=best.get("in_stock"), delivery_eta=best.get("delivery_eta"),
             rating=float(p["rating"]) if p.get("rating") is not None else None,
             review_count=p.get("review_count"), specs=specs, badge=r.get("badge"), reason=r.get("reason") or "",
+            images=[str(u) for u in (p.get("images") or []) if u],
         ))
     out.sort(key=lambda x: x.rank)
     return out
