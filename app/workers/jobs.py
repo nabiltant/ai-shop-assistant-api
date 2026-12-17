@@ -8,9 +8,11 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 from app.agent import setup as agent_setup
+from app.config import get_settings
+from app.core import agent, followup, matching, ranking, writer
 from app.core import context as context_mod
-from app.core import followup, matching, ranking, writer
 from app.core import intent as intent_mod
+from app.core import lang as lang_mod
 from app.core.executors.base import TaskSpec
 from app.core.orchestrator import execute, run_search
 from app.core.schedule_time import next_for_row
@@ -30,24 +32,28 @@ async def process_chat_turn(
 ) -> None:
     """One chat message -> one assistant reply. Never starts a research by itself:
     chat -> normal reply · product -> research OFFER (accepted via POST /v1/messages/{id}/research)
-    · recurring request -> schedule confirmation (POST /v1/messages/{id}/schedule)."""
+    · recurring request -> schedule confirmation (POST /v1/messages/{id}/schedule).
+    LLM configured -> one conversational agent call (app/core/agent.py); on any error -> rule-based path."""
     try:
         profile = await repo.get_profile(user_id)
         currency = profile.get("currency") or "EUR"
+        country = profile.get("country")
         ctx = await context_mod.load(conversation_id, current=message)
-        intent = await intent_mod.parse(message, history=ctx.history, currency=currency,
-                                        country=profile.get("country"), context=ctx)
+
+        if get_settings().llm_enabled:
+            try:
+                turn = await agent.run_turn(message, ctx, currency=currency, country=country)
+                await _write_agent_turn(turn, ctx, profile, message, assistant_message_id)
+                return
+            except Exception as e:  # noqa: BLE001 - the rules always answer
+                log.warning("LLM agent failed, using rules: %s", e)
+
+        intent = await intent_mod.parse(message, history=ctx.history, currency=currency, country=country,
+                                        context=ctx, use_llm=False)
+        language = intent.language or lang_mod.detect(message)
 
         if intent.kind == "schedule" and intent.schedule:
-            d = intent.schedule
-            when = "every day" if d.frequency == "daily" else "every " + ", ".join(_WEEKDAYS[i] for i in
-                                                                                    d.days_of_week)
-            await writer.set_message(
-                assistant_message_id, status="complete",
-                content=f"Want me to do this {when} at {d.time_of_day}?\n“{d.prompt}”",
-                metadata={"type": "schedule_confirm", "state": "pending",
-                          "schedule": d.model_dump() | {"timezone": profile.get("timezone") or "UTC"}},
-            )
+            await _write_schedule(intent.schedule, profile, assistant_message_id)
             return
 
         if intent.kind == "answer" and ctx.results:
@@ -62,26 +68,70 @@ async def process_chat_turn(
             await writer.reply_chat(
                 assistant_message_id, message, ctx.history, topic=intent_mod.chat_topic(message), currency=currency,
                 context_block=ctx.llm_block(),
-                fallback=writer.context_fallback(followup.plural(what), ctx.has_results) if base else None,
+                fallback=writer.context_fallback(followup.plural(what), ctx.has_results, ctx.history)
+                if base else None,
                 quick=followup.followup_quick_replies() if ctx.has_results else None,
+                language=language, use_llm=False,
             )
             return
 
         intent.kind = "research"
+        intent.language = language
         if intent.followup and intent.followup.type == "refine" and base:
             # refinement of the previous research / offer: same product, changed budget / brands / features
             intent.query = intent.query or base.query
             what = intent_mod.pretty(intent.query)
             content, metadata = writer.research_offer(intent, intent_mod.offer_title(intent.query), what,
-                                                      content=followup.refine_text(intent, what))
+                                                      content=followup.refine_text(intent, what),
+                                                      history=ctx.history)
         else:
             title = intent_mod.offer_title(intent.query)
-            content, metadata = writer.research_offer(intent, title, intent_mod.pretty(intent.query))
+            content, metadata = writer.research_offer(intent, title, intent_mod.pretty(intent.query),
+                                                      history=ctx.history)
         await writer.set_message(assistant_message_id, status="complete", content=content, metadata=metadata)
     except Exception:
         log.exception("chat turn failed")
         await writer.set_message(assistant_message_id, status="error",
                                  content="Sorry, I couldn't process that. Please try again.")
+
+
+async def _write_schedule(d, profile: dict, assistant_message_id: str, content: str | None = None) -> None:
+    when = "every day" if d.frequency == "daily" else "every " + ", ".join(_WEEKDAYS[i] for i in d.days_of_week)
+    await writer.set_message(
+        assistant_message_id, status="complete",
+        content=content or f"Want me to do this {when} at {d.time_of_day}?\n“{d.prompt}”",
+        metadata={"type": "schedule_confirm", "state": "pending",
+                  "schedule": d.model_dump() | {"timezone": profile.get("timezone") or "UTC"}},
+    )
+
+
+async def _write_agent_turn(turn: agent.AgentTurn, ctx: context_mod.ConversationContext, profile: dict,
+                            message: str, assistant_message_id: str) -> None:
+    """Same message shapes as the rule-based path; the text is the agent's own reply."""
+    currency = profile.get("currency") or "EUR"
+    reply = writer.scrub_stores(turn.reply)
+    intent = turn.intent
+    if turn.kind == "schedule" and intent and intent.schedule:
+        await _write_schedule(intent.schedule, profile, assistant_message_id, content=reply)
+        return
+    if turn.kind == "research" and intent:
+        intent.country = profile.get("country")
+        title = turn.title or intent_mod.offer_title(intent.query)
+        _, metadata = writer.research_offer(intent, title, intent_mod.pretty(intent.query), content=reply)
+        await writer.set_message(assistant_message_id, status="complete", content=reply, metadata=metadata)
+        return
+    if turn.kind == "answer" and intent and ctx.results:
+        _, metadata = followup.answer(intent, ctx, currency)  # keeps e.g. the track action of the rule path
+        if metadata.get("type") != "chat":  # the agent answered itself (the rules would have offered research)
+            metadata = {"type": "chat", "quick_replies": followup.followup_quick_replies()}
+        if turn.quick_replies:
+            metadata = {**metadata, "quick_replies": turn.quick_replies}
+        await writer.set_message(assistant_message_id, status="complete", content=reply, metadata=metadata)
+        return
+    quick = turn.quick_replies or (followup.followup_quick_replies() if ctx.has_results
+                                   else writer.quick_replies(currency))
+    await writer.set_message(assistant_message_id, status="complete", content=reply,
+                             metadata={"type": "chat", "quick_replies": quick})
 
 
 async def run_research_offer(ctx, *, search_id: str, assistant_message_id: str) -> None:

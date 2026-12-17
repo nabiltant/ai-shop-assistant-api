@@ -15,57 +15,18 @@ from pydantic import ValidationError
 from app.config import get_settings
 from app.core import intent as intent_mod
 from app.core import matching, ranking, writer
-from app.core.executors import api_anything, cache, hermes
+from app.core.executors import api_anything, cache, hermes, page_images
 from app.core.executors.base import Blocked, TaskSpec, Unavailable
+from app.core.lang import country_name
+from app.core.regions import CURRENCY_REGION, EUROZONE, pick_providers, shopping_region
 from app.core.schemas import DiscoverResult, Intent, result_model
 from app.db import repo
 from app.db.postgrest import db, eq, gte
 
 log = logging.getLogger(__name__)
 
-# Profile country is often empty: derive the shopping region from the profile currency instead.
-CURRENCY_REGION = {"EUR": "DE", "USD": "US", "GBP": "GB", "INR": "IN", "CAD": "CA", "AUD": "AU", "JPY": "JP",
-                   "CHF": "CH", "PLN": "PL", "SEK": "SE", "MXN": "MX", "BRL": "BR"}
-EUROZONE = {"DE", "AT", "FR", "IT", "ES", "NL", "BE", "IE", "PT", "FI", "LU", "GR", "SK", "SI", "EE", "LV", "LT",
-            "HR", "CY", "MT"}
-_ALIAS = {"UK": "GB"}
-
-
-def _cc(code: str | None) -> str:
-    c = (code or "").strip().upper()
-    return _ALIAS.get(c, c)
-
-
-def shopping_region(country: str | None, currency: str | None) -> str | None:
-    """The user's country, or the one their currency points to (EUR -> DE, USD -> US, GBP -> GB, INR -> IN...)."""
-    return _cc(country) or CURRENCY_REGION.get((currency or "").upper())
-
-
-def pick_providers(providers: list[dict], country: str | None, currency: str | None, limit: int) -> list[dict]:
-    """Stores for this user: their region's stores first, then global (country = null) ones. Stores of another
-    region are skipped (a EUR user never gets amazon_in / amazon_ca). Blocked / failed stores are skipped too."""
-    region = shopping_region(country, currency)
-    euro = (currency or "").upper() == "EUR" and not _cc(country)
-
-    def tier(p: dict) -> int | None:
-        pc = _cc(p.get("country"))
-        if not region:
-            return 0
-        if pc == region:
-            return 0
-        if not pc:
-            return 1
-        if euro and pc in EUROZONE:  # no country set, pays in EUR: other euro-area stores are still fine
-            return 2
-        return None
-
-    eligible = sorted((p for p in providers if tier(p) is not None), key=tier)  # stable: keeps priority order
-    if not eligible:  # no store for this region at all: better some results than none
-        eligible = list(providers)
-    # stores the setup marked blocked (needs a proxy) or failed are skipped until fixed
-    usable = [p for p in eligible if p.get("setup_status") not in ("blocked", "failed")]
-    eligible = usable or eligible
-    return eligible[:limit]
+# Store choice per user lives in app/core/regions.py (re-exported here for older imports).
+__all__ = ["CURRENCY_REGION", "EUROZONE", "pick_providers", "shopping_region"]
 
 _global_sem: asyncio.Semaphore | None = None
 _provider_sems: dict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(
@@ -91,6 +52,8 @@ async def execute(spec: TaskSpec) -> dict | None:
 
     ladder = [
         ("cache", lambda: cache.run(spec), 2.0),
+        # images: a plain page fetch (og:image / JSON-LD / gallery arrays) before any agent (0 tokens)
+        ("page", lambda: page_images.run(spec), page_images.TIMEOUT_S + 1),
         ("api_anything", lambda: api_anything.run(spec, timeout=timeout), timeout + 1),
         ("hermes", lambda: hermes.run(spec), s.hermes_timeout_s + 2),
     ]
@@ -155,6 +118,8 @@ class SearchRun:
         self._rank_scheduled = False
         self._d_planned = self._d_done = self._e_planned = self._e_done = 0
         self._enriching: set[str] = set()
+        self._images_planned: set[str] = set()  # products with an images task already running
+        self.where = country_name(profile.get("country"))  # "Morocco": only ever said generically
         self._discover_tasks: set[asyncio.Task] = set()
         self._enrich_tasks: set[asyncio.Task] = set()
         self._bg: set[asyncio.Task] = set()
@@ -255,6 +220,8 @@ class SearchRun:
                 self._e_planned -= len(specs) - len(todo)
             if not todo:
                 return
+            if any(sp.task_type == "images" or sp.context.get("full") for sp in todo):
+                self._images_planned.add(product["id"])
             await self._create_task_rows(todo)
             await asyncio.gather(*(self._enrich_one(sp) for sp in todo))
 
@@ -285,8 +252,9 @@ class SearchRun:
         self._d_planned = len(specs)
         if self.message_id:  # white-label: never name the stores
             n = len(provs)
+            where = f" for you in {self.where}" if self.where else ""
             await writer.set_message(self.message_id, status="streaming",
-                                     content=f"Scanning {n} trusted store{'s' if n != 1 else ''}…")
+                                     content=f"Scanning {n} trusted store{'s' if n != 1 else ''}{where}…")
 
         per_store = self.settings.enrich_per_store
 
@@ -332,6 +300,59 @@ class SearchRun:
             grace = min(self.settings.discover_grace_s, max(0.0, wait_s - (time.monotonic() - t0)))
             await asyncio.wait(pending, timeout=grace)
 
+    # ---- photos: every top product should end with a gallery (up to 12 images merged across its offers)
+    async def fill_images(self, product_ids: list[str] | None = None) -> None:
+        """For the top `images_fill_top` ranked products with < 3 images: read the images of their offer pages
+        directly (no agent, 0 tokens). Only when that finds nothing and the product has fewer than
+        `images_hermes_below` images, an images task goes to the agent (Hermes, ~50k tokens), a few at a time."""
+        s = self.settings
+        try:
+            ranked = await self.write_results()
+            ids = [r.product["id"] for r in ranked] or list(product_ids or [])
+            products, offers = await repo.products_with_offers(ids[: s.images_fill_top])
+        except Exception:
+            log.exception("image fill: loading products failed")
+            return
+        by_id = {p["id"]: p for p in products}
+        best = {r.product["id"]: (r.best_offer or {}).get("id") for r in ranked}
+        need = [by_id[i] for i in ids[: s.images_fill_top]
+                if i in by_id and i not in self._images_planned
+                and len(by_id[i].get("images") or []) < cache.MIN_IMAGES]
+        if not need:
+            return
+        hermes_sem = asyncio.Semaphore(max(1, s.images_hermes_concurrency))
+
+        async def one(product: dict) -> None:
+            self._images_planned.add(product["id"])
+            prod_offers = sorted(offers.get(product["id"], []), key=lambda o: o.get("id") != best.get(product["id"]))
+            prod_offers = [o for o in prod_offers if o.get("url") and o.get("provider_id") in self.providers_by_id]
+            found: list[str] = []
+            if page_images.enabled():
+                pages = await asyncio.gather(*(
+                    page_images.fetch_images(o["url"], country=self.country,
+                                             session_key=f"{self.search_id}:{o['provider_id']}")
+                    for o in prod_offers[:3]), return_exceptions=True)
+                for imgs in pages:
+                    if isinstance(imgs, list):
+                        found += imgs
+                if found:
+                    await matching.apply_enrichment("images", {"images": found}, product_id=product["id"],
+                                                    offer_id=None)
+                    return
+            have = len(product.get("images") or [])
+            if have >= s.images_hermes_below or s.hermes_mode == "off" or not prod_offers:
+                return
+            o = prod_offers[0]
+            spec = self._spec("images", self.providers_by_id[o["provider_id"]], url=o["url"],
+                              product_id=product["id"], offer_id=o["id"])
+            spec.context["skip_page"] = True  # just tried
+            async with hermes_sem:
+                await self._create_task_rows([spec])
+                self._e_planned += 1
+                await self._enrich_one(spec)
+
+        await asyncio.gather(*(one(p) for p in need), return_exceptions=True)
+
     async def from_cache(self) -> bool:
         key = self.search.get("normalized_query")
         if not key:
@@ -354,7 +375,8 @@ class SearchRun:
     async def _answer(self, ranked: list[ranking.Ranked]) -> None:
         if not self.message_id:
             return
-        await writer.stream_answer(self.message_id, self.search["query"], ranked, self.providers_by_id)
+        await writer.stream_answer(self.message_id, self.search["query"], ranked, self.providers_by_id,
+                                   where=self.where, language=self.intent.language)
         await writer.set_message(self.message_id, metadata={
             "type": "search_answer",
             "quick_replies": writer.SEARCH_QUICK_REPLIES if ranked else [],
@@ -373,6 +395,8 @@ class SearchRun:
             await self.discover()
         if await self._cancelled():
             return
+        # photos for the top cards that have none / only a thumbnail (e.g. search ops that return image: null)
+        self._track(asyncio.create_task(self.fill_images(list(self.product_ids))), self._enrich_tasks)
         if self.message_id and self.product_ids:
             _, offers = await repo.products_with_offers(self.product_ids)
             n = sum(len(v) for v in offers.values())

@@ -223,6 +223,7 @@ class Intent(BaseModel):
     brands: list[str] = Field(default_factory=list)
     exclude_brands: list[str] = Field(default_factory=list)
     country: str | None = None
+    language: str | None = None  # user's language ("en", "fr", "ar", ...): answers are written in it
     schedule: ScheduleDraft | None = None
     followup: FollowUp | None = Field(default=None, exclude=True)  # never stored with the intent
 

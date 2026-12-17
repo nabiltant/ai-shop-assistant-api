@@ -53,18 +53,38 @@ _SCHEDULE_ACTION = re.compile(r"\b(check|track|price|prices|deal|deals|watch|mon
 _DAYS = {"sunday": 0, "monday": 1, "tuesday": 2, "wednesday": 3, "thursday": 4, "friday": 5, "saturday": 6}
 
 # ------------------------------------------------------------------ small talk
-_GREET = (r"(hi+|hello+|hey+|hiya|heya|yo|howdy|hallo|salut|salam|bonjour|hola|ciao|servus|moin|greetings|"
+_GREET = (r"(hi+|hello+|hey+|hiya|heya|yo|howdy|hallo|salut|salam|bonjour|bonsoir|hola|ciao|servus|moin|"
+          r"greetings|marhaba|ahlan|coucou|guten\s+(tag|morgen|abend)|buenos\s+d[ií]as|buenas|"
+          r"salam\s+(alaykoum|alaikum|aleikum|alikoum)|as+alamu\s+alaykum|"
+          r"مرحبا|السلام\s+عليكم|سلام|اهلا|أهلا|صباح\s+الخير|مساء\s+الخير|"
           r"good\s+(morning|afternoon|evening|day))")
 _SMALL_TALK: list[tuple[str, re.Pattern]] = [
+    # complaints about the assistant itself ("why do you repeat", "you are not smart"): apologise, explain
+    ("meta", re.compile(
+        r"\b(repeat(ing|s|ed)?(?!\s+(the\s+|my\s+|that\s+)?(search|research|order|query))|repetitive|"
+        r"(the\s+)?same\s+(message|messages|answer|answers|reply|replies|text|response)|"
+        r"again\s+and\s+again|copy\s*paste|not\s+(smart|helpful|working|listening|understanding|clever)|"
+        r"stupid|dumb|useless|idiot|"
+        r"(you|u)\s+(don'?t|do\s+not|didn'?t|did\s+not|can'?t|cannot)\s+(understand|get\s+it|listen|help|read)|"
+        r"(that'?s|this\s+is|you'?re|you\s+are|ur)\s+(wrong|bad|annoying|terrible|weird|broken|confusing)|"
+        r"makes?\s+no\s+sense|what\s+are\s+you\s+(talking|saying)|answer\s+(me|my\s+question)|"
+        r"r[ée]p[èe]tes?|pas\s+intelligent|tu\s+comprends\s+pas|wiederholst|nicht\s+schlau|repites|"
+        r"تكرر|نفس\s+الكلام|لا\s+تفهم|غبي)",
+        re.IGNORECASE)),
+    ("confused", re.compile(r"^\W*(\?+|huh|what|wut|eh|hein|quoi|wie\s+bitte|que|qué|ماذا|شنو)\W*$", re.IGNORECASE)),
+    ("bot", re.compile(r"\b(are|r)\s+(you|u)\s+(a\s+|an\s+)?(bot|robot|human|real|real\s+person|ai|machine|"
+                       r"chatgpt|person)\b|\bt'?es\s+un\s+(robot|bot)\b|هل\s+أنت\s+(روبوت|انسان|إنسان)",
+                       re.IGNORECASE)),
     ("greeting", re.compile(rf"^\W*{_GREET}(\s+(there|everyone|all|friend|buddy|bot|assistant|again))?[\s\W]*$",
                             re.IGNORECASE)),
-    ("thanks", re.compile(r"\b(thanks?|thank\s+(you|u)|thx|ty|cheers|appreciate it|merci|danke)\b", re.IGNORECASE)),
+    ("thanks", re.compile(r"\b(thanks?|thank\s+(you|u)|thx|ty|cheers|appreciate it|merci|danke|gracias|"
+                          r"chokran|shukran)\b|شكرا|شكراً", re.IGNORECASE)),
     ("bye", re.compile(r"^\W*(bye+|goodbye|good\s*night|see\s+(you|ya)|cya|later)\b", re.IGNORECASE)),
     ("how_are_you", re.compile(r"\b(how\s+(are|r)\s+(you|u)|how'?s\s+it\s+going|how\s+are\s+things|what'?s\s+up|"
                                r"wassup|sup\b|how\s+do\s+you\s+do|how\s+is\s+your\s+day)", re.IGNORECASE)),
     ("about", re.compile(r"\b(who\s+are\s+you|what\s+are\s+you|what\s+can\s+you\s+do|what\s+do\s+you\s+do|"
                          r"how\s+do\s+you\s+work|how\s+does\s+(this|it|the\s+app)\s+work|what\s+is\s+this|"
-                         r"your\s+name|are\s+you\s+(a\s+)?(bot|robot|human|ai|real|chatgpt)|"
+                         r"your\s+name|"
                          r"what\s+(else\s+)?can\s+i\s+(do|ask)|introduce\s+yourself)", re.IGNORECASE)),
     ("help", re.compile(r"^\W*(help|help\s+me|i\s+need\s+(some\s+)?help|can\s+you\s+help(\s+me)?|support|"
                         r"how\s+do\s+i\s+use\s+(this|it|the\s+app)|what\s+should\s+i\s+(say|ask|type))[\s\W]*$",
@@ -80,9 +100,32 @@ _SHOP_VERBS = re.compile(
     r"\b(buy|buying|purchase|order|shop(ping)?\s+for|find|search(ing)?\s+for|look(ing)?\s+for|compare|comparing|"
     r"recommend|recommendation|suggest|suggestion|need|want|get\s+me|price\s+of|prices?\s+for|how\s+much\s+(is|are|"
     r"does|do)|cheapest|best|top\s+\d+|deals?\s+(on|for)|alternative\s+to|vs\.?|versus|worth\s+(it|buying)|"
-    r"should\s+i\s+(buy|get)|gift\s+for|upgrade\s+my|replace\s+my|in\s+stock)\b",
+    r"should\s+i\s+(buy|get)|gift\s+for|upgrade\s+my|replace\s+my|in\s+stock|"
+    # French / German / Spanish / Darija shopping verbs
+    r"je\s+cherche|cherche|je\s+veux|je\s+voudrais|j'aimerais|j'ai\s+besoin|besoin\s+d|acheter|trouve[rz]?\s+moi|"
+    r"ich\s+suche|ich\s+brauche|ich\s+m[öo]chte|kaufen|busco|quiero|necesito|comprar|bghit|bghina)\b",
     re.IGNORECASE,
 )
+# French / German / Spanish filler removed from the search terms (only when the message is in that language)
+_FILLER_I18N = re.compile(
+    r"(?<![\w'])(?:l|d|j|qu)'|\b(je|cherche|veux|voudrais|aimerais|ai|besoin|de|du|des|un|une|le|la|les|acheter|"
+    r"trouver|trouvez|moi|svp|s'il|vous|plait|plaît|pour|meilleure?s?|pas\s+cher|ich|suche|brauche|m[öo]chte|kaufen|"
+    r"eine?[nmr]?|der|die|das|bitte|gute[nr]?|g[üu]nstige[nr]?|busco|quiero|necesito|comprar|una?|unos|unas|el|los|"
+    r"las|por\s+favor|mejor(es)?|barat[oa]s?|bghit|bghina|chi)\b",
+    re.IGNORECASE,
+)
+# a short message made of these is not a product name ("I'm bored", "not now", "test")
+_NOT_NOUN_PHRASE = {
+    "i", "you", "u", "he", "she", "we", "they", "me", "im", "i'm", "am", "is", "are", "was", "were", "be", "been",
+    "do", "does", "did", "don't", "dont", "can", "can't", "cant", "will", "won't", "would", "should", "have",
+    "has", "had", "not", "it's", "its", "that's", "there", "here", "yes", "no", "ok", "okay", "lol", "haha",
+    "bored", "tired", "sad", "happy", "angry", "test", "testing", "nothing", "nevermind", "never", "mind",
+    "maybe", "later", "now", "why", "how", "what", "who", "when", "where", "please", "sorry", "bot", "robot",
+    "stupid", "dumb", "smart", "hi", "hello", "hey", "bye", "thanks", "thank", "joke", "weather", "news",
+    "love", "hate", "fine", "good", "bad", "cool", "nice", "wow", "oops", "idk", "dunno", "whatever", "again",
+    "wait", "stop", "start", "continue", "go", "yo", "ah", "oh", "hmm", "and", "or", "but", "so", "really",
+    "same", "this", "that", "it", "them", "him", "her", "your", "yours", "mine",
+}
 
 _WANT_TO_DO = re.compile(r"\b(want|need)\s+(to|you\s+to)\s+(?!buy|get|find|purchase|order|compare|replace|upgrade|"
                          r"try|see|know\s+the\s+price)\w+", re.IGNORECASE)
@@ -209,7 +252,8 @@ _NOT_MODEL = re.compile(
 _UNIT = re.compile(r"^\d+(gb|tb|mb|mah|wh|hz|w|v|inch|in|cm|mm|kg|ml|l|mp|fps|core|cores)$", re.IGNORECASE)
 
 _FILLER = re.compile(
-    r"\b(hi+|hello|hey|please|pls|can you|could you|would you|help me|find|show|me|i want|i need|i would like|"
+    r"\b(hi+|hello|hey|please|pls|can you|could you|would you|help me|find|show|me|i want|i need|need|want|wanna|"
+    r"i would like|"
     r"i'd like|i am|i'm|looking for|look for|shopping for|search(?: for)?|the|a|an|best|good|great|nice|"
     r"cheap(?:est)?|top|buy|purchase|recommend(?:ation)?s?|suggest(?:ion)?s?|some|for me|to|get|compare|"
     r"what is|what's|which|should i|do you have|is there|any|new|price of|prices of|price for|options?|"
@@ -449,14 +493,36 @@ def _schedule_draft(text: str, query: str) -> ScheduleDraft:
 
 
 # ------------------------------------------------------------------ rule-based classifier
+_TOKEN_ANY = re.compile(r"[^\W\d_][\w'-]*|\d[\w.,-]*", re.UNICODE)
+
+
+def looks_like_product(text: str, query: str, language: str = "en") -> bool:
+    """A short noun phrase that isn't small talk: "argan oil", "olive oil 1L", "something for dry skin",
+    "huile d'argan". Everything with 1-6 words, no question word in front, no pronoun / verb / small-talk word,
+    and at least one real content word is treated as a product name (offered as research, never started)."""
+    if language == "ar" or not query:
+        return False
+    words = [w.lower() for w in _TOKEN_ANY.findall(text)]
+    if not 1 <= len(words) <= 6 or _QUESTION.match(text) or chat_topic(text):
+        return False
+    if any(w in _NOT_NOUN_PHRASE for w in words):
+        return False
+    content = [w for w in _content_words(query) if re.search(r"[^\W\d_]{3,}", w)]
+    return bool(content)
+
+
 def rule_based(message: str, default_currency: str = "EUR") -> Intent:
+    from app.core import lang as lang_mod
+
     text = message.strip()
+    language = lang_mod.detect(text)
     sig = Signals(text)
     currency = sig.currency_code or default_currency
-    base = {"currency": currency, "budget_max": sig.budget, "category": sig.category, "brands": sig.brands}
+    base = {"currency": currency, "budget_max": sig.budget, "category": sig.category, "brands": sig.brands,
+            "language": language}
 
     def chat() -> Intent:
-        return Intent(kind="chat", query=text, currency=currency)
+        return Intent(kind="chat", query=text, currency=currency, language=language)
 
     if not text:
         return chat()
@@ -471,6 +537,8 @@ def rule_based(message: str, default_currency: str = "EUR") -> Intent:
         query = normalize_query(q) or normalize_query(query_src) or text
         return Intent(kind="schedule", query=query, schedule=_schedule_draft(text, query), **base)
 
+    if language in ("fr", "de", "es"):
+        query_src = _FILLER_I18N.sub(" ", query_src)
     query = normalize_query(query_src)
     content = _content_words(query)
     topic = chat_topic(text)
@@ -479,7 +547,8 @@ def rule_based(message: str, default_currency: str = "EUR") -> Intent:
         return chat()
     if topic and topic != "ack":
         # small talk wins unless the message clearly also asks for a product ("hi, I need a laptop")
-        if sig.strong and (sig.shop_verb or sig.budget is not None or sig.brands or sig.models):
+        if topic not in ("meta", "confused", "bot") and sig.strong and (
+                sig.shop_verb or sig.budget is not None or sig.brands or sig.models):
             return Intent(kind="research", query=query, **base)
         return chat()
     if sig.strong:
@@ -489,20 +558,23 @@ def rule_based(message: str, default_currency: str = "EUR") -> Intent:
         if sig.strong_verb:
             return Intent(kind="research", query=query, **base)
         return chat()
-    if sig.shop_verb or sig.budget is not None:
+    if (sig.shop_verb or sig.budget is not None) and language != "ar":
+        return Intent(kind="research", query=query, **base)
+    if looks_like_product(text, query, language):
         return Intent(kind="research", query=query, **base)
     return chat()
 
 
 async def parse(message: str, *, history: list[dict] | None = None, currency: str = "EUR",
-                country: str | None = None, context: "ConversationContext | None" = None) -> Intent:
+                country: str | None = None, context: "ConversationContext | None" = None,
+                use_llm: bool = True) -> Intent:
     """chat | research | schedule | answer. With a conversation `context` (previous research + results),
     follow-ups are understood: refinements become a research intent with followup.type == "refine",
     questions about the results become kind "answer" (see app/core/followup.py)."""
     from app.core import followup
 
     s = get_settings()
-    if s.llm_enabled:
+    if s.llm_enabled and use_llm:
         try:
             msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
             block = context.llm_block() if context else ""
@@ -512,7 +584,7 @@ async def parse(message: str, *, history: list[dict] | None = None, currency: st
                 if h.get("role") in ("user", "assistant") and h.get("content"):
                     msgs.append({"role": h["role"], "content": h["content"][:500]})
             msgs.append({"role": "user", "content": message})
-            data = llm.extract_json(await llm.complete(msgs, temperature=0, max_tokens=500, timeout=10))
+            data = llm.extract_json(await llm.complete(msgs, temperature=0, max_tokens=1500))
             if not data.get("currency"):
                 data["currency"] = currency
             data["query"] = data.get("query") or ""
@@ -540,4 +612,8 @@ async def parse(message: str, *, history: list[dict] | None = None, currency: st
             log.warning("LLM intent parsing failed, using rules: %s", e)
     intent = followup.detect(message, context) or rule_based(message, currency)
     intent.country = country
+    if intent.language is None:
+        from app.core import lang as lang_mod
+
+        intent.language = lang_mod.detect(message)
     return intent

@@ -5,7 +5,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api import admin, chat, health, messages, schedules, searches
+from app.api import admin, chat, health, links, messages, schedules, searches
 from app.config import get_settings
 from app.core.http import close_all
 from app.db.postgrest import DBError
@@ -55,3 +55,4 @@ app.include_router(messages.router)
 app.include_router(searches.router)
 app.include_router(schedules.router)
 app.include_router(admin.router)
+app.include_router(links.router)

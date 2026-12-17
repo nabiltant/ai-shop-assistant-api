@@ -43,7 +43,8 @@ and use `src/lib/api.ts`.
 | POST | `/v1/admin/bootstrap` | `X-Admin-Key`: Hermes learns api-anything ops for every store (one-time setup) |
 | POST | `/v1/admin/providers/{id}/learn` | `X-Admin-Key`: learn / repair one store |
 | GET | `/v1/admin/stats` | `X-Admin-Key`: executor mix (cache / api_anything / hermes), latency, tokens |
-| GET | `/health` | liveness (`?deep=true` also checks Supabase) |
+| GET | `/v1/go?url=<offer url>` | JWT. `{"url": <link for the user's country>, "country": "MA" \| null}` (see "Links per country") |
+| GET | `/health` | liveness (`?deep=true` also checks Supabase). Shows `llm` (bool) and `llm_model` (model name, never the key) |
 
 Simple CRUD (saved products, tracking, notifications, profile) goes **directly from the app to Supabase** under RLS.
 
@@ -61,7 +62,26 @@ Simple CRUD (saved products, tracking, notifications, profile) goes **directly f
 Declining a research offer inserts a short `chat` reply. White-label: no assistant text, ranking `reason` or
 progress line ever names a store or domain ("Scanning 4 trusted stores…", "Comparing 12 offers…").
 New, optional fields (old apps can ignore them): `chat.action`, `offer.exclude_brands`, `offer.refines`
-(`cheaper | budget | brands | exclude | must_have | more | premium`, only on refinement offers).
+(`cheaper | budget | brands | exclude | must_have | more | premium`, only on refinement offers),
+`offer.intent.language` (ISO 639-1 of the user's message; the answer is written in it). With an LLM configured,
+`chat.quick_replies` are written by the model in the user's language, and `research_offer` / `schedule_confirm`
+texts are the model's own words (same metadata).
+
+### How replies are written
+- **LLM configured** (`LLM_*`): one call per chat turn (`app/core/agent.py`). The model gets a system prompt
+  ("AI Shop Assistant", a warm, concise shopping expert), the user's country / currency, the conversation's
+  previous research (intent + ranked results with prices, stock, delivery, ratings, key specs), its own last
+  replies (never repeated) and the recent history, and returns JSON `{kind: chat|research|schedule|answer, reply,
+  language, intent, followup, schedule, quick_replies}`. It recommends, compares and explains trade-offs from the
+  stored data plus general product knowledge, proposes research for products it hasn't researched, never invents
+  prices / stock, never names stores, answers in the user's language (Arabic, Darija, French, English, German...)
+  and uses **bold** for product names and prices. Any error / timeout (~20 s) / invalid JSON -> the rules below.
+- **Rules** (no LLM, or fallback): small talk and complaints get varied replies (several variants per reply type,
+  never the same text twice in a row in a conversation); "why do you repeat?", "you are not smart", "?" get a
+  specific apology. Any product-like message becomes a research offer: shopping verbs + a noun phrase ("I want
+  argan oil", "need a gift for my mom") and short noun phrases of 1-6 words that aren't greetings / questions /
+  small talk ("Argan oil", "olive oil 1L", "something for dry skin", "huile d'argan"). Language is detected
+  roughly (Arabic script -> Arabic, common French / German / Spanish words) for greetings, fallbacks and offers.
 
 ### Follow-ups (conversation memory)
 Every chat turn loads a conversation context (`app/core/context.py`): the recent history, the latest
@@ -107,11 +127,15 @@ app/
   deps.py            Supabase JWT verification (HS256 secret or JWKS)
   api/               chat, searches, schedules, admin, health
   core/
-    intent.py        intent: chat | research | schedule | answer (rule-based classifier; LLM optional)
+    agent.py         LLM conversational agent: one JSON call per chat turn (chat | research | schedule | answer)
+    intent.py        intent: chat | research | schedule | answer (rule-based classifier, the fallback)
+    lang.py          rough language detection for rule-based replies + country names
+    regions.py       which stores a user gets (country -> ordered store regions)
+    links.py         offer links rewritten for the user's country (GET /v1/go)
     context.py       conversation memory: history + last search intent + ranked results + open offer
     followup.py      follow-ups: refinements -> new research offer, questions -> answers from stored results
     orchestrator.py  discover wave → dedupe → enrich wave → rank → stream answer
-    executors/       cache.py · api_anything.py · hermes.py  (the executor ladder)
+    executors/       cache.py · page_images.py · api_anything.py · hermes.py  (the executor ladder)
     matching.py      product fingerprint (GTIN → brand|model → title) + catalog upserts
     ranking.py       deterministic score + badges (LLM only writes the text)
     writer.py        chat replies, research offers, streamed answers (white-label: no store names)
@@ -174,14 +198,84 @@ Set `API_ANYTHING_URL` and `API_ANYTHING_TOKEN` (from `~/.api-anything/serve-tok
 `provider_operations.operation` is the op name, or `op:argname` when the op's input isn't `query`/`url`.
 After 3 failures in a row an op is marked `broken` and re-learned by the hourly repair job.
 
-**LLM** for intent + answer text (optional, any OpenAI-compatible API): `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`.
-Without it, the rule-based classifier (greetings / small talk -> chat; product categories, brands, model numbers,
-budgets, shopping verbs -> research offer; "every ..." -> schedule) and templated replies are used.
-Hermes is never used for chat replies or intent: it only does store research.
+**LLM** (the conversational agent + research answer text; strongly recommended). Any OpenAI-compatible Chat
+Completions API: `POST {LLM_BASE_URL}/chat/completions` with `Authorization: Bearer {LLM_API_KEY}`. Without it,
+the rule-based path (above) is used. Hermes is never used for chat replies or intent: it only does store research.
 
-**Stores per user**: the profile `country` picks the stores (plus global ones). When it is empty, the currency
-decides (EUR -> DE + other euro-area stores, USD -> US, GBP -> GB/UK, INR -> IN, CAD -> CA); stores of other
-regions are skipped. Blocked / failed stores are skipped.
+| Provider | `LLM_BASE_URL` | `LLM_MODEL` (example) | `LLM_API_KEY` |
+|---|---|---|---|
+| Anthropic (OpenAI-compatible endpoint) | `https://api.anthropic.com/v1/` | `claude-haiku-5-5` (fast, cheap) or `claude-sonnet-5-5` | Claude Console API key |
+| OpenAI | `https://api.openai.com/v1` | `gpt-4.1-mini` | OpenAI key |
+| OpenRouter | `https://openrouter.ai/api/v1` | `anthropic/claude-haiku-5-5`, `openai/gpt-4.1-mini`, ... | OpenRouter key |
+
+Optional: `LLM_TIMEOUT_S` (default 20; on timeout the rules answer), `LLM_OMIT_TEMPERATURE` (default auto:
+temperature is not sent to Claude models / api.anthropic.com, which reject temperature < 1 there),
+`LLM_EXTRA_HEADERS` / `LLM_EXTRA_BODY` (JSON merged into every request, e.g.
+`LLM_EXTRA_HEADERS={"anthropic-workspace-id": "wrkspc_..."}` for an organization-scoped Anthropic key, or
+OpenRouter's `{"HTTP-Referer": "...", "X-Title": "AI Shop Assistant"}`). No `response_format` is sent (Anthropic's
+compatibility layer only accepts a strict `json_schema` there): JSON is requested in the prompt and parsed
+tolerantly. Anthropic notes its OpenAI-compatible layer is meant mainly for testing/comparing models; it works
+for this use, and the native Messages API would be the long-term option. Check `GET /health` -> `llm_model`.
+
+**Stores per user** (`app/core/regions.py`): the profile `country` (ISO-2, set in the app) is the source of truth.
+When it is empty, the profile currency points to a region (EUR -> DE, USD -> US, GBP -> GB, INR -> IN,
+CAD -> CA, MAD -> MA, DZD -> DZ, TND -> TN, AED -> AE, SAR -> SA, ...). Stores are picked in this order
+(`*` = global stores, `providers.country` null: AliExpress, eBay, ...); stores of regions not listed are skipped,
+blocked / failed stores are always skipped, at most `MAX_PROVIDERS_PER_SEARCH`:
+
+| User country | Store regions, in order |
+|---|---|
+| MA | `*`, FR, ES |
+| DZ, TN | `*`, FR |
+| DE | DE, `*` |
+| AT / CH | AT / CH, DE, `*` |
+| FR | FR, `*` |
+| BE | BE, FR, `*` |
+| LU | LU, FR, DE, `*` |
+| NL | NL, DE, `*` |
+| ES / IT | own, `*` |
+| GB | GB, `*` |
+| IE | IE, GB, `*` |
+| US / CA / IN / AE | own, `*` |
+| SA | SA, AE, `*` |
+| no country, currency EUR | DE, `*`, any euro-area store |
+| other euro-area country | own, `*`, DE, FR |
+| any other country | own, `*`, US |
+| nothing known | `*`, US |
+
+If no store matches at all, every enabled store is used (better some results than none). Research progress and
+answers mention the country only generically ("Scanning 4 trusted stores for you in Morocco…"), never a store.
+
+**Links per country** (`app/core/links.py`, `GET /v1/go`). Products and offers are shared by all users, so links
+are stored as the store returned them and rewritten when opened. The Expo app implements the same table
+client-side; keep both in sync:
+
+| Link | Rewritten to |
+|---|---|
+| any `amazon.*` URL with an ASIN (`/dp/X`, `/gp/product/X`, `/gp/aw/d/X`, `/product/X`) | `https://www.<marketplace>/dp/<ASIN>` (query / tracking dropped) |
+| any `aliexpress.*` item (`/item/<id>.html`, `?productId=<id>`) | `https://www.aliexpress.com/item/<id>.html` |
+| anything else (incl. amazon search pages, `amzn.to`) | unchanged |
+
+Amazon marketplace per country: US amazon.com · CA amazon.ca · MX amazon.com.mx · BR amazon.com.br ·
+GB/UK/IE amazon.co.uk · DE/AT/CH/LI amazon.de · FR/MC/LU amazon.fr · BE amazon.com.be · **MA/DZ/TN amazon.fr** ·
+ES/PT amazon.es · IT amazon.it · NL amazon.nl · PL amazon.pl · SE amazon.se · TR amazon.com.tr · EG amazon.eg ·
+AE amazon.ae · SA amazon.sa · IN amazon.in · JP amazon.co.jp · AU amazon.com.au · SG amazon.sg ·
+every other country amazon.com. `/v1/go` uses the profile country, or the currency's region when it is empty.
+
+**Product photos**. Every product should end with a gallery of up to 12 images merged across its offers:
+1. discover keeps every image a store's search result has (Amazon gives galleries; AliExpress' search op gives
+   `image: null`);
+2. per-store enrichment (`images` tasks) tries the cache, then a **direct page fetch**
+   (`app/core/executors/page_images.py`: a browser-like GET of the offer page, through `PROXY_URL_TEMPLATE` when
+   set, reading `og:image` / `twitter:image` / JSON-LD `image` / Amazon `hiRes` / AliExpress `imagePathList` and
+   `"images": [...]` arrays; AliExpress `_50x50` style suffixes are stripped to the full-size image), then
+   api-anything, then Hermes;
+3. after discover, the top `IMAGES_FILL_TOP` (6) ranked products with < 3 images get the direct page fetch over
+   up to 3 of their offers, whatever the store. Only when that finds nothing and the product has fewer than
+   `IMAGES_HERMES_BELOW` (1) images, a Hermes images task runs (~50k tokens each, `IMAGES_HERMES_CONCURRENCY` at
+   a time). Direct fetches are recorded as executor `api_anything` tier 1 in `agent_tasks` (the table's check
+   constraint has no separate value). `IMAGES_DIRECT_FETCH=false` disables them; `HERMES_MODE=mock` never
+   fetches real pages.
 
 ## Production
 
@@ -194,6 +288,6 @@ repair hourly). Set `INLINE_WORKER=false` and `REDIS_URL`.
 ## Development
 
 ```powershell
-uv run pytest        # classifier, white-label, images, offers/schedules endpoints, end-to-end pipeline (mock Hermes)
+uv run pytest        # classifier, agent (mocked LLM), white-label, images, regions, links, endpoints, pipeline (mock Hermes)
 uv run ruff check app tests scripts
 ```

@@ -16,6 +16,7 @@ async def health(deep: bool = False) -> dict:
         "hermes_mode": s.hermes_mode,
         "api_anything": s.api_anything_enabled,
         "llm": s.llm_enabled,
+        "llm_model": s.llm_model if s.llm_enabled else None,  # never the key
         "proxy": bool(s.proxy_url_template),
     }
     if deep:

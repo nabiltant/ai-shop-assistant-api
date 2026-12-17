@@ -1,3 +1,4 @@
+import json
 import os
 from functools import lru_cache
 from typing import Annotated, Literal
@@ -29,6 +30,13 @@ class Settings(BaseSettings):
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_model: str = ""
+    llm_timeout_s: float = 20.0
+    # None = auto: temperature is left out for Claude models / api.anthropic.com (they reject temperature < 1)
+    llm_omit_temperature: bool | None = None
+    # extra JSON merged into every request body / extra headers (e.g. {"anthropic-workspace-id": "..."},
+    # OpenRouter's {"HTTP-Referer": "...", "X-Title": "..."})
+    llm_extra_body: Annotated[dict, NoDecode] = Field(default_factory=dict)
+    llm_extra_headers: Annotated[dict, NoDecode] = Field(default_factory=dict)
 
     # Hermes
     hermes_mode: Literal["off", "mock", "http"] = "mock"
@@ -72,6 +80,13 @@ class Settings(BaseSettings):
     global_concurrency: int = 64
     per_provider_concurrency: int = 6
     search_cache_hours: int = 6
+    # Product photos: after discover, the top N products with < 3 images get their gallery from the offer pages
+    # (cheap direct page fetch first; Hermes images task only when that finds nothing and the product has fewer
+    # than `images_hermes_below` images, max `images_hermes_concurrency` at a time; ~50k tokens each)
+    images_fill_top: int = 6
+    images_direct_fetch: bool = True
+    images_hermes_below: int = 1
+    images_hermes_concurrency: int = 2
 
     @field_validator("cors_origins", mode="before")
     @classmethod
@@ -79,6 +94,18 @@ class Settings(BaseSettings):
         if isinstance(v, str):
             return [o.strip() for o in v.split(",") if o.strip()]
         return v
+
+    @field_validator("llm_omit_temperature", mode="before")
+    @classmethod
+    def _empty_is_auto(cls, v: object) -> object:
+        return None if isinstance(v, str) and not v.strip() else v
+
+    @field_validator("llm_extra_body", "llm_extra_headers", mode="before")
+    @classmethod
+    def _json_dict(cls, v: object) -> object:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return {}
+        return json.loads(v) if isinstance(v, str) else v
 
     @property
     def llm_enabled(self) -> bool:
