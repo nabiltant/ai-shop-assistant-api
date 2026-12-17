@@ -21,43 +21,52 @@ log = logging.getLogger(__name__)
 
 
 # --------------------------------------------------------------------------- chat
+_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+
 async def process_chat_turn(
     ctx, *, conversation_id: str, user_id: str, message: str, assistant_message_id: str
 ) -> None:
+    """One chat message -> one assistant reply. Never starts a research by itself:
+    chat -> normal reply · product -> research OFFER (accepted via POST /v1/messages/{id}/research)
+    · recurring request -> schedule confirmation (POST /v1/messages/{id}/schedule)."""
     try:
         profile = await repo.get_profile(user_id)
+        currency = profile.get("currency") or "EUR"
         hist = await repo.history(conversation_id)
-        intent = await intent_mod.parse(message, history=hist[:-1], currency=profile.get("currency") or "EUR",
+        intent = await intent_mod.parse(message, history=hist[:-1], currency=currency,
                                         country=profile.get("country"))
-
-        if intent.kind == "chat":
-            await writer.stream_chat(assistant_message_id, hist)
-            return
 
         if intent.kind == "schedule" and intent.schedule:
             d = intent.schedule
-            when = ("every day" if d.frequency == "daily" else
-                    "every " + ", ".join(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][i] for i in d.days_of_week))
+            when = "every day" if d.frequency == "daily" else "every " + ", ".join(_WEEKDAYS[i] for i in
+                                                                                    d.days_of_week)
             await writer.set_message(
                 assistant_message_id, status="complete",
                 content=f"Want me to do this {when} at {d.time_of_day}?\n“{d.prompt}”",
-                metadata={"type": "schedule_confirm",
+                metadata={"type": "schedule_confirm", "state": "pending",
                           "schedule": d.model_dump() | {"timezone": profile.get("timezone") or "UTC"}},
             )
             return
 
-        search = (await db.insert("searches", {
-            "user_id": user_id, "conversation_id": conversation_id, "query": intent.query,
-            "normalized_query": intent_mod.cache_key(intent, profile.get("country")),
-            "intent": intent.model_dump(mode="json"), "source": "chat",
-        }))[0]
-        await writer.set_message(assistant_message_id, search_id=search["id"], status="streaming",
-                                 content="Looking for the best offers…")
-        await run_search(search["id"], assistant_message_id)
+        if intent.kind == "chat":
+            await writer.reply_chat(assistant_message_id, message, hist, topic=intent_mod.chat_topic(message),
+                                    currency=currency)
+            return
+
+        intent.kind = "research"
+        title = intent_mod.offer_title(intent.query)
+        content, metadata = writer.research_offer(intent, title, intent_mod.pretty(intent.query))
+        await writer.set_message(assistant_message_id, status="complete", content=content, metadata=metadata)
     except Exception:
         log.exception("chat turn failed")
         await writer.set_message(assistant_message_id, status="error",
                                  content="Sorry, I couldn't process that. Please try again.")
+
+
+async def run_research_offer(ctx, *, search_id: str, assistant_message_id: str) -> None:
+    """The user accepted a research offer: the search row and the answer message already exist."""
+    await run_search(search_id, assistant_message_id)
 
 
 async def run_search_job(ctx, *, search_id: str, assistant_message_id: str | None = None) -> None:
@@ -85,7 +94,7 @@ async def run_schedule(ctx, *, schedule_id: str, manual: bool = False) -> None:
         conv_id = await _conversation_for_schedule(schedule)
         intent = await intent_mod.parse(schedule["prompt"], currency=profile.get("currency") or "EUR",
                                         country=profile.get("country"))
-        intent.kind = "search"
+        intent.kind = "research"
         if schedule.get("product_id") and not intent.query:
             p = await db.select_one("products", columns="title", filters={"id": eq(schedule["product_id"])})
             intent.query = p["title"] if p else schedule["title"]
@@ -220,11 +229,10 @@ async def _evaluate_alert(t: dict, product: dict, offers: list[dict]) -> int:
         update["last_seen_price"] = None  # out of stock -> enables a back_in_stock alert later
 
     if kind and best:
-        store = (await repo.providers_by_id()).get(best["provider_id"], {}).get("name", "a store")
         cur = best.get("currency") or t.get("currency")
         titles = {"target_reached": "🎯 Target price reached", "price_drop": "📉 Price drop",
                   "back_in_stock": "✅ Back in stock"}
-        body = f"{product['title'][:80]} is now {ranking.money(price, cur)} at {store}"
+        body = f"{product['title'][:80]} is now {ranking.money(price, cur)}"  # white-label: no store names
         if kind == "price_drop" and last:
             body += f" (-{round(100 * (1 - price / last))}%)"
         await notify_and_push(t["user_id"], kind, titles[kind], body, product_id=product["id"],
@@ -265,6 +273,7 @@ async def repair_tick(ctx) -> int:
 JOBS = {
     "process_chat_turn": process_chat_turn,
     "run_search_job": run_search_job,
+    "run_research_offer": run_research_offer,
     "run_schedule": run_schedule,
     "scheduler_tick": scheduler_tick,
     "refresh_product": refresh_product,

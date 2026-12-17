@@ -37,8 +37,10 @@ _ALIASES = {
     "price": ("price", "currentPrice", "current_price", "salePrice", "sale_price", "amount", "priceValue"),
     "original_price": ("original_price", "originalPrice", "listPrice", "list_price", "wasPrice", "rrp"),
     "currency": ("currency", "currencyCode", "priceCurrency"),
-    "image": ("image", "imageUrl", "image_url", "thumbnail", "img", "picture"),
-    "images": ("images", "gallery", "imageUrls", "image_urls", "pictures"),
+    "image": ("image", "imageUrl", "image_url", "img", "img_url", "imgUrl", "mainImage", "main_image",
+              "primaryImage", "picture", "photo", "thumbnail", "thumbnailUrl", "thumbnail_url", "thumb", "src"),
+    "images": ("images", "gallery", "imageUrls", "image_urls", "imageList", "image_list", "pictures", "photos",
+               "media", "additionalImages", "additional_images", "hiResImages", "galleryImages", "thumbnails"),
     "rating": ("rating", "stars", "averageRating", "ratingValue", "score"),
     "review_count": ("review_count", "reviewCount", "reviews", "ratingCount", "numReviews"),
     "in_stock": ("in_stock", "inStock", "available", "availability", "isAvailable"),
@@ -86,7 +88,9 @@ _ASIN = re.compile(r"/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})")
 
 
 def _absolute(url: Any, domain: str | None) -> Any:
-    if isinstance(url, str) and url.startswith("/") and not url.startswith("//") and domain:
+    if isinstance(url, str) and url.startswith("//"):
+        return "https:" + url
+    if isinstance(url, str) and url.startswith("/") and domain:
         return f"https://www.{domain.removeprefix('www.')}{url}"
     return url
 
@@ -100,6 +104,23 @@ def product_url(rec: dict, domain: str | None) -> str | None:
         if needle in d and rec.get(key) and d:
             return pattern.format(domain=d, id=rec[key])
     return None
+
+
+def image_list(rec: dict, domain: str | None) -> list[str]:
+    """Every image a record carries (main image + gallery), as absolute URLs. Cleaning happens in the schemas."""
+    out: list = []
+    for key in ("image", "images"):
+        for alias in _ALIASES[key]:
+            v = rec.get(alias)
+            if v in (None, "", []):
+                continue
+            for x in v if isinstance(v, list) else [v]:
+                if isinstance(x, dict):
+                    x = next((x[k] for k in ("hiRes", "large", "url", "src", "href", "link") if
+                              isinstance(x.get(k), str)), None)
+                if isinstance(x, str) and x.strip():
+                    out.append(_absolute(x.strip(), domain))
+    return list(dict.fromkeys(out))
 
 
 def arg_value(arg: str | None, url: str) -> str:
@@ -120,11 +141,14 @@ def arg_value(arg: str | None, url: str) -> str:
 def normalize(task_type: str, data: Any, domain: str | None = None) -> dict:
     recs = _records(data)
     if task_type == "discover":
-        keys = ("title", "url", "price", "currency", "image", "gtin", "brand", "model", "rating", "review_count")
+        keys = ("title", "url", "price", "currency", "gtin", "brand", "model", "rating", "review_count")
         items = []
         for r in recs[:10]:
             item = _norm_record(r, keys)
             item["url"] = product_url(r, domain)
+            imgs = image_list(r, domain)
+            item["image"] = imgs[0] if imgs else None
+            item["images"] = imgs
             items.append(item)
         return {"items": items}
     first = recs[0] if recs else {}
@@ -133,11 +157,11 @@ def normalize(task_type: str, data: Any, domain: str | None = None) -> dict:
                                     "delivery_eta", "seller"))
     if task_type == "images":
         if isinstance(data, list) and all(isinstance(x, str) for x in data):
-            return {"images": data}
-        imgs = _pick(first, "images") or ([_pick(first, "image")] if _pick(first, "image") else [])
-        if imgs and isinstance(imgs[0], dict):
-            imgs = [_pick(i, "url") or _pick(i, "image") for i in imgs]
-        return {"images": [i for i in imgs if isinstance(i, str)]}
+            return {"images": [_absolute(x, domain) for x in data]}
+        if isinstance(data, list) and all(isinstance(x, dict) for x in data) and len(data) > 1 and \
+                not any(_pick(x, "title") for x in data):  # a list of image objects
+            return {"images": image_list({"images": data}, domain)}
+        return {"images": image_list(first, domain)}
     if task_type == "specs":
         out = _norm_record(first, ("brand", "model", "gtin", "specs", "description"))
         specs = out.get("specs")

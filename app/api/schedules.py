@@ -25,17 +25,22 @@ async def _owned(schedule_id: str, user_id: str) -> dict:
     return row
 
 
-@router.post("", status_code=status.HTTP_201_CREATED)
-async def create_schedule(body: ScheduleCreate, user: CurrentUser = Depends(current_user)) -> dict:
-    profile = await repo.get_profile(user.id)
+async def insert_schedule(user_id: str, body: ScheduleCreate) -> dict:
+    """Plan limit check + next_run_at + insert. Shared by POST /v1/schedules and the chat schedule confirmation."""
+    profile = await repo.get_profile(user_id)
     if profile.get("plan", "free") == "free":
-        existing = await db.select("schedules", columns="id", filters={"user_id": eq(user.id),
+        existing = await db.select("schedules", columns="id", filters={"user_id": eq(user_id),
                                                                          "is_active": eq(True)})
         if len(existing) >= get_settings().free_max_schedules:
             raise HTTPException(status.HTTP_402_PAYMENT_REQUIRED, "free plan schedule limit reached")
-    row = _row(body.model_dump()) | {"user_id": user.id}
+    row = _row(body.model_dump()) | {"user_id": user_id}
     row["next_run_at"] = next_for_row(row).isoformat() if body.is_active else None
     return (await db.insert("schedules", row))[0]
+
+
+@router.post("", status_code=status.HTTP_201_CREATED)
+async def create_schedule(body: ScheduleCreate, user: CurrentUser = Depends(current_user)) -> dict:
+    return await insert_schedule(user.id, body)
 
 
 @router.patch("/{schedule_id}")

@@ -1,8 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from app.config import get_settings
 from app.core.schemas import ChatRequest, ChatResponse
-from app.db import repo
 from app.db.postgrest import db, eq
 from app.deps import CurrentUser, current_user
 from app.workers.queue import enqueue
@@ -16,13 +14,8 @@ async def chat(body: ChatRequest, user: CurrentUser = Depends(current_user)) -> 
 
     The assistant reply, search progress and product cards then arrive through Supabase Realtime on
     `messages` (conversation_id), `searches`, `agent_tasks` and `search_results` (search_id).
+    Chatting is never limited: the free daily search limit applies when a research offer is accepted.
     """
-    s = get_settings()
-    profile = await repo.get_profile(user.id)
-    if profile.get("plan", "free") == "free":
-        if (await repo.usage_today(user.id))["searches"] >= s.free_searches_per_day:
-            raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "daily search limit reached")
-
     if body.conversation_id:
         conv = await db.select_one("conversations", columns="id",
                                    filters={"id": eq(body.conversation_id), "user_id": eq(user.id)})

@@ -51,6 +51,63 @@ def _is_http(v: str | None) -> str | None:
 
 HttpStr = Annotated[str | None, BeforeValidator(_is_http)]
 
+# ---------------------------------------------------------------- product images
+_IMG_SKIP = re.compile(
+    r"((^|/)(icon|logo|favicon|pixel|blank|spacer|placeholder|transparent|spinner|avatar|flag|badge)s?([-_./]|$)"
+    r"|sprite|1x1|beacon|/ads?/|/tracking/|\.svg$|\.gif$|\.ico$)",
+    re.IGNORECASE,
+)
+_IMG_DIM = re.compile(r"(?<![\d])(\d{1,4})x(\d{1,4})(?![\d])")
+_IMG_WIDTH = re.compile(r"[?&](?:w|width|h|height|size|sz)=(\d{1,4})\b", re.IGNORECASE)
+# Amazon-style size tokens: "._AC_US40_.jpg", "._SX679_.jpg" -> the full-size original
+_AMZ_SIZE = re.compile(r"\._[A-Za-z0-9,_-]+_\.(jpe?g|png|webp)", re.IGNORECASE)
+
+
+def _image_url(v: Any) -> str | None:
+    """One image entry (string or {"url"/"src"/"large"/...} object) -> absolute https URL, or None."""
+    if isinstance(v, dict):
+        for k in ("hiRes", "hires", "large", "zoom", "full", "original", "url", "src", "href", "link", "main",
+                  "thumb", "thumbnail"):
+            if isinstance(v.get(k), str | dict):
+                return _image_url(v[k])
+        return None
+    if not isinstance(v, str):
+        return None
+    u = v.strip()
+    if u.startswith("//"):
+        u = "https:" + u
+    elif u.startswith("http://"):
+        u = "https://" + u[len("http://"):]  # the app (iOS ATS) only loads https
+    if not u.startswith("https://") or " " in u or len(u) > 2000:
+        return None
+    path = u.split("?", 1)[0].split("#", 1)[0]
+    if _IMG_SKIP.search("/" + path[len("https://"):].partition("/")[2]):
+        return None
+    if "media-amazon.com" in u or "images-amazon.com" in u or "ssl-images-amazon" in u:
+        u = _AMZ_SIZE.sub(r".\1", u)  # thumbnail -> full-size image
+    for m in _IMG_DIM.finditer(u):
+        w, h = int(m.group(1)), int(m.group(2))
+        if w < 100 and h < 100:
+            return None
+    m = _IMG_WIDTH.search(u)
+    if m and int(m.group(1)) < 100:
+        return None
+    return u
+
+
+def clean_images(*sources: Any, limit: int = 12) -> list[str]:
+    """Merge image lists / single images into absolute https URLs: deduped, order kept, no icons or sprites."""
+    out: list[str] = []
+    for src in sources:
+        items = src if isinstance(src, list | tuple) else [src]
+        for v in items:
+            u = _image_url(v)
+            if u and u not in out:
+                out.append(u)
+            if len(out) >= limit:
+                return out
+    return out
+
 
 def parse_count(v: Any) -> int | None:
     """'84,592' -> 84592, '1.2k' -> 1200, '12 Bewertungen' -> 12."""
@@ -136,8 +193,15 @@ class ScheduleDraft(BaseModel):
     cron_expression: str | None = None
 
 
+IntentKind = Literal["chat", "research", "schedule"]
+
+
+def _kind(v: Any) -> Any:
+    return "research" if v in ("search", "product") else v  # "search" = the old name of "research"
+
+
 class Intent(BaseModel):
-    kind: Literal["search", "chat", "schedule"] = "search"
+    kind: Annotated[IntentKind, BeforeValidator(_kind)] = "research"
     query: str
     category: str | None = None
     budget_max: float | None = None
@@ -155,16 +219,25 @@ class DiscoverItem(BaseModel):
     price: Price = None
     currency: Currency = None
     image: HttpStr = None
+    images: list[str] = Field(default_factory=list)
     gtin: str | None = None
     brand: str | None = None
     model: str | None = None
     rating: Rating = None
     review_count: Count = None
 
+    @field_validator("images", mode="before")
+    @classmethod
+    def _imgs(cls, v: Any) -> Any:
+        return clean_images(v) if v is not None else []
+
     @model_validator(mode="after")
     def _needs_url(self) -> "DiscoverItem":
         if not self.url:
             raise ValueError("item without a valid url")
+        # every image the listing gave us, main image first
+        self.images = clean_images(self.image, self.images)
+        self.image = self.images[0] if self.images else None
         return self
 
 
@@ -202,10 +275,9 @@ class ImagesResult(BaseModel):
     @field_validator("images", mode="before")
     @classmethod
     def _clean(cls, v: Any) -> Any:
-        if isinstance(v, list):
-            out = [u for u in (_is_http(x) for x in v if isinstance(x, str)) if u]
-            return list(dict.fromkeys(out))[:12]
-        return v
+        if v is None:
+            return []
+        return clean_images(v)
 
 
 class SpecsResult(BaseModel):
@@ -257,6 +329,20 @@ class ChatResponse(BaseModel):
     conversation_id: UUID
     user_message_id: UUID
     assistant_message_id: UUID
+
+
+class Decision(BaseModel):
+    accept: bool
+
+
+class ResearchDecisionResponse(BaseModel):
+    conversation_id: UUID
+    assistant_message_id: UUID
+    search_id: UUID | None = None
+
+
+class ScheduleDecisionResponse(BaseModel):
+    schedule_id: UUID | None = None
 
 
 class ScheduleCreate(BaseModel):

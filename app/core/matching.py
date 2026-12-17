@@ -3,7 +3,7 @@
 import re
 from datetime import UTC, datetime
 
-from app.core.schemas import DiscoverItem
+from app.core.schemas import DiscoverItem, clean_images
 from app.db.postgrest import db, eq
 
 _NOISE = re.compile(r"\b(new|neu|nouveau|2024|2025|2026|edition|version|with|mit|avec|and|und|et|the|for|für|pour)\b")
@@ -24,6 +24,20 @@ def fingerprint(item: DiscoverItem) -> str:
     return "t:" + " ".join(sorted(dict.fromkeys(tokens))[:10])
 
 
+MAX_IMAGES = 12
+
+
+def merge_images(existing: list[str] | None, *new) -> list[str]:
+    """Existing images stay (and keep their order); new ones are appended, deduped, up to MAX_IMAGES."""
+    have = list(existing or [])
+    for u in clean_images(*new, limit=MAX_IMAGES * 2):
+        if len(have) >= MAX_IMAGES:
+            break
+        if u not in have:
+            have.append(u)
+    return have
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -37,7 +51,7 @@ async def upsert_item(item: DiscoverItem, provider: dict, currency: str) -> tupl
         "brand": item.brand,
         "model": item.model,
         "gtin": item.gtin,
-        "images": [item.image] if item.image else [],
+        "images": clean_images(item.image, item.images),
         "rating": item.rating,
         "review_count": item.review_count,
     }
@@ -49,8 +63,9 @@ async def upsert_item(item: DiscoverItem, provider: dict, currency: str) -> tupl
         if product is None:  # extremely unlikely race; let the caller skip it
             raise RuntimeError(f"product {fp} vanished")
         patch = {}
-        if item.image and item.image not in product["images"] and len(product["images"]) < 8:
-            patch["images"] = [*product["images"], item.image]
+        merged = merge_images(product.get("images"), item.image, item.images)
+        if merged != (product.get("images") or []):
+            patch["images"] = merged
         for k in ("brand", "model", "gtin"):
             if getattr(item, k) and not product.get(k):
                 patch[k] = getattr(item, k)
@@ -89,7 +104,11 @@ async def apply_enrichment(task_type: str, data: dict, *, product_id: str | None
         values["last_checked_at"] = _now()
         await db.update("offers", values, {"id": eq(offer_id)})
     elif task_type == "images" and product_id and data.get("images"):
-        await db.update("products", {"images": data["images"][:12]}, {"id": eq(product_id)})
+        row = await db.select_one("products", columns="images", filters={"id": eq(product_id)})
+        current = (row or {}).get("images") or []
+        merged = merge_images(current, data["images"])
+        if merged != current:
+            await db.update("products", {"images": merged}, {"id": eq(product_id)})
     elif task_type == "specs" and product_id:
         values = {k: data[k] for k in ("brand", "model", "gtin", "description") if data.get(k)}
         if data.get("specs"):

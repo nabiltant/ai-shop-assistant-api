@@ -60,9 +60,6 @@ def test_valid_token_passes_auth(client, monkeypatch):
 
     calls = {}
 
-    async def fake_profile(uid):
-        return {"id": uid, "plan": "pro"}
-
     async def fake_insert(table, rows, **kw):
         calls.setdefault(table, []).append(rows)
         if table == "conversations":
@@ -72,7 +69,6 @@ def test_valid_token_passes_auth(client, monkeypatch):
     async def fake_enqueue(job, **kw):
         calls["job"] = (job, kw)
 
-    monkeypatch.setattr(chat_mod.repo, "get_profile", fake_profile)
     monkeypatch.setattr(chat_mod.db, "insert", fake_insert)
     monkeypatch.setattr(chat_mod, "enqueue", fake_enqueue)
 
@@ -82,3 +78,21 @@ def test_valid_token_passes_auth(client, monkeypatch):
     assert r.json()["assistant_message_id"] == "33333333-3333-3333-3333-333333333333"
     assert calls["job"][0] == "process_chat_turn"
     assert calls["messages"][0][0]["role"] == "user"
+
+
+@pytest.mark.parametrize("path", ["/v1/messages/00000000-0000-0000-0000-000000000009/research",
+                                  "/v1/messages/00000000-0000-0000-0000-000000000009/schedule"])
+def test_decision_endpoints_require_auth(client, path):
+    assert client.post(path, json={"accept": True}).status_code == 401
+
+
+def test_research_decision_404_for_unknown_message(client, monkeypatch):
+    from app.api import messages as messages_mod
+
+    async def none(*a, **kw):
+        return None
+
+    monkeypatch.setattr(messages_mod.db, "select_one", none)
+    r = client.post("/v1/messages/00000000-0000-0000-0000-000000000009/research", json={"accept": True},
+                    headers={"Authorization": f"Bearer {_token()}"})
+    assert r.status_code == 404

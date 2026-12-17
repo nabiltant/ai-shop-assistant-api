@@ -217,6 +217,7 @@ async def _mock(spec: TaskSpec) -> ExecResult:
                 "url": f"https://www.{spec.provider['domain']}/p/{slug}",
                 "price": price, "currency": spec.currency,
                 "image": f"https://picsum.photos/seed/{slug}/600/600",
+                "images": [f"https://picsum.photos/seed/{slug}-alt/600/600"],
                 "brand": brand, "model": model,
                 "rating": round(rng.uniform(3.6, 4.9), 1), "review_count": rng.randint(20, 20000),
             })

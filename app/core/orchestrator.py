@@ -22,6 +22,50 @@ from app.db.postgrest import db, eq, gte
 
 log = logging.getLogger(__name__)
 
+# Profile country is often empty: derive the shopping region from the profile currency instead.
+CURRENCY_REGION = {"EUR": "DE", "USD": "US", "GBP": "GB", "INR": "IN", "CAD": "CA", "AUD": "AU", "JPY": "JP",
+                   "CHF": "CH", "PLN": "PL", "SEK": "SE", "MXN": "MX", "BRL": "BR"}
+EUROZONE = {"DE", "AT", "FR", "IT", "ES", "NL", "BE", "IE", "PT", "FI", "LU", "GR", "SK", "SI", "EE", "LV", "LT",
+            "HR", "CY", "MT"}
+_ALIAS = {"UK": "GB"}
+
+
+def _cc(code: str | None) -> str:
+    c = (code or "").strip().upper()
+    return _ALIAS.get(c, c)
+
+
+def shopping_region(country: str | None, currency: str | None) -> str | None:
+    """The user's country, or the one their currency points to (EUR -> DE, USD -> US, GBP -> GB, INR -> IN...)."""
+    return _cc(country) or CURRENCY_REGION.get((currency or "").upper())
+
+
+def pick_providers(providers: list[dict], country: str | None, currency: str | None, limit: int) -> list[dict]:
+    """Stores for this user: their region's stores first, then global (country = null) ones. Stores of another
+    region are skipped (a EUR user never gets amazon_in / amazon_ca). Blocked / failed stores are skipped too."""
+    region = shopping_region(country, currency)
+    euro = (currency or "").upper() == "EUR" and not _cc(country)
+
+    def tier(p: dict) -> int | None:
+        pc = _cc(p.get("country"))
+        if not region:
+            return 0
+        if pc == region:
+            return 0
+        if not pc:
+            return 1
+        if euro and pc in EUROZONE:  # no country set, pays in EUR: other euro-area stores are still fine
+            return 2
+        return None
+
+    eligible = sorted((p for p in providers if tier(p) is not None), key=tier)  # stable: keeps priority order
+    if not eligible:  # no store for this region at all: better some results than none
+        eligible = list(providers)
+    # stores the setup marked blocked (needs a proxy) or failed are skipped until fixed
+    usable = [p for p in eligible if p.get("setup_status") not in ("blocked", "failed")]
+    eligible = usable or eligible
+    return eligible[:limit]
+
 _global_sem: asyncio.Semaphore | None = None
 _provider_sems: dict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(
     get_settings().per_provider_concurrency))
@@ -104,7 +148,7 @@ class SearchRun:
         self.message_id = assistant_message_id
         self.intent = Intent.model_validate({**(search.get("intent") or {}), "query": search["query"]})
         self.currency = profile.get("currency") or self.intent.currency or "EUR"
-        self.country = profile.get("country")
+        self.country = shopping_region(profile.get("country"), self.currency)
         self.product_ids: list[str] = []
         self._rank_lock = asyncio.Lock()
         self._rank_scheduled = False
@@ -139,12 +183,8 @@ class SearchRun:
             sp.agent_task_id = row["id"]
 
     def pick_providers(self) -> list[dict]:
-        country = (self.country or "").upper()
-        eligible = [p for p in self.providers if not p.get("country") or not country or p["country"] == country]
-        # stores the setup marked blocked (needs a proxy) or failed are skipped until fixed
-        usable = [p for p in eligible if p.get("setup_status") not in ("blocked", "failed")]
-        eligible = usable or eligible
-        return eligible[: self.settings.max_providers_per_search]
+        return pick_providers(self.providers, self.profile.get("country"), self.currency,
+                              self.settings.max_providers_per_search)
 
     # ---- ranking / results
     async def write_results(self) -> list[ranking.Ranked]:
@@ -241,9 +281,10 @@ class SearchRun:
         specs = [self._spec("discover", p, query=self.intent.query) for p in provs]
         await self._create_task_rows(specs)
         self._d_planned = len(specs)
-        if self.message_id:
-            names = ", ".join(p["name"] for p in provs)
-            await writer.set_message(self.message_id, content=f"Searching {names}…", status="streaming")
+        if self.message_id:  # white-label: never name the stores
+            n = len(provs)
+            await writer.set_message(self.message_id, status="streaming",
+                                     content=f"Scanning {n} trusted store{'s' if n != 1 else ''}…")
 
         per_store = self.settings.enrich_per_store
 
@@ -330,6 +371,10 @@ class SearchRun:
             await self.discover()
         if await self._cancelled():
             return
+        if self.message_id and self.product_ids:
+            _, offers = await repo.products_with_offers(self.product_ids)
+            n = sum(len(v) for v in offers.values())
+            await writer.set_message(self.message_id, content=f"Comparing {n} offer{'s' if n != 1 else ''}…")
 
         # Answer as soon as the discover wave is in; details keep arriving live on the cards.
         await self._answer(await self.write_results())

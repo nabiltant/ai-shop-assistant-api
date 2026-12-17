@@ -1,53 +1,250 @@
-"""Turn a user message into an Intent. LLM when configured, rule-based fallback otherwise."""
+"""Turn a user message into an Intent: chat | research | schedule.
+
+LLM when configured (LLM_*), otherwise rule-based. The rule-based path is what runs in production today, so it
+has to be good on its own:
+  - small talk (greetings, thanks, "how are you", "what can you do", help) and general questions -> chat
+  - anything about a product (category nouns, brands, model numbers, budgets, shopping verbs) -> research
+    (research is only OFFERED to the user; it starts when they accept it)
+  - recurring requests ("every morning check the XM5 price") -> schedule
+"""
 
 import logging
 import re
 
 from app.config import get_settings
 from app.core import llm
-from app.core.schemas import Intent, ScheduleDraft
+from app.core.schemas import Intent, ScheduleDraft, parse_price
 
 log = logging.getLogger(__name__)
 
+# ------------------------------------------------------------------ budget / currency
+_CUR_WORDS = (r"€|\$|£|₹|eur(?:os?)?|usd|dollars?|bucks|gbp|pounds?|inr|rs\.?|rupees?|cad|ca\$|c\$")
 _BUDGET = re.compile(
-    r"(?:under|below|less than|max(?:imum)?|up to|<|budget(?: of)?|for)\s*"
-    r"(?P<cur1>[€$£])?\s*(?P<num>\d[\d.,]*)\s*(?P<k>k\b)?\s*(?P<cur2>€|\$|£|eur(?:os?)?|usd|dollars?|gbp)?",
+    r"(?P<kw>under|below|less than|cheaper than|max(?:imum)?|up to|upto|<|budget(?: of| is)?|for|around|about|"
+    r"within|unter|bis|moins de)\s*"
+    r"(?P<cur1>ca\$|c\$|[€$£₹])?\s*(?P<num>\d[\d.,]*)\s*(?P<k>k\b)?"
+    r"(?!\s*(?:hours?|hrs?|h\b|mins?|minutes?|days?|weeks?|months?|years?|kg|g\b|cm|mm|inch|inches|lbs?|"
+    r"watts?|people|persons|kids|%|am\b|pm\b))"
+    r"\s*(?P<cur2>" + _CUR_WORDS + r")?",
     re.IGNORECASE,
 )
-_GREETING = re.compile(r"^\s*(hi|hello|hey|salut|salam|thanks?|thank you|ok|okay|good (morning|evening))\b[\s!.]*$",
-                       re.IGNORECASE)
-_SCHEDULE = re.compile(
-    r"\b(every\s+(day|morning|evening|night|week|monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
-    r"|daily|weekly|each\s+(day|week)|remind me)\b",
-    re.IGNORECASE,
-)
-_DAYS = {"sunday": 0, "monday": 1, "tuesday": 2, "wednesday": 3, "thursday": 4, "friday": 5, "saturday": 6}
-_TIME = re.compile(r"\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm|h)?\b", re.IGNORECASE)
-_FILLER = re.compile(
-    r"\b(please|can you|could you|find|show|me|i want|i need|looking for|search(?: for)?|the|a|an|best|good|"
-    r"cheap(?:est)?|top|buy|recommend(?:ation)?s?|some|for me)\b",
+_AMOUNT = re.compile(
+    r"(?:(?P<cur1>ca\$|c\$|[€$£₹])\s*(?P<num1>\d[\d.,]*)(?P<k1>k\b)?"
+    r"|(?P<num2>\d[\d.,]*)\s*(?P<k2>k\b)?\s*(?P<cur2>" + _CUR_WORDS + r")(?![a-z]))",
     re.IGNORECASE,
 )
 _CURRENCY = {"€": "EUR", "eur": "EUR", "euro": "EUR", "euros": "EUR", "$": "USD", "usd": "USD", "dollar": "USD",
-             "dollars": "USD", "£": "GBP", "gbp": "GBP"}
+             "dollars": "USD", "bucks": "USD", "£": "GBP", "gbp": "GBP", "pound": "GBP", "pounds": "GBP",
+             "₹": "INR", "inr": "INR", "rs": "INR", "rs.": "INR", "rupee": "INR", "rupees": "INR",
+             "cad": "CAD", "ca$": "CAD", "c$": "CAD"}
 
-SYSTEM_PROMPT = """You classify shopping-assistant messages and extract a search intent.
+# ------------------------------------------------------------------ schedule
+_SCHEDULE = re.compile(
+    r"\b(every\s+(day|morning|evening|night|week|weekday|monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
+    r"|daily|weekly|each\s+(day|week|morning)|remind me)\b",
+    re.IGNORECASE,
+)
+_SCHEDULE_ACTION = re.compile(r"\b(check|track|price|prices|deal|deals|watch|monitor|alert|notify|remind|tell me|"
+                              r"search|find|look|compare|cheaper|drop|drops)\b", re.IGNORECASE)
+_DAYS = {"sunday": 0, "monday": 1, "tuesday": 2, "wednesday": 3, "thursday": 4, "friday": 5, "saturday": 6}
+
+# ------------------------------------------------------------------ small talk
+_GREET = (r"(hi+|hello+|hey+|hiya|heya|yo|howdy|hallo|salut|salam|bonjour|hola|ciao|servus|moin|greetings|"
+          r"good\s+(morning|afternoon|evening|day))")
+_SMALL_TALK: list[tuple[str, re.Pattern]] = [
+    ("greeting", re.compile(rf"^\W*{_GREET}(\s+(there|everyone|all|friend|buddy|bot|assistant|again))?[\s\W]*$",
+                            re.IGNORECASE)),
+    ("thanks", re.compile(r"\b(thanks?|thank\s+(you|u)|thx|ty|cheers|appreciate it|merci|danke)\b", re.IGNORECASE)),
+    ("bye", re.compile(r"^\W*(bye+|goodbye|good\s*night|see\s+(you|ya)|cya|later)\b", re.IGNORECASE)),
+    ("how_are_you", re.compile(r"\b(how\s+(are|r)\s+(you|u)|how'?s\s+it\s+going|how\s+are\s+things|what'?s\s+up|"
+                               r"wassup|sup\b|how\s+do\s+you\s+do|how\s+is\s+your\s+day)", re.IGNORECASE)),
+    ("about", re.compile(r"\b(who\s+are\s+you|what\s+are\s+you|what\s+can\s+you\s+do|what\s+do\s+you\s+do|"
+                         r"how\s+do\s+you\s+work|how\s+does\s+(this|it|the\s+app)\s+work|what\s+is\s+this|"
+                         r"your\s+name|are\s+you\s+(a\s+)?(bot|robot|human|ai|real|chatgpt)|"
+                         r"what\s+(else\s+)?can\s+i\s+(do|ask)|introduce\s+yourself)", re.IGNORECASE)),
+    ("help", re.compile(r"^\W*(help|help\s+me|i\s+need\s+(some\s+)?help|can\s+you\s+help(\s+me)?|support|"
+                        r"how\s+do\s+i\s+use\s+(this|it|the\s+app)|what\s+should\s+i\s+(say|ask|type))[\s\W]*$",
+                        re.IGNORECASE)),
+    ("ack", re.compile(r"^\W*(ok(ay)?|k|cool|nice|great|perfect|awesome|got\s+it|alright|sure|fine|good|lol|haha+|"
+                       r"wow|yes|yeah|yep|no|nope|nah|hmm+)[\s\W]*$", re.IGNORECASE)),
+]
+_QUESTION = re.compile(r"^\W*(what|why|how|who|when|where|is|are|can|could|do|does|did|should|would|will|explain|"
+                       r"tell\s+me)\b", re.IGNORECASE)
+
+# ------------------------------------------------------------------ product signals
+_SHOP_VERBS = re.compile(
+    r"\b(buy|buying|purchase|order|shop(ping)?\s+for|find|search(ing)?\s+for|look(ing)?\s+for|compare|comparing|"
+    r"recommend|recommendation|suggest|suggestion|need|want|get\s+me|price\s+of|prices?\s+for|how\s+much\s+(is|are|"
+    r"does|do)|cheapest|best|top\s+\d+|deals?\s+(on|for)|alternative\s+to|vs\.?|versus|worth\s+(it|buying)|"
+    r"should\s+i\s+(buy|get)|gift\s+for|upgrade\s+my|replace\s+my|in\s+stock)\b",
+    re.IGNORECASE,
+)
+
+_WANT_TO_DO = re.compile(r"\b(want|need)\s+(to|you\s+to)\s+(?!buy|get|find|purchase|order|compare|replace|upgrade|"
+                         r"try|see|know\s+the\s+price)\w+", re.IGNORECASE)
+
+_CATEGORIES: dict[str, list[str]] = {
+    "electronics": [
+        "phone", "smartphone", "cellphone", "handy", "tablet", "laptop", "chromebook", "ultrabook", "computer", "pc",
+        "desktop", "monitor", "tv", "television", "telly", "oled", "qled", "projector", "headphone", "headphones",
+        "headset", "earbud", "earbuds", "earphone", "earphones", "speaker", "soundbar", "subwoofer", "amplifier",
+        "turntable", "microphone", "camera", "lens", "drone", "webcam", "smartwatch", "smartwatches", "console",
+        "controller", "gamepad", "joystick", "keyboard", "trackpad", "printer", "scanner", "router", "modem", "ssd",
+        "hdd", "gpu", "cpu", "processor", "motherboard", "ram", "charger", "powerbank", "adapter", "ereader",
+        "e-reader", "doorbell", "thermostat", "dashcam", "gps", "nas", "smarthome", "walkie-talkie", "hdmi",
+        "usb-c", "airtag", "stylus", "vr",
+    ],
+    "home": [
+        "vacuum", "hoover", "purifier", "humidifier", "dehumidifier", "heater", "fridge", "refrigerator", "freezer",
+        "dishwasher", "washer", "dryer", "oven", "microwave", "fryer", "airfryer", "blender", "mixer", "toaster",
+        "kettle", "grinder", "juicer", "cooker", "cookware", "pan", "knife", "knives", "mattress", "pillow", "duvet",
+        "bed", "sofa", "couch", "chair", "desk", "lamp", "bulb", "shelf", "shelves", "wardrobe", "curtain", "rug",
+        "carpet", "towel", "drill", "screwdriver", "mower", "grill", "bbq", "barbecue", "stroller", "pram", "crib",
+        "nespresso", "thermos", "bottle", "cutlery", "plates", "mop",
+    ],
+    "fashion": [
+        "shoe", "shoes", "sneaker", "sneakers", "trainers", "boot", "boots", "sandal", "sandals", "heels", "loafers",
+        "slippers", "jacket", "coat", "parka", "hoodie", "sweater", "jumper", "shirt", "t-shirt", "tshirt", "jeans",
+        "trousers", "pants", "shorts", "dress", "skirt", "blazer", "socks", "underwear", "bra", "swimsuit", "bikini",
+        "hat", "cap", "beanie", "scarf", "gloves", "belt", "wallet", "handbag", "backpack", "suitcase", "luggage",
+        "sunglasses", "glasses", "jewelry", "jewellery", "necklace", "bracelet", "earrings", "leggings", "tracksuit",
+    ],
+    "beauty": [
+        "perfume", "fragrance", "cologne", "parfum", "lipstick", "mascara", "makeup", "moisturizer", "moisturiser",
+        "serum", "sunscreen", "shampoo", "hairdryer", "straightener", "curler", "trimmer", "shaver", "razor",
+        "epilator", "toothbrush", "skincare", "lotion", "deodorant",
+    ],
+    "sports": [
+        "bike", "bicycle", "e-bike", "ebike", "scooter", "e-scooter", "treadmill", "dumbbell", "dumbbells",
+        "kettlebell", "tent", "helmet", "racket", "racquet", "skateboard", "skis", "snowboard", "surfboard", "kayak",
+        "barbell", "weights",
+    ],
+    "toys": ["toy", "toys", "lego", "doll", "playset", "plush", "teddy"],
+    "grocery": ["protein", "supplement", "supplements", "vitamins", "diapers", "nappies", "formula"],
+    "other": ["tires", "tyres"],
+}
+_PHRASES: dict[str, str] = {
+    "washing machine": "home", "coffee machine": "home", "coffee maker": "home", "espresso machine": "home",
+    "sewing machine": "home", "rowing machine": "sports", "exercise bike": "sports", "yoga mat": "sports",
+    "sleeping bag": "sports", "golf club": "sports", "fishing rod": "sports", "board game": "toys",
+    "video game": "electronics", "graphics card": "electronics", "hard drive": "electronics",
+    "memory card": "electronics", "sd card": "electronics", "power bank": "electronics", "smart watch": "electronics",
+    "fitness tracker": "electronics", "air conditioner": "home", "air fryer": "home", "robot vacuum": "home",
+    "lawn mower": "home", "car seat": "home", "dog food": "grocery", "cat food": "grocery", "coffee beans": "grocery",
+    "nail polish": "beauty", "hair dryer": "beauty", "running shoes": "fashion", "smart home": "electronics",
+}
+# nouns that are also common verbs / words: only a product with a determiner or adjective in front ("a new watch")
+_AMBIGUOUS: dict[str, str] = {
+    "watch": "fashion", "mouse": "electronics", "switch": "electronics", "ring": "fashion",
+    "fan": "home", "drive": "electronics", "case": "electronics", "light": "home", "iron": "home",
+    "game": "toys", "ball": "sports", "table": "home", "pot": "home", "bag": "fashion", "suit": "fashion",
+    "screen": "electronics", "cream": "beauty", "mic": "electronics", "tracker": "electronics",
+    "notebook": "electronics", "cable": "electronics", "lock": "home", "scale": "home", "coffee": "grocery",
+    "wine": "grocery", "card": "electronics", "gift": "other", "trainer": "fashion", "puzzle": "toys",
+    "mobile": "electronics",
+}
+_AMBIG_PLURAL_OK = {"watches", "bags", "cables", "cards", "trainers", "notebooks", "rings", "balls", "tables", "pots",
+                    "games", "puzzles", "mics", "trackers", "mice", "mouses", "gifts"}
+_DETERMINERS = {"a", "an", "the", "new", "smart", "good", "best", "cheap", "cheapest", "decent", "quality", "gaming",
+                "wireless", "bluetooth", "mechanical", "electric", "digital", "portable", "my", "some", "nice",
+                "budget", "premium", "used", "refurbished", "external", "usb", "led", "kitchen", "office", "ceiling",
+                "floor", "desk", "standing", "travel", "running", "sports", "leather", "gold", "silver", "luxury",
+                "kids", "baby", "this", "that", "affordable", "top", "durable"}
+
+_BRANDS = [
+    "Apple", "Samsung", "Sony", "Nike", "Adidas", "LG", "Bose", "JBL", "Sennheiser", "Xiaomi", "Huawei", "OnePlus",
+    "Google", "Microsoft", "Dell", "HP", "Lenovo", "Asus", "Acer", "MSI", "Logitech", "Razer", "Corsair", "Canon",
+    "Nikon", "Fujifilm", "Panasonic", "Philips", "Dyson", "Bosch", "Siemens", "Miele", "DeLonghi", "De'Longhi",
+    "KitchenAid", "Puma", "Reebok", "New Balance", "Asics", "Under Armour", "The North Face", "Patagonia", "Levi's",
+    "Gucci", "Prada", "Rolex", "Casio", "Seiko", "Garmin", "Fitbit", "Anker", "Beats", "Nintendo", "GoPro", "DJI",
+    "Oppo", "Vivo", "Realme", "Motorola", "Nokia", "Honor", "Nothing", "Shure", "Audio-Technica", "Marshall",
+    "Sonos", "Bang & Olufsen", "Hisense", "TCL", "Roborock", "iRobot", "Ecovacs", "Tefal", "Ninja", "Braun",
+    "Oral-B", "Gillette", "Remington", "Rowenta", "Nespresso", "Smeg", "Vans", "Converse", "Hoka", "On Running",
+    "Salomon", "Skechers", "Crocs", "Birkenstock", "Ray-Ban", "Oakley", "Chanel", "Dior", "Lancome", "L'Oreal",
+    "Estee Lauder", "Clinique", "Garnier", "Nivea", "Lego", "Playmobil", "Hasbro", "Mattel", "Kindle", "Tile",
+    "SteelSeries", "HyperX", "Elgato", "Western Digital", "Seagate", "Kingston", "Crucial", "SanDisk", "Intel",
+    "AMD", "Nvidia", "Gigabyte", "Zotac", "Ikea", "Weber", "Thermos", "Stanley", "Tommy Hilfiger", "Calvin Klein",
+    "Zara", "Uniqlo", "Columbia", "Jack Wolfskin", "Fossil", "Tissot", "Omega", "Swatch", "Withings", "Polar",
+    "Suunto", "Jabra", "Skullcandy", "Soundcore", "Ugreen", "Baseus", "Belkin", "TP-Link", "Netgear", "AVM",
+    "Fritzbox", "Epson", "Brother", "Xbox", "PlayStation",
+]
+_BRAND_LOOKUP = {b.lower(): b for b in _BRANDS}
+_AMBIGUOUS_BRANDS = {"nothing", "tile", "ninja", "polar", "omega", "honor", "vivo", "stanley", "brother", "apple",
+                     "beats", "converse", "columbia", "puma", "google", "microsoft", "weber", "swatch", "vans",
+                     "kindle", "tommy hilfiger", "on running", "intel", "amd"}
+# product lines -> brand (also strong product signals)
+_LINES = {
+    "iphone": "Apple", "ipad": "Apple", "macbook": "Apple", "imac": "Apple", "airpods": "Apple", "airpod": "Apple",
+    "galaxy": "Samsung", "pixel": "Google", "playstation": "Sony", "ps4": "Sony", "ps5": "Sony", "xbox": "Microsoft",
+    "surface": "Microsoft", "thinkpad": "Lenovo", "ideapad": "Lenovo", "legion": "Lenovo", "zenbook": "Asus",
+    "rog": "Asus", "vivobook": "Asus", "xps": "Dell", "alienware": "Dell", "pavilion": "HP", "spectre": "HP",
+    "omen": "HP", "kindle": "Amazon", "echo": "Amazon", "rtx": "Nvidia", "gtx": "Nvidia", "geforce": "Nvidia",
+    "radeon": "AMD", "ryzen": "AMD", "airmax": "Nike", "jordans": "Nike", "yeezy": "Adidas", "ultraboost": "Adidas",
+    "roomba": "iRobot", "vitamix": "Vitamix", "thermomix": "Vorwerk", "steam deck": "Valve", "quest": "Meta",
+}
+_LINE_STRONG = set(_LINES) - {"kindle", "galaxy", "pixel", "surface", "legion", "echo", "quest", "omen", "spectre"}
+_PRETTY = {"iphone": "iPhone", "ipad": "iPad", "macbook": "MacBook", "imac": "iMac", "airpods": "AirPods",
+           "playstation": "PlayStation", "xbox": "Xbox", "gopro": "GoPro", "oneplus": "OnePlus",
+           "thinkpad": "ThinkPad", "ideapad": "IdeaPad", "zenbook": "ZenBook", "vivobook": "VivoBook",
+           "geforce": "GeForce", "airmax": "Air Max", "tv": "TV", "oled": "OLED", "qled": "QLED", "ssd": "SSD",
+           "hdd": "HDD", "gpu": "GPU", "cpu": "CPU", "pc": "PC", "usb": "USB", "usb-c": "USB-C", "hdmi": "HDMI",
+           "led": "LED", "4k": "4K", "8k": "8K", "5g": "5G", "vr": "VR", "gps": "GPS", "nas": "NAS",
+           "bbq": "BBQ", "t-shirt": "T-shirt", "e-bike": "e-bike", "ebike": "e-bike", "ram": "RAM",
+           "irobot": "iRobot", "rtx": "RTX", "gtx": "GTX", "rog": "ROG", "xps": "XPS", "ps4": "PS4", "ps5": "PS5"}
+_PRETTY |= {k: v for k, v in _BRAND_LOOKUP.items() if " " not in k}
+_LINE_SUFFIX = {"pro", "max", "ultra", "plus", "mini", "air", "lite", "se", "fe", "edge", "fold", "flip", "ti",
+                "super", "slim", "neo"}
+
+_TOKEN = re.compile(r"[a-z0-9][a-z0-9+\-'&]*", re.IGNORECASE)
+_NOT_MODEL = re.compile(
+    r"^(\d{1,2}(am|pm|h|hrs?|hours?|mins?|minutes?|s|sec|days?|weeks?|months?|years?|yrs?|x)"
+    r"|\d+(st|nd|rd|th)|\d+(k|eur|euros?|usd|gbp|inr|rs|cad|dollars?|bucks|pounds?|rupees?|€|\$|£)"
+    r"|\d+[.,]\d+|covid-?19|mp3|mp4|b2b|2fa)$",
+    re.IGNORECASE,
+)
+_UNIT = re.compile(r"^\d+(gb|tb|mb|mah|wh|hz|w|v|inch|in|cm|mm|kg|ml|l|mp|fps|core|cores)$", re.IGNORECASE)
+
+_FILLER = re.compile(
+    r"\b(hi+|hello|hey|please|pls|can you|could you|would you|help me|find|show|me|i want|i need|i would like|"
+    r"i'd like|i am|i'm|looking for|look for|shopping for|search(?: for)?|the|a|an|best|good|great|nice|"
+    r"cheap(?:est)?|top|buy|purchase|recommend(?:ation)?s?|suggest(?:ion)?s?|some|for me|to|get|compare|"
+    r"what is|what's|which|should i|do you have|is there|any|new|price of|prices of|price for|options?|"
+    r"of|in stock|deals?|offers?|please find|thanks|thank you)\b",
+    re.IGNORECASE,
+)
+_NON_PRODUCT = {"know", "talk", "chat", "learn", "understand", "help", "ask", "question", "something", "anything",
+                "thing", "things", "it", "this", "that", "you", "idea", "ideas", "advice", "info", "information",
+                "tips", "go", "see", "do", "make", "be", "have", "sleep", "eat", "work", "tell", "say", "how", "why",
+                "what", "who", "when", "where", "is", "are", "was", "can", "your", "my", "time", "today", "now",
+                "more", "else", "other", "one", "ones", "and", "or", "with", "without", "on", "at", "from", "about",
+                "we", "they", "he", "she", "him", "her", "them", "us", "our", "there", "here", "yes", "no", "not",
+                "really", "very", "just", "also", "too", "so", "but", "if", "then", "will", "would", "could",
+                "should", "did", "does", "done", "use", "using", "try", "money", "spend", "save", "pay", "free",
+                "under", "below", "around", "budget", "euro", "euros", "dollars", "price", "cheap", "expensive",
+                "back", "again", "lot", "lots", "much", "many", "few", "please", "okay", "ok", "hi", "hello"}
+
+SYSTEM_PROMPT = """You are the intent classifier of "AI Shop Assistant", a shopping assistant app.
 Return ONLY a JSON object:
-{"kind": "search" | "chat" | "schedule",
- "query": "<short product search terms, English, no budget words>",
+{"kind": "chat" | "research" | "schedule",
+ "query": "<short product search terms, English, no budget words; empty string for chat>",
  "category": "<electronics|fashion|home|beauty|sports|toys|grocery|other or null>",
  "budget_max": <number or null>, "currency": "<ISO code>",
  "must_have": ["<feature>", ...], "brands": ["<brand>", ...],
  "schedule": null | {"title": "<short>", "prompt": "<what to do each run>",
                      "frequency": "daily"|"weekly"|"custom", "time_of_day": "HH:MM",
                      "days_of_week": [0-6, 0=Sunday], "cron_expression": null}}
-kind=schedule when the user asks for something recurring (every day/week, remind me...).
-kind=chat for greetings, thanks, or questions that need no product research."""
+kind=research when the message is about a product the user may want to buy, compare or price-check
+  (a product name or category, a brand, a model number, a budget, "find / buy / best / compare ...").
+kind=schedule when the user asks for something recurring (every day / week / morning, remind me...).
+kind=chat for greetings, thanks, small talk, questions about the assistant, and general questions with no
+  product in them. When unsure, use chat."""
 
 
+# ------------------------------------------------------------------ helpers
 def normalize_query(query: str) -> str:
     q = _FILLER.sub(" ", query.lower())
     q = re.sub(r"[^\w\s-]", " ", q)
+    q = re.sub(r"(?<!\w)-|-(?!\w)", " ", q)
     return re.sub(r"\s+", " ", q).strip()
 
 
@@ -56,50 +253,213 @@ def cache_key(intent: Intent, country: str | None) -> str:
     return f"{normalize_query(intent.query)}|max={budget}|{(country or '').upper()}"
 
 
+def _singulars(tok: str) -> tuple[str, ...]:
+    out = [tok]
+    if tok.endswith("ies"):
+        out.append(tok[:-3] + "y")
+    if tok.endswith("es"):
+        out.append(tok[:-2])
+    if tok.endswith("s"):
+        out.append(tok[:-1])
+    return tuple(out)
+
+
+_CAT_LOOKUP = {w: cat for cat, words in _CATEGORIES.items() for w in words}
+
+
+def _is_model_token(tok: str) -> bool:
+    if not (re.search(r"\d", tok) and re.search(r"[a-z]", tok, re.I)) or len(tok) < 2 or len(tok) > 20:
+        return False
+    return not _NOT_MODEL.match(tok)
+
+
+class Signals:
+    """Everything the rule-based classifier noticed in a message."""
+
+    def __init__(self, text: str):
+        self.text = text
+        low = text.lower()
+        self.tokens = [t.strip("'-") for t in _TOKEN.findall(low)]
+        self.categories: list[str] = []
+        self.brands: list[str] = []
+        self.models: list[str] = []
+        self.units: list[str] = []
+        for phrase, cat in _PHRASES.items():
+            if re.search(rf"\b{re.escape(phrase)}s?\b", low):
+                self.categories.append(cat)
+        for i, tok in enumerate(self.tokens):
+            prev = self.tokens[i - 1] if i else ""
+            cat = next((_CAT_LOOKUP[s] for s in _singulars(tok) if s in _CAT_LOOKUP), None)
+            if cat:
+                self.categories.append(cat)
+            elif tok in _AMBIGUOUS and (prev in _DETERMINERS or prev in _BRAND_LOOKUP or prev in _LINES
+                                        or prev in _CAT_LOOKUP):
+                self.categories.append(_AMBIGUOUS[tok])
+            elif tok in _AMBIG_PLURAL_OK:
+                self.categories.append(next((_AMBIGUOUS[x] for x in _singulars(tok) if x in _AMBIGUOUS), "other"))
+            if tok in _LINES:
+                if tok in _LINE_STRONG or prev in _BRAND_LOOKUP or (i + 1 < len(self.tokens) and (
+                        re.search(r"\d", self.tokens[i + 1]) or self.tokens[i + 1] in _LINE_SUFFIX)):
+                    self.brands.append(_LINES[tok])
+            if _UNIT.match(tok):
+                self.units.append(tok)
+            elif _is_model_token(tok):
+                self.models.append(tok)
+        for key, brand in _BRAND_LOOKUP.items():
+            if re.search(rf"(?<![\w-]){re.escape(key)}(?![\w-])", low):
+                if key in _AMBIGUOUS_BRANDS and not (self.categories or self.models or
+                                                     re.search(rf"\b{re.escape(key)}\s+\w*\d", low)):
+                    continue
+                if brand not in self.brands:
+                    self.brands.append(brand)
+        self.budget, self.currency_code = _budget(text)
+        verbs = {m.group(0).lower() for m in _SHOP_VERBS.finditer(text)}
+        if verbs and verbs <= {"need", "want"} and _WANT_TO_DO.search(text):
+            verbs = set()  # "I want to talk", "I need to sleep": not shopping
+        self.shop_verb = bool(verbs)
+        self.strong_verb = bool(verbs - {"need", "want"})
+
+    @property
+    def strong(self) -> bool:
+        return bool(self.categories or self.brands or self.models or self.units)
+
+    @property
+    def category(self) -> str | None:
+        return self.categories[0] if self.categories else None
+
+
+def _budget(text: str) -> tuple[float | None, str | None]:
+    m = _BUDGET.search(text)
+    num = k = cur = None
+    loose = m and m.group("kw").lower() in ("for", "around", "about", "within", "bis", "max", "maximum")
+    if m and (m.group("cur1") or m.group("cur2") or not loose):
+        num, k, cur = m.group("num"), m.group("k"), m.group("cur1") or m.group("cur2")
+    else:
+        a = _AMOUNT.search(text)
+        if a:
+            num, k, cur = a.group("num1") or a.group("num2"), a.group("k1") or a.group("k2"), \
+                a.group("cur1") or a.group("cur2")
+    if not num:
+        return None, None
+    value = parse_price(num)
+    if value is not None and k:
+        value *= 1000
+    return value, _CURRENCY.get((cur or "").lower().rstrip("."))
+
+
+def _strip_budget(text: str) -> str:
+    t = _BUDGET.sub(" ", text)
+    return _AMOUNT.sub(" ", t)
+
+
+def chat_topic(message: str) -> str | None:
+    """greeting | thanks | bye | how_are_you | about | help | ack, or None."""
+    for topic, pat in _SMALL_TALK:
+        if pat.search(message.strip()):
+            return topic
+    return None
+
+
+def _content_words(query: str) -> list[str]:
+    return [w for w in query.split() if w not in _NON_PRODUCT and not w.isdigit() and len(w) > 1]
+
+
+def pretty(query: str) -> str:
+    """'iphone 15 pro' -> 'iPhone 15 Pro', 'sony wh-1000xm5' -> 'Sony WH-1000XM5'."""
+    words = query.split()
+    out: list[str] = []
+    for i, w in enumerate(words):
+        low = w.lower()
+        prev = words[i - 1].lower() if i else ""
+        if low in _PRETTY:
+            out.append(_PRETTY[low])
+        elif _UNIT.match(low):
+            out.append(low.upper() if re.search(r"(gb|tb|mb)$", low) else low)
+        elif _is_model_token(low):
+            out.append(w.upper())
+        elif low in _LINE_SUFFIX and (prev in _LINES or prev in _BRAND_LOOKUP or re.search(r"\d", prev)
+                                      or prev in _LINE_SUFFIX):
+            out.append(low.capitalize() if low not in ("se", "fe", "ti") else low.upper())
+        elif low in _LINES or low in _BRAND_LOOKUP:
+            out.append(low.capitalize())
+        else:
+            out.append(w)
+    return " ".join(out)
+
+
+def offer_title(query: str) -> str:
+    p = pretty(query).strip() or query
+    return p[0].upper() + p[1:] if p and p[0].islower() and not (len(p) > 1 and p[1].isupper()) else p
+
+
+def _schedule_draft(text: str, query: str) -> ScheduleDraft:
+    low = text.lower()
+    days = [d for name, d in _DAYS.items() if name in low]
+    if "weekday" in low:
+        days = [1, 2, 3, 4, 5]
+    freq = "weekly" if days or re.search(r"\bweek", low) else "daily"
+    if freq == "weekly" and not days:
+        days = [1]
+    hh, mm = 9, 0
+    if re.search(r"\bevening\b", low):
+        hh = 18
+    elif re.search(r"\bnight\b", low):
+        hh = 21
+    tm = re.search(r"\bat\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm|h)?\b", text, re.I)
+    if tm:
+        hh, mm = int(tm.group(1)) % 24, int(tm.group(2) or 0)
+        if (tm.group(3) or "").lower() == "pm" and hh < 12:
+            hh += 12
+        if (tm.group(3) or "").lower() == "am" and hh == 12:
+            hh = 0
+    return ScheduleDraft(title=(offer_title(query) or "Shopping check")[:60], prompt=text, frequency=freq,
+                         time_of_day=f"{hh:02d}:{mm:02d}", days_of_week=days if freq == "weekly" else [])
+
+
+# ------------------------------------------------------------------ rule-based classifier
 def rule_based(message: str, default_currency: str = "EUR") -> Intent:
     text = message.strip()
-    if _GREETING.match(text):
-        return Intent(kind="chat", query=text, currency=default_currency)
+    sig = Signals(text)
+    currency = sig.currency_code or default_currency
+    base = {"currency": currency, "budget_max": sig.budget, "category": sig.category, "brands": sig.brands}
 
-    budget, currency = None, default_currency
-    m = _BUDGET.search(text)
-    if m:
-        from app.core.schemas import parse_price
+    def chat() -> Intent:
+        return Intent(kind="chat", query=text, currency=currency)
 
-        budget = parse_price(m.group("num"))
-        if budget is not None and m.group("k"):
-            budget *= 1000
-        cur = (m.group("cur1") or m.group("cur2") or "").lower()
-        currency = _CURRENCY.get(cur, default_currency)
+    if not text:
+        return chat()
 
-    query = _BUDGET.sub(" ", text) if m else text
+    query_src = _strip_budget(text) if sig.budget is not None else text
+    sched = _SCHEDULE.search(text)
+    if sched and (sig.strong or sig.budget is not None or _SCHEDULE_ACTION.search(text)):
+        q = _SCHEDULE.sub(" ", query_src)
+        q = re.sub(r"\b(on|at|and|tell me|if|whether|check|track|monitor|watch|notify me|alert me|remind me|"
+                   r"price|prices|is|are|drops?|goes|gets|cheaper|morning|evening|night|\d{1,2}(:\d{2})?\s*(am|pm|h)?)"
+                   r"\b", " ", q, flags=re.I)
+        query = normalize_query(q) or normalize_query(query_src) or text
+        return Intent(kind="schedule", query=query, schedule=_schedule_draft(text, query), **base)
 
-    schedule = None
-    kind = "search"
-    if _SCHEDULE.search(text):
-        kind = "schedule"
-        days = [d for name, d in _DAYS.items() if name in text.lower()]
-        freq = "weekly" if days or re.search(r"\bweek", text, re.I) else "daily"
-        if freq == "weekly" and not days:
-            days = [1]
-        hh, mm = 9, 0
-        tm = re.search(r"\bat\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm|h)?\b", text, re.I)
-        if tm:
-            hh, mm = int(tm.group(1)) % 24, int(tm.group(2) or 0)
-            if (tm.group(3) or "").lower() == "pm" and hh < 12:
-                hh += 12
-        query = _SCHEDULE.sub(" ", query)
-        query = re.sub(r"\b(on|at|and|tell me|if|whether|check)\b", " ", query, flags=re.I)
-        schedule = ScheduleDraft(
-            title=(normalize_query(query) or "Shopping check")[:60].capitalize(),
-            prompt=text,
-            frequency=freq,
-            time_of_day=f"{hh:02d}:{mm:02d}",
-            days_of_week=days if freq == "weekly" else [],
-        )
+    query = normalize_query(query_src)
+    content = _content_words(query)
+    topic = chat_topic(text)
 
-    query = normalize_query(query) or text
-    return Intent(kind=kind, query=query, budget_max=budget, currency=currency, schedule=schedule)
+    if not content:
+        return chat()
+    if topic and topic != "ack":
+        # small talk wins unless the message clearly also asks for a product ("hi, I need a laptop")
+        if sig.strong and (sig.shop_verb or sig.budget is not None or sig.brands or sig.models):
+            return Intent(kind="research", query=query, **base)
+        return chat()
+    if sig.strong:
+        return Intent(kind="research", query=query, **base)
+    if _QUESTION.match(text):
+        # general question: only research with a clear shopping verb ("where can I buy ...", "what's the best ...")
+        if sig.strong_verb:
+            return Intent(kind="research", query=query, **base)
+        return chat()
+    if sig.shop_verb or sig.budget is not None:
+        return Intent(kind="research", query=query, **base)
+    return chat()
 
 
 async def parse(message: str, *, history: list[dict] | None = None, currency: str = "EUR",
@@ -109,14 +469,22 @@ async def parse(message: str, *, history: list[dict] | None = None, currency: st
         try:
             msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
             for h in (history or [])[-6:]:
-                msgs.append({"role": h["role"], "content": h["content"][:500]})
+                if h.get("role") in ("user", "assistant") and h.get("content"):
+                    msgs.append({"role": h["role"], "content": h["content"][:500]})
             msgs.append({"role": "user", "content": message})
             data = llm.extract_json(await llm.complete(msgs, temperature=0, max_tokens=400, timeout=10))
-            data.setdefault("currency", currency)
+            if not data.get("currency"):
+                data["currency"] = currency
+            data["query"] = data.get("query") or ""
             intent = Intent.model_validate(data)
             intent.country = country
             if not intent.query.strip():
-                intent.query = normalize_query(message) or message
+                if intent.kind != "chat":
+                    intent.query = normalize_query(message) or message
+                else:
+                    intent.query = message
+            if intent.kind == "schedule" and intent.schedule is None:
+                intent.kind = "research"
             return intent
         except Exception as e:  # noqa: BLE001 - always fall back, never fail the chat
             log.warning("LLM intent parsing failed, using rules: %s", e)

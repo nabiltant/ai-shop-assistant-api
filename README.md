@@ -32,7 +32,9 @@ and use `src/lib/api.ts`.
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/chat` | `{message, conversation_id?}` → `202 {conversation_id, user_message_id, assistant_message_id}` |
+| POST | `/v1/chat` | `{message, conversation_id?}` → `202 {conversation_id, user_message_id, assistant_message_id}` (never rate-limited) |
+| POST | `/v1/messages/{id}/research` | answer a research offer: `{accept: bool}` → `202 {conversation_id, assistant_message_id, search_id \| null}`. 404 not your pending offer · 409 already answered · 429 `daily search limit reached` (free plan, on accept only) |
+| POST | `/v1/messages/{id}/schedule` | answer a schedule proposal: `{accept: bool}` → `200 {schedule_id \| null}` (accept creates the schedule, computes `next_run_at`; 402 free plan limit) |
 | POST | `/v1/searches/{id}/cancel` | stop a running search |
 | POST | `/v1/products/{id}/refresh` | re-price all offers (pull-to-refresh) |
 | POST | `/v1/schedules` | create a scheduled prompt (validates, computes `next_run_at`) |
@@ -45,9 +47,21 @@ and use `src/lib/api.ts`.
 
 Simple CRUD (saved products, tracking, notifications, profile) goes **directly from the app to Supabase** under RLS.
 
-### What the app subscribes to after `POST /v1/chat`
-1. `messages` where `conversation_id=eq.<id>`: the assistant message goes `pending → streaming → complete`.
-   It gets `search_id` as soon as research starts. `metadata.type` is `search_answer` or `schedule_confirm`.
+### Chat flow: the assistant never starts a research on its own
+`POST /v1/chat` → the assistant message goes `pending → complete` with one of these `metadata` shapes:
+
+| `metadata` | when | next step |
+|---|---|---|
+| `{"type": "chat", "quick_replies": ["Find wireless headphones", "Best laptop under €800", ...]}` | greetings, thanks, small talk, general questions | none |
+| `{"type": "research_offer", "state": "pending", "offer": {"query", "title", "budget_max", "currency", "category", "must_have": [], "brands": [], "intent": {...}}}` | the message is about a product | `POST /v1/messages/{id}/research` → `state` becomes `accepted` (+ `search_id`) or `declined` |
+| `{"type": "schedule_confirm", "state": "pending", "schedule": {title, prompt, frequency, time_of_day, days_of_week, cron_expression, timezone}}` | recurring request | `POST /v1/messages/{id}/schedule` → `state` `accepted` (+ `schedule_id`) or `declined` |
+| `{"type": "search_answer", "quick_replies"?: [...]}` | the NEW assistant message inserted when a research offer is accepted (has `search_id`, starts `streaming` with "Researching…") | live research (below) |
+
+Declining a research offer inserts a short `chat` reply. White-label: no assistant text, ranking `reason` or
+progress line ever names a store or domain ("Scanning 4 trusted stores…", "Comparing 12 offers…").
+
+### What the app subscribes to after accepting a research offer
+1. `messages` where `conversation_id=eq.<id>`: the new `search_answer` message goes `streaming → complete`.
 2. `searches` where `id=eq.<search_id>`: `status`, `progress` (0–100), `providers`.
 3. `agent_tasks` where `search_id=eq.<search_id>`: one row per parallel agent (store chips in the UI).
 4. `search_results` where `search_id=eq.<search_id>`: ranked product cards (`rank`, `badge`, `reason`), provisional
@@ -63,12 +77,12 @@ app/
   deps.py            Supabase JWT verification (HS256 secret or JWKS)
   api/               chat, searches, schedules, admin, health
   core/
-    intent.py        LLM intent parsing (+ rule-based fallback): search | chat | schedule
+    intent.py        intent: chat | research | schedule (rule-based classifier; LLM optional)
     orchestrator.py  discover wave → dedupe → enrich wave → rank → stream answer
     executors/       cache.py · api_anything.py · hermes.py  (the executor ladder)
     matching.py      product fingerprint (GTIN → brand|model → title) + catalog upserts
     ranking.py       deterministic score + badges (LLM only writes the text)
-    writer.py        streams the assistant message into Supabase every 250 ms
+    writer.py        chat replies, research offers, streamed answers (white-label: no store names)
     schedule_time.py next run (daily / weekly / cron, user timezone)
     proxy.py         per-country sticky residential proxy URLs
   db/                PostgREST client (service role) + helpers
@@ -129,7 +143,13 @@ Set `API_ANYTHING_URL` and `API_ANYTHING_TOKEN` (from `~/.api-anything/serve-tok
 After 3 failures in a row an op is marked `broken` and re-learned by the hourly repair job.
 
 **LLM** for intent + answer text (optional, any OpenAI-compatible API): `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`.
-Without it, rule-based intent parsing and templated answers are used.
+Without it, the rule-based classifier (greetings / small talk -> chat; product categories, brands, model numbers,
+budgets, shopping verbs -> research offer; "every ..." -> schedule) and templated replies are used.
+Hermes is never used for chat replies or intent: it only does store research.
+
+**Stores per user**: the profile `country` picks the stores (plus global ones). When it is empty, the currency
+decides (EUR -> DE + other euro-area stores, USD -> US, GBP -> GB/UK, INR -> IN, CAD -> CA); stores of other
+regions are skipped. Blocked / failed stores are skipped.
 
 ## Production
 
@@ -142,6 +162,6 @@ repair hourly). Set `INLINE_WORKER=false` and `REDIS_URL`.
 ## Development
 
 ```powershell
-uv run pytest        # 30 tests, includes an end-to-end pipeline run with mock Hermes
+uv run pytest        # classifier, white-label, images, offers/schedules endpoints, end-to-end pipeline (mock Hermes)
 uv run ruff check app tests
 ```

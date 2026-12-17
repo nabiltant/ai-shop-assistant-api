@@ -39,8 +39,10 @@ async def main(query: str, country: str, currency: str) -> None:
         setattr(postgrest.db, name, getattr(fake, name))
     repo._providers_cache = None
 
-    usable = [p["id"] for p in providers if p.get("setup_status") not in ("blocked", "failed")
-              and (not p.get("country") or p["country"] == country)]
+    from app.config import get_settings
+    from app.core.orchestrator import pick_providers
+
+    usable = [p["id"] for p in pick_providers(providers, country, currency, get_settings().max_providers_per_search)]
     print(f"stores used for {country}: {usable}")
 
     t0 = time.monotonic()
@@ -69,8 +71,8 @@ async def main(query: str, country: str, currency: str) -> None:
                           f"via {t.get('executor') or '-':12} {(t.get('duration_ms') or 0) / 1000:5.1f}s "
                           f"{(t.get('error') or '')[:70]}")
             msgs = [m for m in fake.t("messages") if m["role"] == "assistant"]
-            if msgs and "answer_start" not in marks and msgs[0]["content"] \
-                    and not msgs[0]["content"].startswith(("Searching", "Looking")):
+            if len(msgs) > 1 and "answer_start" not in marks and msgs[-1]["content"] \
+                    and not msgs[-1]["content"].startswith(("Scanning", "Comparing", "Researching", "Looks like")):
                 marks["answer_start"] = el
                 print(f"{el:6.1f}s  answer starts streaming")
 
@@ -83,6 +85,25 @@ async def main(query: str, country: str, currency: str) -> None:
     w = asyncio.create_task(watch())
     await process_chat_turn({}, conversation_id=conv["id"], user_id=USER, message=query,
                             assistant_message_id=msg["id"])
+    offer = next(m for m in fake.t("messages") if m["id"] == msg["id"])
+    if (offer.get("metadata") or {}).get("type") != "research_offer":
+        print(f"not a product message (no research offered): {offer['content']}")
+    else:  # the user taps "Yes" on the research offer
+        from app.api import messages as messages_api
+        from app.deps import CurrentUser
+        from app.workers.jobs import JOBS
+
+        queued: list = []
+
+        async def enqueue(job, **kw):
+            queued.append((job, kw))
+
+        messages_api.enqueue = enqueue
+        res = await messages_api.research_decision(msg["id"], messages_api.Decision(accept=True),
+                                                   user=CurrentUser(id=USER))
+        for job, kw in queued:
+            await JOBS[job]({}, **kw)
+        msg = {"id": str(res.assistant_message_id)}
     await asyncio.sleep(0.5)
     w.cancel()
     total = time.monotonic() - t0

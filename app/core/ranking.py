@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from app.core.schemas import Intent
 
 W_PRICE, W_SPEC, W_RATING, W_DELIVERY, W_TRUST = 0.35, 0.25, 0.20, 0.10, 0.10
-_SYMBOL = {"EUR": "€", "USD": "$", "GBP": "£"}
+_SYMBOL = {"EUR": "€", "USD": "$", "GBP": "£", "INR": "₹", "CAD": "CA$", "AUD": "A$", "JPY": "¥"}
 
 
 @dataclass
@@ -18,7 +18,13 @@ class Ranked:
     rank: int = 0
     badge: str | None = None
     reason: str = ""
+    offer_count: int = 0
+    store_ids: set = field(default_factory=set)
     parts: dict = field(default_factory=dict)
+
+    @property
+    def store_count(self) -> int:
+        return len(self.store_ids)
 
 
 def landed_price(offer: dict) -> float | None:
@@ -80,7 +86,9 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
          intent: Intent) -> list[Ranked]:
     rows: list[Ranked] = []
     for p in products:
-        rows.append(Ranked(product=p, best_offer=best_offer(offers_by_product.get(p["id"], [])), score=0))
+        offers = offers_by_product.get(p["id"], [])
+        rows.append(Ranked(product=p, best_offer=best_offer(offers), score=0, offer_count=len(offers),
+                           store_ids={o.get("provider_id") for o in offers}))
     if not rows:
         return []
 
@@ -129,20 +137,21 @@ def _assign_badges(rows: list[Ranked]) -> None:
 
 
 def _reason(r: Ranked, providers: dict[str, dict]) -> str:
+    """Why this product ranks here. White-label: never names a store, provider or domain."""
     bits = []
     o = r.best_offer
     if o:
-        store = providers.get(o["provider_id"], {}).get("name", o["provider_id"])
-        bits.append(f"{money(float(o['price']), o.get('currency'))} at {store}" if o.get("price") is not None
-                    else f"at {store}")
+        if o.get("price") is not None:
+            price = money(float(o["price"]), o.get("currency"))
+            bits.append(f"{price}, lowest of {r.store_count} stores" if r.store_count > 1 else price)
         if o.get("original_price") and o.get("price") and float(o["original_price"]) > float(o["price"]) * 1.03:
             pct = round(100 * (1 - float(o["price"]) / float(o["original_price"])))
             bits.append(f"-{pct}%")
         if o.get("shipping_cost") in (0, 0.0, "0"):
             bits.append("free delivery")
         if o.get("delivery_eta"):
-            bits.append(o["delivery_eta"])
+            bits.append(f"delivery {o['delivery_eta']}")
     if r.product.get("rating") is not None:
         rc = r.product.get("review_count")
         bits.append(f"{float(r.product['rating']):.1f}★" + (f" ({rc:,} reviews)" if rc else ""))
-    return ", ".join(bits)
+    return ", ".join(bits) or "Available from a trusted store"

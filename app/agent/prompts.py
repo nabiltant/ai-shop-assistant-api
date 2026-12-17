@@ -172,9 +172,18 @@ def research_prompt(task_type: str, provider: dict, target: str, schema: dict, f
         extra = (
             "STREAM the results: the moment you have them, print each product on its own line, exactly like\n"
             'PRODUCT {"title": "...", "url": "https://...", "price": 19.99, "currency": "EUR", "image": "https://...", '
-            '"rating": 4.5, "review_count": 1234}\n'
+            '"images": ["https://...", "https://..."], "rating": 4.5, "review_count": 1234}\n'
             "best matches first, at most 8 lines, no other text between them. Then end with the result JSON\n"
-            '{"items": []}  (the PRODUCT lines ARE the results; do not repeat them in the JSON).'
+            '{"items": []}  (the PRODUCT lines ARE the results; do not repeat them in the JSON).\n'
+            "Images matter: put the main product photo in \"image\" and EVERY other product photo the result gives\n"
+            "in \"images\" (absolute https URLs, largest size available, never logos / icons / sprites)."
+        )
+    elif task_type == "images" or "images" in task_type:
+        extra = (
+            "Return only the fields of the schema below, nothing else.\n"
+            "\"images\": a LIST of 3-8 photos of THIS product from its gallery (main photo first): absolute https\n"
+            "URLs, the largest size available (not thumbnails), no logos, icons, sprites, banners, badges or photos\n"
+            "of other products. Look in the gallery, og:image, JSON-LD \"image\" and the image data of the page."
         )
     else:
         extra = "Return only the fields of the schema below, nothing else."
