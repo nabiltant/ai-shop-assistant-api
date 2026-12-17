@@ -1,0 +1,275 @@
+"""Background jobs. Same functions run under arq (Redis) in production or inline (asyncio) in development.
+
+Every job has the arq signature `async def job(ctx, **kwargs)`.
+"""
+
+import asyncio
+import logging
+from datetime import UTC, datetime, timedelta
+
+from app.agent import setup as agent_setup
+from app.core import intent as intent_mod
+from app.core import matching, ranking, writer
+from app.core.executors.base import TaskSpec
+from app.core.orchestrator import execute, run_search
+from app.core.schedule_time import next_for_row
+from app.db import repo
+from app.db.postgrest import db, eq, in_, is_, lt
+from app.workers.notifier import notify_and_push
+
+log = logging.getLogger(__name__)
+
+
+# --------------------------------------------------------------------------- chat
+async def process_chat_turn(
+    ctx, *, conversation_id: str, user_id: str, message: str, assistant_message_id: str
+) -> None:
+    try:
+        profile = await repo.get_profile(user_id)
+        hist = await repo.history(conversation_id)
+        intent = await intent_mod.parse(message, history=hist[:-1], currency=profile.get("currency") or "EUR",
+                                        country=profile.get("country"))
+
+        if intent.kind == "chat":
+            await writer.stream_chat(assistant_message_id, hist)
+            return
+
+        if intent.kind == "schedule" and intent.schedule:
+            d = intent.schedule
+            when = ("every day" if d.frequency == "daily" else
+                    "every " + ", ".join(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][i] for i in d.days_of_week))
+            await writer.set_message(
+                assistant_message_id, status="complete",
+                content=f"Want me to do this {when} at {d.time_of_day}?\n“{d.prompt}”",
+                metadata={"type": "schedule_confirm",
+                          "schedule": d.model_dump() | {"timezone": profile.get("timezone") or "UTC"}},
+            )
+            return
+
+        search = (await db.insert("searches", {
+            "user_id": user_id, "conversation_id": conversation_id, "query": intent.query,
+            "normalized_query": intent_mod.cache_key(intent, profile.get("country")),
+            "intent": intent.model_dump(mode="json"), "source": "chat",
+        }))[0]
+        await writer.set_message(assistant_message_id, search_id=search["id"], status="streaming",
+                                 content="Looking for the best offers…")
+        await run_search(search["id"], assistant_message_id)
+    except Exception:
+        log.exception("chat turn failed")
+        await writer.set_message(assistant_message_id, status="error",
+                                 content="Sorry, I couldn't process that. Please try again.")
+
+
+async def run_search_job(ctx, *, search_id: str, assistant_message_id: str | None = None) -> None:
+    await run_search(search_id, assistant_message_id)
+
+
+# --------------------------------------------------------------------------- schedules
+async def _conversation_for_schedule(schedule: dict) -> str:
+    title = f"⏰ {schedule['title']}"[:120]
+    conv = await db.select_one("conversations", columns="id",
+                               filters={"user_id": eq(schedule["user_id"]), "title": eq(title)})
+    if conv:
+        return conv["id"]
+    return (await db.insert("conversations", {"user_id": schedule["user_id"], "title": title}))[0]["id"]
+
+
+async def run_schedule(ctx, *, schedule_id: str, manual: bool = False) -> None:
+    schedule = await db.select_one("schedules", filters={"id": eq(schedule_id)})
+    if not schedule:
+        return
+    run = (await db.insert("schedule_runs", {"schedule_id": schedule_id, "user_id": schedule["user_id"],
+                                             "status": "running", "started_at": repo.now_iso()}))[0]
+    try:
+        profile = await repo.get_profile(schedule["user_id"])
+        conv_id = await _conversation_for_schedule(schedule)
+        intent = await intent_mod.parse(schedule["prompt"], currency=profile.get("currency") or "EUR",
+                                        country=profile.get("country"))
+        intent.kind = "search"
+        if schedule.get("product_id") and not intent.query:
+            p = await db.select_one("products", columns="title", filters={"id": eq(schedule["product_id"])})
+            intent.query = p["title"] if p else schedule["title"]
+
+        await db.insert("messages", {"conversation_id": conv_id, "user_id": schedule["user_id"], "role": "system",
+                                     "content": f"Scheduled run: {schedule['prompt']}"}, returning=False)
+        msg = (await db.insert("messages", {"conversation_id": conv_id, "user_id": schedule["user_id"],
+                                            "role": "assistant", "status": "pending", "content": ""}))[0]
+        search = (await db.insert("searches", {
+            "user_id": schedule["user_id"], "conversation_id": conv_id, "query": intent.query,
+            "normalized_query": intent_mod.cache_key(intent, profile.get("country")),
+            "intent": intent.model_dump(mode="json"), "source": "schedule",
+        }))[0]
+        await db.update("messages", {"search_id": search["id"]}, {"id": eq(msg["id"])})
+        await db.update("schedule_runs", {"search_id": search["id"]}, {"id": eq(run["id"])})
+        await run_search(search["id"], msg["id"])
+
+        final = await db.select_one("messages", columns="content", filters={"id": eq(msg["id"])})
+        summary = (final or {}).get("content", "")[:2000]
+        top = await db.select("search_results", columns="product_id,rank,badge,reason",
+                              filters={"search_id": eq(search["id"])}, order="rank.asc", limit=5)
+        await db.update("schedule_runs", {"status": "completed", "summary": summary, "result": {"top": top},
+                                          "finished_at": repo.now_iso()}, {"id": eq(run["id"])})
+        await repo.bump_usage(schedule["user_id"], schedule_runs=1)
+        await notify_and_push(
+            schedule["user_id"], "schedule_result", schedule["title"],
+            (top[0]["reason"] if top else "Your scheduled check finished.")[:200],
+            data={"route": "/assistant", "conversation_id": conv_id, "schedule_id": schedule_id},
+        )
+    except Exception as e:
+        log.exception("schedule %s failed", schedule_id)
+        await db.update("schedule_runs", {"status": "failed", "summary": str(e)[:500],
+                                          "finished_at": repo.now_iso()}, {"id": eq(run["id"])})
+    finally:
+        if not manual:
+            fresh = await db.select_one("schedules", filters={"id": eq(schedule_id)})
+            if fresh and fresh["is_active"]:
+                await db.update("schedules", {"next_run_at": next_for_row(fresh).isoformat()},
+                                {"id": eq(schedule_id)})
+
+
+async def scheduler_tick(ctx) -> int:
+    """Every minute: give new schedules a next_run_at, then claim and run due ones."""
+    new = await db.select("schedules", filters={"is_active": eq(True), "next_run_at": is_("null"),
+                                                "last_run_at": is_("null")}, limit=200)
+    # runs that died mid-way (worker restart) never got a next_run_at back
+    stuck_before = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    stuck = await db.select("schedules", filters={"is_active": eq(True), "next_run_at": is_("null"),
+                                                  "last_run_at": lt(stuck_before)}, limit=200)
+    for s in [*new, *stuck]:
+        await db.update("schedules", {"next_run_at": next_for_row(s).isoformat()}, {"id": eq(s["id"])})
+
+    due = await db.rpc("claim_due_schedules", {"p_limit": 20}) or []
+    await asyncio.gather(*(run_schedule(ctx, schedule_id=s["id"]) for s in due), return_exceptions=True)
+    return len(due)
+
+
+# --------------------------------------------------------------------------- tracking
+async def refresh_product(ctx, *, product_id: str, ttl_s: int = 3600) -> None:
+    """Re-price every offer of a product (no agent_tasks rows: it isn't tied to a user search)."""
+    provs = await repo.providers_by_id()
+    offers = await db.select("offers", filters={"product_id": eq(product_id)})
+    specs = []
+    for o in offers:
+        p = provs.get(o["provider_id"])
+        if p:
+            specs.append(TaskSpec(task_type="price", provider=p, url=o["url"], product_id=product_id,
+                                  offer_id=o["id"], currency=o.get("currency") or "EUR",
+                                  session_key=f"refresh:{product_id}:{p['id']}",
+                                  context={"ttl_s": ttl_s, "last_price": o.get("price")}))
+
+    async def one(spec: TaskSpec) -> None:
+        data = await execute(spec)
+        if data:
+            await matching.apply_enrichment("price", data, product_id=product_id, offer_id=spec.offer_id)
+
+    await asyncio.gather(*(one(sp) for sp in specs), return_exceptions=True)
+
+
+async def tracker_tick(ctx) -> int:
+    """Every 15 min: refresh prices of tracked products and send alerts."""
+    tracked = await db.select("tracked_products", filters={"is_active": eq(True)}, limit=1000)
+    if not tracked:
+        return 0
+    product_ids = list({t["product_id"] for t in tracked})
+    stale_before = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    stale = await db.select("offers", columns="product_id",
+                            filters={"product_id": in_(product_ids), "last_checked_at": lt(stale_before)})
+    sem = asyncio.Semaphore(10)
+
+    async def refresh(pid: str) -> None:
+        async with sem:
+            await refresh_product(ctx, product_id=pid)
+
+    await asyncio.gather(*(refresh(pid) for pid in {o["product_id"] for o in stale}), return_exceptions=True)
+
+    products, offers = await repo.products_with_offers(product_ids)
+    by_id = {p["id"]: p for p in products}
+    sent = 0
+    for t in tracked:
+        p = by_id.get(t["product_id"])
+        if not p:
+            continue
+        sent += await _evaluate_alert(t, p, offers.get(p["id"], []))
+    return sent
+
+
+async def _evaluate_alert(t: dict, product: dict, offers: list[dict]) -> int:
+    best = ranking.best_offer(offers)
+    in_stock_now = any(o.get("in_stock") is not False and o.get("price") is not None for o in offers)
+    price = ranking.landed_price(best) if best else None
+    last = float(t["last_seen_price"]) if t.get("last_seen_price") is not None else None
+    target = float(t["target_price"]) if t.get("target_price") is not None else None
+    recently = (t.get("last_notified_at") and datetime.now(UTC) - datetime.fromisoformat(t["last_notified_at"])
+                < timedelta(hours=12))
+
+    kind = None
+    if price is not None and target is not None and price <= target and (last is None or last > target):
+        kind = "target_reached"
+    elif price is not None and last is not None and t["notify_any_drop"] and price < last * 0.97 and not recently:
+        kind = "price_drop"
+    elif (t["notify_back_in_stock"] and in_stock_now and last is None and t.get("last_checked_at")
+          and not recently):
+        kind = "back_in_stock"
+
+    update = {"last_checked_at": repo.now_iso()}
+    if price is not None:
+        update["last_seen_price"] = price
+        low = t.get("lowest_seen_price")
+        update["lowest_seen_price"] = min(price, float(low)) if low is not None else price
+    elif last is not None and not in_stock_now:
+        update["last_seen_price"] = None  # out of stock -> enables a back_in_stock alert later
+
+    if kind and best:
+        store = (await repo.providers_by_id()).get(best["provider_id"], {}).get("name", "a store")
+        cur = best.get("currency") or t.get("currency")
+        titles = {"target_reached": "🎯 Target price reached", "price_drop": "📉 Price drop",
+                  "back_in_stock": "✅ Back in stock"}
+        body = f"{product['title'][:80]} is now {ranking.money(price, cur)} at {store}"
+        if kind == "price_drop" and last:
+            body += f" (-{round(100 * (1 - price / last))}%)"
+        await notify_and_push(t["user_id"], kind, titles[kind], body, product_id=product["id"],
+                              data={"route": "/product", "id": product["id"]})
+        update["last_notified_at"] = repo.now_iso()
+
+    await db.update("tracked_products", update, {"id": eq(t["id"])})
+    return 1 if kind else 0
+
+
+# --------------------------------------------------------------------------- agent setup (Hermes + api-anything)
+async def agent_setup_job(ctx, *, only: list[str] | None = None, reinstall: bool = False) -> dict:
+    """Full setup: install api-anything via Hermes (once), then learn + test every store."""
+    if reinstall or not await agent_setup.latest_install():
+        await agent_setup.install()
+    return await agent_setup.run_providers(only, emit=log.info)
+
+
+async def learn_provider(ctx, *, provider_id: str) -> str:
+    inst = await agent_setup.latest_install()
+    provider = await db.select_one("providers", filters={"id": eq(provider_id)})
+    if not inst or not provider:
+        return "skipped"
+    return await agent_setup.setup_provider(provider, inst, emit=log.info)
+
+
+async def repair_tick(ctx) -> int:
+    """Hourly: re-learn stores whose operations broke (site changed). Blocked stores wait for a proxy."""
+    if not await agent_setup.latest_install():
+        return 0
+    broken = await db.select("provider_operations", columns="provider_id", filters={"status": eq("broken")})
+    ids = sorted({b["provider_id"] for b in broken})
+    for pid in ids:
+        await learn_provider(ctx, provider_id=pid)
+    return len(ids)
+
+
+JOBS = {
+    "process_chat_turn": process_chat_turn,
+    "run_search_job": run_search_job,
+    "run_schedule": run_schedule,
+    "scheduler_tick": scheduler_tick,
+    "refresh_product": refresh_product,
+    "tracker_tick": tracker_tick,
+    "agent_setup": agent_setup_job,
+    "learn_provider": learn_provider,
+    "repair_tick": repair_tick,
+}

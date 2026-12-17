@@ -1,0 +1,38 @@
+[project]
+name = "shop-assistant-api"
+version = "0.1.0"
+description = "FastAPI research backend for the AI Shop Assistant (Expo) app: parallel product-research agents, Hermes + api-anything executors, Supabase realtime."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "httpx>=0.28",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "pyjwt[crypto]>=2.10",
+    "arq>=0.26",
+    "croniter>=5.0",
+    "tzdata>=2024.2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
+# B008: FastAPI Depends() idiom. ASYNC109: timeouts are passed to httpx on purpose.
+ignore = ["B008", "ASYNC109"]

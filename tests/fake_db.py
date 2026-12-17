@@ -1,0 +1,113 @@
+"""In-memory stand-in for the PostgREST client, enough to run the whole pipeline in tests."""
+
+import uuid
+from datetime import UTC, datetime
+
+UNIQUE = {
+    "products": ("fingerprint",),
+    "offers": ("product_id", "provider_id", "url"),
+    "search_results": ("search_id", "product_id"),
+    "user_daily_usage": ("user_id", "day"),
+    "provider_operations": ("provider_id", "task_type", "operation"),
+}
+DEFAULTS = {
+    "products": lambda: {"images": [], "specs": {}, "pros": [], "cons": [], "rating": None, "review_count": None,
+                         "brand": None, "model": None, "gtin": None, "description": None, "lowest_price": None},
+    "offers": lambda: {"price": None, "original_price": None, "currency": "EUR", "shipping_cost": None,
+                       "in_stock": None, "delivery_eta": None, "seller": None, "coupon": None},
+    "searches": lambda: {"status": "queued", "progress": 0, "from_cache": False, "providers": [], "intent": {},
+                         "normalized_query": None, "completed_at": None},
+    "messages": lambda: {"status": "complete", "content": "", "metadata": {}, "search_id": None},
+    "agent_tasks": lambda: {"status": "queued", "tokens_used": 0, "executor": None, "duration_ms": None},
+    "user_daily_usage": lambda: {"searches": 0, "schedule_runs": 0, "tokens_used": 0},
+}
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _match(row: dict, filters: dict[str, str]) -> bool:
+    for col, expr in (filters or {}).items():
+        op, _, val = expr.partition(".")
+        cur = row.get(col)
+        if op == "eq" and str(cur).lower() != val.lower() and not (isinstance(cur, bool) and str(cur).lower() == val):
+            return False
+        if op == "neq" and str(cur) == val:
+            return False
+        if op == "is" and not ((val == "null" and cur is None) or str(cur).lower() == val):
+            return False
+        if op == "in":
+            vals = [v.strip('"') for v in val.strip("()").split(",")]
+            if str(cur) not in vals:
+                return False
+        if op in ("gte", "lt"):
+            if cur is None:
+                return False
+            if op == "gte" and not str(cur) >= val:
+                return False
+            if op == "lt" and not str(cur) < val:
+                return False
+    return True
+
+
+class FakeDB:
+    def __init__(self):
+        self.tables: dict[str, list[dict]] = {}
+        self.updates: list[tuple[str, dict]] = []
+
+    def t(self, name: str) -> list[dict]:
+        return self.tables.setdefault(name, [])
+
+    async def select(self, table, *, columns="*", filters=None, order=None, limit=None):
+        rows = [dict(r) for r in self.t(table) if _match(r, filters)]
+        if order:
+            col, _, direction = order.partition(".")
+            rows.sort(key=lambda r: (r.get(col) is None, r.get(col)), reverse=direction == "desc")
+        return rows[:limit] if limit is not None else rows
+
+    async def select_one(self, table, **kw):
+        rows = await self.select(table, limit=1, **kw)
+        return rows[0] if rows else None
+
+    async def insert(self, table, rows, *, upsert=False, on_conflict=None, ignore_duplicates=False, returning=True):
+        out = []
+        for row in rows if isinstance(rows, list) else [rows]:
+            row = dict(row)
+            keys = UNIQUE.get(table)
+            existing = None
+            if keys:
+                existing = next((r for r in self.t(table) if all(str(r.get(k)) == str(row.get(k)) for k in keys)),
+                                None)
+            if existing is not None:
+                if not upsert:
+                    raise RuntimeError(f"duplicate key in {table}")
+                if ignore_duplicates:
+                    continue
+                existing.update(row)
+                existing["updated_at"] = _now()
+                out.append(dict(existing))
+                continue
+            full = {**DEFAULTS.get(table, dict)(), "id": str(uuid.uuid4()), "created_at": _now(),
+                    "updated_at": _now(), **row}
+            if table == "offers":
+                full.setdefault("last_checked_at", _now())
+            self.t(table).append(full)
+            out.append(dict(full))
+        return out if returning else []
+
+    async def update(self, table, values, filters, *, returning=False):
+        hit = []
+        for r in self.t(table):
+            if _match(r, filters):
+                r.update(values)
+                r["updated_at"] = _now()
+                hit.append(dict(r))
+        self.updates.append((table, values))
+        return hit if returning else []
+
+    async def delete(self, table, filters):
+        self.tables[table] = [r for r in self.t(table) if not _match(r, filters)]
+
+    async def rpc(self, fn, args=None):
+        return []

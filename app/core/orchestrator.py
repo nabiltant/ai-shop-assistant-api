@@ -1,0 +1,370 @@
+"""The research pipeline: parallel discover wave -> dedupe -> parallel enrich wave -> rank -> stream answer.
+
+Every finished sub-task writes to Supabase immediately, so the app (subscribed via Realtime to
+searches / agent_tasks / search_results / offers / messages) fills in live.
+"""
+
+import asyncio
+import logging
+import time
+from collections import defaultdict
+from datetime import UTC, datetime, timedelta
+
+from pydantic import ValidationError
+
+from app.config import get_settings
+from app.core import matching, ranking, writer
+from app.core.executors import api_anything, cache, hermes
+from app.core.executors.base import Blocked, TaskSpec, Unavailable
+from app.core.schemas import DiscoverResult, Intent, result_model
+from app.db import repo
+from app.db.postgrest import db, eq, gte
+
+log = logging.getLogger(__name__)
+
+_global_sem: asyncio.Semaphore | None = None
+_provider_sems: dict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(
+    get_settings().per_provider_concurrency))
+
+
+def _gsem() -> asyncio.Semaphore:
+    global _global_sem
+    if _global_sem is None:
+        _global_sem = asyncio.Semaphore(get_settings().global_concurrency)
+    return _global_sem
+
+
+# --------------------------------------------------------------------------- single task
+async def execute(spec: TaskSpec) -> dict | None:
+    """Run one task through the executor ladder (cache -> api-anything -> Hermes). Returns validated data."""
+    s = get_settings()
+    timeout = s.discover_timeout_s if spec.task_type == "discover" else s.enrich_timeout_s
+    t0 = time.monotonic()
+    if spec.agent_task_id:
+        await db.update("agent_tasks", {"status": "running", "started_at": repo.now_iso()},
+                        {"id": eq(spec.agent_task_id)})
+
+    ladder = [
+        ("cache", lambda: cache.run(spec), 2.0),
+        ("api_anything", lambda: api_anything.run(spec, timeout=timeout), timeout + 1),
+        ("hermes", lambda: hermes.run(spec), s.hermes_timeout_s + 2),
+    ]
+    errors: list[str] = []
+    blocked = False
+    async with _gsem(), _provider_sems[spec.provider["id"]]:
+        for name, call, limit in ladder:
+            try:
+                res = await asyncio.wait_for(call(), timeout=limit)
+                model = result_model(spec.task_type, spec.context.get("full", False))
+                data = model.model_validate(res.data).model_dump(mode="json")
+            except Unavailable as e:
+                errors.append(f"{name}: {e}")
+                continue
+            except Blocked as e:
+                blocked = True
+                errors.append(f"{name}: blocked ({e})")
+                continue
+            except TimeoutError:
+                errors.append(f"{name}: timeout")
+                continue
+            except ValidationError as e:
+                errors.append(f"{name}: invalid data ({e.error_count()} errors)")
+                continue
+            except Exception as e:  # noqa: BLE001 - one executor failing must not kill the search
+                log.exception("executor %s crashed", name)
+                errors.append(f"{name}: {type(e).__name__}")
+                continue
+
+            if spec.agent_task_id:
+                await db.update("agent_tasks", {
+                    "status": "completed", "executor": res.executor, "tier": res.tier,
+                    "used_proxy": res.used_proxy, "tokens_used": res.tokens,
+                    "duration_ms": int((time.monotonic() - t0) * 1000), "result": data,
+                    "finished_at": repo.now_iso(),
+                }, {"id": eq(spec.agent_task_id)})
+            return data
+
+    if spec.agent_task_id:
+        await db.update("agent_tasks", {
+            "status": "failed", "error": ("blocked" if blocked else "; ".join(errors))[:1000],
+            "duration_ms": int((time.monotonic() - t0) * 1000), "finished_at": repo.now_iso(),
+        }, {"id": eq(spec.agent_task_id)})
+    return None
+
+
+# --------------------------------------------------------------------------- search run
+class SearchRun:
+    def __init__(self, search: dict, profile: dict, providers: list[dict], assistant_message_id: str | None):
+        self.search = search
+        self.search_id: str = search["id"]
+        self.user_id: str = search["user_id"]
+        self.profile = profile
+        self.providers = providers
+        self.providers_by_id = {p["id"]: p for p in providers}
+        self.message_id = assistant_message_id
+        self.intent = Intent.model_validate({**(search.get("intent") or {}), "query": search["query"]})
+        self.currency = profile.get("currency") or self.intent.currency or "EUR"
+        self.country = profile.get("country")
+        self.product_ids: list[str] = []
+        self._rank_lock = asyncio.Lock()
+        self._rank_scheduled = False
+        self._d_planned = self._d_done = self._e_planned = self._e_done = 0
+        self._enriching: set[str] = set()
+        self._discover_tasks: set[asyncio.Task] = set()
+        self._enrich_tasks: set[asyncio.Task] = set()
+        self._bg: set[asyncio.Task] = set()
+        self.settings = get_settings()
+
+    # ---- helpers
+    async def _set_search(self, **values) -> None:
+        await db.update("searches", values, {"id": eq(self.search_id)})
+
+    async def _cancelled(self) -> bool:
+        row = await db.select_one("searches", columns="status", filters={"id": eq(self.search_id)})
+        return bool(row and row["status"] == "cancelled")
+
+    def _spec(self, task_type: str, provider: dict, **kw) -> TaskSpec:
+        return TaskSpec(task_type=task_type, provider=provider, country=self.country, currency=self.currency,
+                        session_key=f"{self.search_id}:{provider['id']}",
+                        context={"budget_max": self.intent.budget_max}, **kw)
+
+    async def _create_task_rows(self, specs: list[TaskSpec]) -> None:
+        if not specs:
+            return
+        rows = await db.insert("agent_tasks", [
+            {"search_id": self.search_id, "user_id": self.user_id, "provider_id": sp.provider["id"],
+             "task_type": sp.task_type, "status": "queued"} for sp in specs
+        ])
+        for sp, row in zip(specs, rows, strict=True):
+            sp.agent_task_id = row["id"]
+
+    def pick_providers(self) -> list[dict]:
+        country = (self.country or "").upper()
+        eligible = [p for p in self.providers if not p.get("country") or not country or p["country"] == country]
+        # stores the setup marked blocked (needs a proxy) or failed are skipped until fixed
+        usable = [p for p in eligible if p.get("setup_status") not in ("blocked", "failed")]
+        eligible = usable or eligible
+        return eligible[: self.settings.max_providers_per_search]
+
+    # ---- ranking / results
+    async def write_results(self) -> list[ranking.Ranked]:
+        async with self._rank_lock:
+            products, offers = await repo.products_with_offers(self.product_ids)
+            ranked = ranking.rank(products, offers, self.providers_by_id, self.intent)
+            if ranked:
+                await db.insert("search_results", [
+                    {"search_id": self.search_id, "user_id": self.user_id, "product_id": r.product["id"],
+                     "best_offer_id": r.best_offer["id"] if r.best_offer else None, "rank": r.rank,
+                     "score": r.score, "badge": r.badge, "reason": r.reason}
+                    for r in ranked
+                ], upsert=True, on_conflict="search_id,product_id", returning=False)
+            return ranked
+
+    # ---- live updates
+    def _track(self, t: asyncio.Task, bucket: set) -> asyncio.Task:
+        bucket.add(t)
+        t.add_done_callback(bucket.discard)
+        return t
+
+    def _schedule_rank(self) -> None:
+        """Debounced re-rank: products arriving close together cause one search_results write per ~300 ms."""
+        if self._rank_scheduled:
+            return
+        self._rank_scheduled = True
+
+        async def later() -> None:
+            await asyncio.sleep(0.3)
+            self._rank_scheduled = False
+            try:
+                await self.write_results()
+            except Exception:
+                log.exception("re-rank failed")
+
+        self._track(asyncio.create_task(later()), self._bg)
+
+    async def _progress(self) -> None:
+        d_total, e_total = max(self._d_planned, 1), max(self._e_planned, 1)
+        pct = 5 + int(45 * self._d_done / d_total) + (int(45 * self._e_done / e_total) if self._e_planned else 0)
+        await self._set_search(progress=min(pct, 99))
+
+    # ---- enrichment: started per product the moment a store returns it
+    def _start_enrich(self, product: dict, offer: dict, provider: dict) -> None:
+        """One small task per field (price / images / specs / reviews), all in parallel. Fields that are already
+        fresh (e.g. price + rating straight from the search result) are answered by the cache in ~10 ms."""
+        if product["id"] in self._enriching:
+            return
+        self._enriching.add(product["id"])
+        if self.settings.enrich_mode == "combined" and not self.settings.api_anything_enabled:
+            specs = [self._spec("price", provider, url=offer["url"], product_id=product["id"], offer_id=offer["id"])]
+            specs[0].context["full"] = True
+        else:
+            specs = [self._spec(t, provider, url=offer["url"], product_id=product["id"], offer_id=offer["id"])
+                     for t in ("price", "images", "specs", "reviews")]
+        for sp in specs:
+            sp.context["last_price"] = offer.get("price")
+        self._e_planned += len(specs)
+
+        async def go() -> None:
+            todo = specs
+            if not self.settings.api_anything_enabled and self.settings.hermes_mode == "http":
+                # Agent mode: only enrich through fast learned ops (tier 1-2, plain HTTP). Tier-3 (full browser)
+                # pages take 30-70 s and ~80k tokens per field; such cards keep their search-result data.
+                ops = {o["task_type"]: o for o in await hermes._ops(provider["id"])}
+                todo = [sp for sp in specs if (ops.get(sp.task_type) or {}).get("max_tier", 3) <= 2]
+                self._e_planned -= len(specs) - len(todo)
+            if not todo:
+                return
+            await self._create_task_rows(todo)
+            await asyncio.gather(*(self._enrich_one(sp) for sp in todo))
+
+        self._track(asyncio.create_task(go()), self._enrich_tasks)
+
+    async def _enrich_one(self, spec: TaskSpec) -> None:
+        try:
+            data = await execute(spec)
+            if data:
+                kinds = ("price", "images", "specs", "reviews") if spec.context.get("full") else (spec.task_type,)
+                for kind in kinds:
+                    await matching.apply_enrichment(kind, data, product_id=spec.product_id, offer_id=spec.offer_id)
+                if spec.task_type == "price":
+                    self._schedule_rank()  # a new price can change the ranking / badges
+        except Exception:
+            log.exception("enrich task failed")
+        finally:
+            self._e_done += 1
+            await self._progress()
+
+    # ---- discover: every store in parallel, every product written the moment it arrives
+    async def discover(self) -> None:
+        provs = self.pick_providers()
+        await self._set_search(providers=[p["id"] for p in provs])
+        specs = [self._spec("discover", p, query=self.intent.query) for p in provs]
+        await self._create_task_rows(specs)
+        self._d_planned = len(specs)
+        if self.message_id:
+            names = ", ".join(p["name"] for p in provs)
+            await writer.set_message(self.message_id, content=f"Searching {names}…", status="streaming")
+
+        per_store = self.settings.enrich_per_store
+
+        async def one(spec: TaskSpec) -> None:
+            store_seen: list[str] = []
+
+            async def on_item(item) -> None:
+                try:
+                    product, offer = await matching.upsert_item(item, spec.provider, self.currency)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("upsert failed for %s: %s", item.url, e)
+                    return
+                if product["id"] not in self.product_ids:
+                    self.product_ids.append(product["id"])
+                if product["id"] not in store_seen:
+                    store_seen.append(product["id"])
+                    # the store's best matches come first: start their details right away
+                    if offer and len(store_seen) <= per_store:
+                        self._start_enrich(product, offer, spec.provider)
+                self._schedule_rank()  # the card appears in the app
+
+            spec.context["on_item"] = on_item  # streaming executors call it per product
+            try:
+                data = await execute(spec)
+                if data:  # non-streaming executors (or anything not streamed) arrive here
+                    for item in DiscoverResult.model_validate(data).items:
+                        await on_item(item)
+            except Exception:
+                log.exception("discover task failed")
+            finally:
+                self._d_done += 1
+                await self._progress()
+
+        hermes_only = not self.settings.api_anything_enabled
+        wait_s = (self.settings.hermes_timeout_s if hermes_only and self.settings.hermes_mode == "http"
+                  else self.settings.discover_timeout_s + 2)
+        tasks = [self._track(asyncio.create_task(one(sp)), self._discover_tasks) for sp in specs]
+        # Quorum: wait for the first store (up to wait_s), then give the others a short grace period.
+        # Stragglers keep running and keep streaming products into the app; they just don't hold up the answer.
+        t0 = time.monotonic()
+        done, pending = await asyncio.wait(tasks, timeout=wait_s, return_when=asyncio.FIRST_COMPLETED)
+        if pending and done:
+            grace = min(self.settings.discover_grace_s, max(0.0, wait_s - (time.monotonic() - t0)))
+            await asyncio.wait(pending, timeout=grace)
+
+    async def from_cache(self) -> bool:
+        key = self.search.get("normalized_query")
+        if not key:
+            return False
+        since = (datetime.now(UTC) - timedelta(hours=self.settings.search_cache_hours)).isoformat()
+        prev = await db.select_one("searches", columns="id", filters={
+            "normalized_query": eq(key), "status": eq("completed"), "completed_at": gte(since),
+            "id": f"neq.{self.search_id}"}, order="completed_at.desc")
+        if not prev:
+            return False
+        rows = await db.select("search_results", columns="product_id",
+                               filters={"search_id": eq(prev["id"])}, order="rank.asc")
+        if not rows:
+            return False
+        self.product_ids = [r["product_id"] for r in rows]
+        await self._set_search(from_cache=True, progress=40)
+        await self.write_results()
+        return True
+
+    async def _answer(self, ranked: list[ranking.Ranked]) -> None:
+        if not self.message_id:
+            return
+        await writer.stream_answer(self.message_id, self.search["query"], ranked, self.providers_by_id)
+        await writer.set_message(self.message_id, metadata={
+            "type": "search_answer",
+            "quick_replies": ["Track price", "Compare top 2", "Cheaper options"] if ranked else [],
+        })
+
+    # ---- main
+    async def run(self) -> None:
+        await self._set_search(status="running", started_at=repo.now_iso(), progress=2)
+        if await self.from_cache():
+            ranked = await self.write_results()
+            for r in ranked[: self.settings.enrich_per_store + 1]:
+                prov = self.providers_by_id.get(r.best_offer["provider_id"]) if r.best_offer else None
+                if prov:
+                    self._start_enrich(r.product, r.best_offer, prov)  # mostly instant cache hits
+        else:
+            await self.discover()
+        if await self._cancelled():
+            return
+
+        # Answer as soon as the discover wave is in; details keep arriving live on the cards.
+        await self._answer(await self.write_results())
+
+        pending = {t for t in (*self._enrich_tasks, *self._discover_tasks) if not t.done()}
+        if pending:
+            await self._set_search(status="partial")
+            await asyncio.wait(pending, timeout=self.settings.hermes_timeout_s + 10)
+        if self._bg:
+            await asyncio.wait(set(self._bg), timeout=2)
+        await self.write_results()
+
+        tokens = await _tokens_used(self.search_id)
+        await self._set_search(status="completed", progress=100, completed_at=repo.now_iso())
+        await repo.bump_usage(self.user_id, searches=1, tokens=tokens)
+
+
+async def _tokens_used(search_id: str) -> int:
+    rows = await db.select("agent_tasks", columns="tokens_used", filters={"search_id": eq(search_id)})
+    return sum(r["tokens_used"] or 0 for r in rows)
+
+
+async def run_search(search_id: str, assistant_message_id: str | None = None) -> None:
+    search = await db.select_one("searches", filters={"id": eq(search_id)})
+    if not search or search["status"] in ("completed", "cancelled"):
+        return
+    try:
+        profile = await repo.get_profile(search["user_id"])
+        providers = await repo.providers()
+        await SearchRun(search, profile, providers, assistant_message_id).run()
+    except Exception as e:
+        log.exception("search %s failed", search_id)
+        await db.update("searches", {"status": "failed", "error": str(e)[:1000], "completed_at": repo.now_iso()},
+                        {"id": eq(search_id)})
+        if assistant_message_id:
+            await writer.set_message(assistant_message_id, status="error",
+                                     content="Sorry, something went wrong while searching. Please try again.")
+        raise

@@ -1,0 +1,106 @@
+"""Product dedupe across stores + catalog upserts."""
+
+import re
+from datetime import UTC, datetime
+
+from app.core.schemas import DiscoverItem
+from app.db.postgrest import db, eq
+
+_NOISE = re.compile(r"\b(new|neu|nouveau|2024|2025|2026|edition|version|with|mit|avec|and|und|et|the|for|für|pour)\b")
+
+
+def _norm(s: str | None) -> str:
+    s = (s or "").lower()
+    s = re.sub(r"[^\w\s]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def fingerprint(item: DiscoverItem) -> str:
+    if item.gtin and re.fullmatch(r"\d{8,14}", item.gtin.strip()):
+        return f"gtin:{item.gtin.strip().zfill(14)}"
+    if item.brand and item.model:
+        return f"bm:{_norm(item.brand)}|{_norm(item.model).replace(' ', '')}"
+    tokens = _NOISE.sub(" ", _norm(item.title)).split()
+    return "t:" + " ".join(sorted(dict.fromkeys(tokens))[:10])
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+async def upsert_item(item: DiscoverItem, provider: dict, currency: str) -> tuple[dict, dict | None]:
+    """Create/merge the product and its offer for one discovered listing. Returns (product, offer)."""
+    fp = fingerprint(item)
+    new_product = {
+        "fingerprint": fp,
+        "title": item.title[:300],
+        "brand": item.brand,
+        "model": item.model,
+        "gtin": item.gtin,
+        "images": [item.image] if item.image else [],
+        "rating": item.rating,
+        "review_count": item.review_count,
+    }
+    created = await db.insert("products", new_product, upsert=True, on_conflict="fingerprint", ignore_duplicates=True)
+    if created:
+        product = created[0]
+    else:
+        product = await db.select_one("products", filters={"fingerprint": eq(fp)})
+        if product is None:  # extremely unlikely race; let the caller skip it
+            raise RuntimeError(f"product {fp} vanished")
+        patch = {}
+        if item.image and item.image not in product["images"] and len(product["images"]) < 8:
+            patch["images"] = [*product["images"], item.image]
+        for k in ("brand", "model", "gtin"):
+            if getattr(item, k) and not product.get(k):
+                patch[k] = getattr(item, k)
+        if item.rating is not None and product.get("rating") is None:
+            patch["rating"], patch["review_count"] = item.rating, item.review_count
+        if patch:
+            await db.update("products", patch, {"id": eq(product["id"])})
+            product |= patch
+
+    offer = None
+    if item.url:
+        rows = await db.insert(
+            "offers",
+            {
+                "product_id": product["id"],
+                "provider_id": provider["id"],
+                "url": item.url,
+                "price": item.price,
+                "currency": item.currency or currency,
+                "last_checked_at": _now(),
+            },
+            upsert=True,
+            on_conflict="product_id,provider_id,url",
+        )
+        offer = rows[0] if rows else None
+    return product, offer
+
+
+async def apply_enrichment(task_type: str, data: dict, *, product_id: str | None, offer_id: str | None) -> None:
+    """Write a finished enrich task into the catalog (each write is a realtime event for the app)."""
+    if task_type == "price" and offer_id:
+        values = {k: data.get(k) for k in ("price", "original_price", "shipping_cost", "in_stock", "delivery_eta",
+                                           "seller", "coupon") if data.get(k) is not None}
+        if data.get("currency"):
+            values["currency"] = data["currency"]
+        values["last_checked_at"] = _now()
+        await db.update("offers", values, {"id": eq(offer_id)})
+    elif task_type == "images" and product_id and data.get("images"):
+        await db.update("products", {"images": data["images"][:12]}, {"id": eq(product_id)})
+    elif task_type == "specs" and product_id:
+        values = {k: data[k] for k in ("brand", "model", "gtin", "description") if data.get(k)}
+        if data.get("specs"):
+            values["specs"] = data["specs"]
+        if values:
+            await db.update("products", values, {"id": eq(product_id)})
+    elif task_type == "reviews" and product_id:
+        values = {k: data[k] for k in ("rating", "review_count") if data.get(k) is not None}
+        if data.get("pros"):
+            values["pros"] = data["pros"][:6]
+        if data.get("cons"):
+            values["cons"] = data["cons"][:6]
+        if values:
+            await db.update("products", values, {"id": eq(product_id)})

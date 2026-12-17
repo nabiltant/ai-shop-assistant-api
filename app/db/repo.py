@@ -1,0 +1,73 @@
+"""Small data-access helpers shared by API routes and workers."""
+
+import time
+from datetime import UTC, date, datetime
+
+from app.db.postgrest import db, eq, in_
+
+_providers_cache: tuple[float, list[dict]] | None = None
+
+
+def now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+async def get_profile(user_id: str) -> dict:
+    p = await db.select_one("profiles", filters={"id": eq(user_id)})
+    return p or {"id": user_id, "currency": "EUR", "country": None, "timezone": "UTC", "plan": "free"}
+
+
+async def providers(enabled_only: bool = True) -> list[dict]:
+    global _providers_cache
+    if _providers_cache and time.monotonic() - _providers_cache[0] < 60:
+        return _providers_cache[1]
+    filters = {"is_enabled": eq(True)} if enabled_only else {}
+    rows = await db.select("providers", filters=filters, order="priority.asc")
+    _providers_cache = (time.monotonic(), rows)
+    return rows
+
+
+async def providers_by_id() -> dict[str, dict]:
+    return {p["id"]: p for p in await providers()}
+
+
+async def history(conversation_id: str, limit: int = 12) -> list[dict]:
+    rows = await db.select("messages", columns="role,content,created_at",
+                           filters={"conversation_id": eq(conversation_id), "status": eq("complete")},
+                           order="created_at.desc", limit=limit)
+    return list(reversed(rows))
+
+
+async def usage_today(user_id: str) -> dict:
+    row = await db.select_one("user_daily_usage", filters={"user_id": eq(user_id), "day": eq(date.today())})
+    return row or {"searches": 0, "schedule_runs": 0, "tokens_used": 0}
+
+
+async def bump_usage(user_id: str, *, searches: int = 0, schedule_runs: int = 0, tokens: int = 0) -> None:
+    cur = await usage_today(user_id)
+    await db.insert("user_daily_usage", {
+        "user_id": user_id, "day": date.today().isoformat(),
+        "searches": cur["searches"] + searches,
+        "schedule_runs": cur["schedule_runs"] + schedule_runs,
+        "tokens_used": cur["tokens_used"] + tokens,
+    }, upsert=True, on_conflict="user_id,day", returning=False)
+
+
+async def products_with_offers(product_ids: list[str]) -> tuple[list[dict], dict[str, list[dict]]]:
+    if not product_ids:
+        return [], {}
+    products = await db.select("products", filters={"id": in_(product_ids)})
+    offers = await db.select("offers", filters={"product_id": in_(product_ids)})
+    by_product: dict[str, list[dict]] = {}
+    for o in offers:
+        by_product.setdefault(o["product_id"], []).append(o)
+    return products, by_product
+
+
+async def notify(user_id: str, type_: str, title: str, body: str, *, product_id: str | None = None,
+                 data: dict | None = None) -> dict:
+    rows = await db.insert("notifications", {
+        "user_id": user_id, "type": type_, "title": title[:140], "body": body[:500],
+        "product_id": product_id, "data": data or {},
+    })
+    return rows[0]

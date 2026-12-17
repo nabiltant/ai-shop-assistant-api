@@ -1,0 +1,94 @@
+import os
+from functools import lru_cache
+from typing import Annotated, Literal
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    # APP_ENV_FILE="" disables .env loading (tests)
+    model_config = SettingsConfigDict(env_file=os.environ.get("APP_ENV_FILE", ".env") or None,
+                                      env_file_encoding="utf-8", extra="ignore")
+
+    # App
+    environment: Literal["development", "staging", "production"] = "development"
+    cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    inline_worker: bool = True
+
+    # Supabase
+    supabase_url: str = ""
+    supabase_service_role_key: str = ""
+    supabase_jwt_secret: str = ""
+    supabase_jwt_audience: str = "authenticated"
+
+    # Queue
+    redis_url: str = ""
+
+    # LLM (OpenAI-compatible)
+    llm_base_url: str = ""
+    llm_api_key: str = ""
+    llm_model: str = ""
+
+    # Hermes
+    hermes_mode: Literal["off", "mock", "http"] = "mock"
+    hermes_url: str = "http://127.0.0.1:8642"
+    hermes_api_key: str = ""
+    hermes_model: str = "hermes-agent"
+    hermes_max_concurrency: int = 8
+    hermes_timeout_s: float = 45.0
+    # One-time setup (see app/setup.py): where Hermes creates the project folder on its server
+    agent_workspace_dir: str = "~/ai-shop-assistant"
+    api_anything_repo: str = "https://github.com/goodnight000/api-anything"
+    setup_timeout_s: float = 1200.0
+
+    # api-anything
+    api_anything_url: str = ""
+    api_anything_token: str = ""
+
+    # Proxy
+    proxy_url_template: str = ""
+
+    # Push
+    expo_access_token: str = ""
+
+    # Admin endpoints (/v1/admin/*) require header X-Admin-Key. Empty = admin endpoints disabled.
+    admin_api_key: str = ""
+
+    # Limits
+    free_searches_per_day: int = 20
+    free_max_schedules: int = 3
+
+    # Research tuning
+    max_providers_per_search: int = 5
+    top_k_products: int = 5
+    discover_timeout_s: float = 8.0
+    enrich_timeout_s: float = 10.0
+    search_deadline_s: float = 15.0
+    discover_grace_s: float = 10.0  # after the first store answers, wait this long for the others
+    enrich_per_store: int = 2  # details (photos/specs/reviews/price) start for each store's first N products
+    # split: one parallel agent task per field (fastest, more tokens) | combined: one task per product page
+    enrich_mode: Literal["split", "combined"] = "split"
+    global_concurrency: int = 64
+    per_provider_concurrency: int = 6
+    search_cache_hours: int = 6
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def _split_origins(cls, v: object) -> object:
+        if isinstance(v, str):
+            return [o.strip() for o in v.split(",") if o.strip()]
+        return v
+
+    @property
+    def llm_enabled(self) -> bool:
+        return bool(self.llm_base_url and self.llm_model)
+
+    @property
+    def api_anything_enabled(self) -> bool:
+        return bool(self.api_anything_url)
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
