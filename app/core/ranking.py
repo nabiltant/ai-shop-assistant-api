@@ -74,6 +74,12 @@ def _spec_fit(product: dict, intent: Intent) -> float:
     return fit
 
 
+def _is_excluded(product: dict, excluded: set[str]) -> bool:
+    brand = (product.get("brand") or "").lower()
+    title = (product.get("title") or "").lower()
+    return brand in excluded or any(re.search(rf"\b{re.escape(b)}\b", title) for b in excluded)
+
+
 def _rating_score(product: dict) -> float:
     r = product.get("rating")
     if r is None:
@@ -85,6 +91,10 @@ def _rating_score(product: dict) -> float:
 def rank(products: list[dict], offers_by_product: dict[str, list[dict]], providers: dict[str, dict],
          intent: Intent) -> list[Ranked]:
     rows: list[Ranked] = []
+    if intent.exclude_brands:  # "other brands" / "not Sony" (keep everything if nothing else is left)
+        excluded = {b.lower() for b in intent.exclude_brands}
+        kept = [p for p in products if not _is_excluded(p, excluded)]
+        products = kept or products
     for p in products:
         offers = offers_by_product.get(p["id"], [])
         rows.append(Ranked(product=p, best_offer=best_offer(offers), score=0, offer_count=len(offers),

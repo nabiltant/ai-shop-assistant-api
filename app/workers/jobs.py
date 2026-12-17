@@ -8,8 +8,9 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 from app.agent import setup as agent_setup
+from app.core import context as context_mod
+from app.core import followup, matching, ranking, writer
 from app.core import intent as intent_mod
-from app.core import matching, ranking, writer
 from app.core.executors.base import TaskSpec
 from app.core.orchestrator import execute, run_search
 from app.core.schedule_time import next_for_row
@@ -33,9 +34,9 @@ async def process_chat_turn(
     try:
         profile = await repo.get_profile(user_id)
         currency = profile.get("currency") or "EUR"
-        hist = await repo.history(conversation_id)
-        intent = await intent_mod.parse(message, history=hist[:-1], currency=currency,
-                                        country=profile.get("country"))
+        ctx = await context_mod.load(conversation_id, current=message)
+        intent = await intent_mod.parse(message, history=ctx.history, currency=currency,
+                                        country=profile.get("country"), context=ctx)
 
         if intent.kind == "schedule" and intent.schedule:
             d = intent.schedule
@@ -49,14 +50,33 @@ async def process_chat_turn(
             )
             return
 
-        if intent.kind == "chat":
-            await writer.reply_chat(assistant_message_id, message, hist, topic=intent_mod.chat_topic(message),
-                                    currency=currency)
+        if intent.kind == "answer" and ctx.results:
+            # a question about the previous research: answered from the stored results, no new research
+            content, metadata = followup.answer(intent, ctx, currency)
+            await writer.set_message(assistant_message_id, status="complete", content=content, metadata=metadata)
+            return
+
+        base = ctx.base_intent
+        if intent.kind in ("chat", "answer"):
+            what = intent_mod.pretty(base.query) if base else ""
+            await writer.reply_chat(
+                assistant_message_id, message, ctx.history, topic=intent_mod.chat_topic(message), currency=currency,
+                context_block=ctx.llm_block(),
+                fallback=writer.context_fallback(followup.plural(what), ctx.has_results) if base else None,
+                quick=followup.followup_quick_replies() if ctx.has_results else None,
+            )
             return
 
         intent.kind = "research"
-        title = intent_mod.offer_title(intent.query)
-        content, metadata = writer.research_offer(intent, title, intent_mod.pretty(intent.query))
+        if intent.followup and intent.followup.type == "refine" and base:
+            # refinement of the previous research / offer: same product, changed budget / brands / features
+            intent.query = intent.query or base.query
+            what = intent_mod.pretty(intent.query)
+            content, metadata = writer.research_offer(intent, intent_mod.offer_title(intent.query), what,
+                                                      content=followup.refine_text(intent, what))
+        else:
+            title = intent_mod.offer_title(intent.query)
+            content, metadata = writer.research_offer(intent, title, intent_mod.pretty(intent.query))
         await writer.set_message(assistant_message_id, status="complete", content=content, metadata=metadata)
     except Exception:
         log.exception("chat turn failed")
@@ -99,10 +119,12 @@ async def run_schedule(ctx, *, schedule_id: str, manual: bool = False) -> None:
             p = await db.select_one("products", columns="title", filters={"id": eq(schedule["product_id"])})
             intent.query = p["title"] if p else schedule["title"]
 
-        await db.insert("messages", {"conversation_id": conv_id, "user_id": schedule["user_id"], "role": "system",
-                                     "content": f"Scheduled run: {schedule['prompt']}"}, returning=False)
-        msg = (await db.insert("messages", {"conversation_id": conv_id, "user_id": schedule["user_id"],
-                                            "role": "assistant", "status": "pending", "content": ""}))[0]
+        _, msg = await repo.insert_pair(  # assistant row strictly after the system row (created_at + 1 ms)
+            {"conversation_id": conv_id, "user_id": schedule["user_id"], "role": "system",
+             "content": f"Scheduled run: {schedule['prompt']}"},
+            {"conversation_id": conv_id, "user_id": schedule["user_id"], "role": "assistant", "status": "pending",
+             "content": ""},
+        )
         search = (await db.insert("searches", {
             "user_id": schedule["user_id"], "conversation_id": conv_id, "query": intent.query,
             "normalized_query": intent_mod.cache_key(intent, profile.get("country")),

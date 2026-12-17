@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.core.schemas import ChatRequest, ChatResponse
+from app.db import repo
 from app.db.postgrest import db, eq
 from app.deps import CurrentUser, current_user
 from app.workers.queue import enqueue
@@ -26,12 +27,13 @@ async def chat(body: ChatRequest, user: CurrentUser = Depends(current_user)) -> 
         title = body.message.strip().splitlines()[0][:60]
         conversation_id = (await db.insert("conversations", {"user_id": user.id, "title": title}))[0]["id"]
 
-    user_msg, assistant_msg = await db.insert("messages", [
+    # two inserts: the assistant row gets created_at = user created_at + 1 ms, so it always sorts below it
+    user_msg, assistant_msg = await repo.insert_pair(
         {"conversation_id": conversation_id, "user_id": user.id, "role": "user", "content": body.message,
          "status": "complete"},
         {"conversation_id": conversation_id, "user_id": user.id, "role": "assistant", "content": "",
          "status": "pending"},
-    ])
+    )
     await enqueue("process_chat_turn", conversation_id=conversation_id, user_id=user.id, message=body.message,
                   assistant_message_id=assistant_msg["id"])
     return ChatResponse(conversation_id=conversation_id, user_message_id=user_msg["id"],

@@ -1,7 +1,7 @@
 """Small data-access helpers shared by API routes and workers."""
 
 import time
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 from app.db.postgrest import db, eq, in_
 
@@ -10,6 +10,31 @@ _providers_cache: tuple[float, list[dict]] | None = None
 
 def now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _parse_ts(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
+def created_after(ts: str | None, ms: int = 1) -> str:
+    """ISO timestamp (microseconds) strictly after `ts` (a row's created_at): the assistant row of a turn must sort
+    after the user / system row it answers, even when both would get the same now() in Postgres."""
+    base = _parse_ts(ts) or datetime.now(UTC)
+    return (base + timedelta(milliseconds=ms)).isoformat(timespec="microseconds")
+
+
+async def insert_pair(first: dict, second: dict) -> tuple[dict, dict]:
+    """Insert two messages of one turn (user/system row, then the assistant row) with a strictly later
+    created_at for the second one, so a sort by created_at never puts the reply above the message."""
+    a = (await db.insert("messages", [first]))[0]
+    b = (await db.insert("messages", [{**second, "created_at": created_after(a.get("created_at"))}]))[0]
+    return a, b
 
 
 async def get_profile(user_id: str) -> dict:

@@ -68,7 +68,8 @@ _DOMAIN = re.compile(r"\b(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|de|co\.uk
 def scrub_stores(text: str, providers: dict[str, dict] | None = None) -> str:
     """Backstop for LLM output: removes shop domains and "at/from/on <store>" mentions."""
     for p in (providers or {}).values():
-        for name in {p.get("name"), p.get("domain")} - {None, ""}:
+        # longest first: "mediamarkt.de" before "MediaMarkt" (else "on a trusted store.de" -> doubled text)
+        for name in sorted({p.get("name"), p.get("domain")} - {None, ""}, key=len, reverse=True):
             text = re.sub(rf"\b(at|from|on|via|in)\s+(?:the\s+)?{re.escape(name)}\b", r"\1 a trusted store", text,
                           flags=re.IGNORECASE)
             if "." in name:  # domain-like names ("Amazon.de") are never part of a product title
@@ -163,14 +164,34 @@ def chat_metadata(currency: str = "EUR") -> dict:
     return {"type": "chat", "quick_replies": quick_replies(currency)}
 
 
+# quick replies under a finished research answer; every one of them is understood as a follow-up
+SEARCH_QUICK_REPLIES = ["Which is best?", "Compare top 2", "Cheaper options", "Track price"]
+
+
+def context_fallback(what: str, has_results: bool) -> str:
+    """Fallback reply when the conversation is about a product but the message wasn't understood."""
+    if has_results:
+        return (f"I can compare the **{what}** I found, tell you which one I'd pick, look for cheaper options or "
+                "track a price. Or tell me about something else you're shopping for.")
+    return (f"Want me to research **{what}**, or change the budget or brand first? You can also ask me about "
+            "something else.")
+
+
 async def reply_chat(message_id: str, message: str, history: list[dict], *, topic: str | None = None,
-                     currency: str = "EUR") -> str:
-    """Normal assistant reply (no research). LLM when configured, friendly templates otherwise."""
+                     currency: str = "EUR", context_block: str = "", fallback: str | None = None,
+                     quick: list[str] | None = None) -> str:
+    """Normal assistant reply (no research). LLM when configured, friendly templates otherwise.
+    `context_block` (previous research + results) is given to the LLM; `fallback` replaces the generic
+    fallback template when the conversation already has a product."""
     s = get_settings()
-    meta = {"metadata": chat_metadata(currency)}
+    meta = {"metadata": {"type": "chat", "quick_replies": quick} if quick else chat_metadata(currency)}
     if s.llm_enabled:
         try:
-            msgs = [{"role": "system", "content": CHAT_SYSTEM}] + [
+            system = CHAT_SYSTEM
+            if context_block:
+                system += ("\nThe conversation already has this research (answer questions about it from this data "
+                           "only, use **bold** for product names and prices):\n" + context_block)
+            msgs = [{"role": "system", "content": system}] + [
                 {"role": h["role"], "content": h["content"]}
                 for h in history[-10:]
                 if h["role"] in ("user", "assistant") and h.get("content")
@@ -180,24 +201,28 @@ async def reply_chat(message_id: str, message: str, history: list[dict], *, topi
             return await _pump(message_id, llm.stream(msgs), clean=scrub_stores, final=meta)
         except Exception as e:  # noqa: BLE001
             log.warning("LLM chat failed, using template: %s", e)
-    text = chat_template(topic, currency)
+    text = fallback if (fallback and not topic) else chat_template(topic, currency)
     await set_message(message_id, content=text, status="complete", **meta)
     return text
 
 
 # ------------------------------------------------------------------ research offer
-def research_offer(intent: Intent, title: str, what: str | None = None) -> tuple[str, dict]:
+def research_offer(intent: Intent, title: str, what: str | None = None,
+                   content: str | None = None) -> tuple[str, dict]:
     """The message that proposes a research instead of starting one. Returns (content, metadata).
-    `title` is the short card title ("Wireless headphones"), `what` the in-sentence form ("wireless headphones")."""
+    `title` is the short card title ("Wireless headphones"), `what` the in-sentence form ("wireless headphones").
+    `content` overrides the sentence (follow-up refinements: "Want me to look for cheaper ...?")."""
     what = what or title
     budget = f" under {money(intent.budget_max, intent.currency)}" if intent.budget_max else ""
-    content = (f"Looks like you're shopping for **{what}**{budget}. Want me to run a deep research across trusted "
-               "stores and compare prices, photos, specs and reviews?")
+    content = content or (f"Looks like you're shopping for **{what}**{budget}. Want me to run a deep research across "
+                          "trusted stores and compare prices, photos, specs and reviews?")
     offer = {
         "query": intent.query, "title": title, "budget_max": intent.budget_max, "currency": intent.currency,
         "category": intent.category, "must_have": intent.must_have, "brands": intent.brands,
-        "intent": intent.model_dump(mode="json"),
+        "exclude_brands": intent.exclude_brands, "intent": intent.model_dump(mode="json"),
     }
+    if intent.followup and intent.followup.type == "refine":
+        offer["refines"] = intent.followup.change  # follow-up of the previous research (cheaper, brands, ...)
     return content, {"type": "research_offer", "state": "pending", "offer": offer}
 
 

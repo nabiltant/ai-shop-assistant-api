@@ -10,10 +10,14 @@ has to be good on its own:
 
 import logging
 import re
+from typing import TYPE_CHECKING
 
 from app.config import get_settings
 from app.core import llm
 from app.core.schemas import Intent, ScheduleDraft, parse_price
+
+if TYPE_CHECKING:
+    from app.core.context import ConversationContext
 
 log = logging.getLogger(__name__)
 
@@ -225,11 +229,15 @@ _NON_PRODUCT = {"know", "talk", "chat", "learn", "understand", "help", "ask", "q
 
 SYSTEM_PROMPT = """You are the intent classifier of "AI Shop Assistant", a shopping assistant app.
 Return ONLY a JSON object:
-{"kind": "chat" | "research" | "schedule",
+{"kind": "chat" | "research" | "schedule" | "answer",
  "query": "<short product search terms, English, no budget words; empty string for chat>",
  "category": "<electronics|fashion|home|beauty|sports|toys|grocery|other or null>",
  "budget_max": <number or null>, "currency": "<ISO code>",
- "must_have": ["<feature>", ...], "brands": ["<brand>", ...],
+ "must_have": ["<feature>", ...], "brands": ["<brand>", ...], "exclude_brands": ["<brand>", ...],
+ "followup": null | {"type": "refine"|"best"|"compare"|"cheapest"|"top_rated"|"fastest"|"detail"|"feature"|
+                             "price"|"stock"|"delivery"|"track",
+                     "refs": [<1-based result ranks the user refers to>], "feature": "<asked feature or null>",
+                     "change": "cheaper"|"budget"|"brands"|"exclude"|"must_have"|"more"|"premium"|null},
  "schedule": null | {"title": "<short>", "prompt": "<what to do each run>",
                      "frequency": "daily"|"weekly"|"custom", "time_of_day": "HH:MM",
                      "days_of_week": [0-6, 0=Sunday], "cron_expression": null}}
@@ -237,7 +245,18 @@ kind=research when the message is about a product the user may want to buy, comp
   (a product name or category, a brand, a model number, a budget, "find / buy / best / compare ...").
 kind=schedule when the user asks for something recurring (every day / week / morning, remind me...).
 kind=chat for greetings, thanks, small talk, questions about the assistant, and general questions with no
-  product in them. When unsure, use chat."""
+  product in them. When unsure, use chat.
+Follow-ups: you may get the conversation's previous research (its intent and its ranked results).
+- The user refines it ("cheaper options", "under 30 euro", "other brands", "not Sony", "from Camelbak",
+  "bigger", "2 liter", "in black", "with a bite valve", "more options", "and in black?", "what about 2L?"):
+  kind=research with the FULL previous intent merged with the change (keep the previous query = same product),
+  followup={"type":"refine","change":...}. "cheaper": budget_max a bit below the current results' prices.
+- The user asks about the results ("which one is best", "compare top 2", "what's the cheapest", "best rated",
+  "tell me more about the second one", "#2", "is it waterproof", "what size", "how much is it", "in stock?",
+  "delivery time?"): kind=answer with followup type best|compare|cheapest|top_rated|fastest|detail|feature|
+  price|stock|delivery, refs = the ranks referred to ("it" = rank 1 unless the previous turn was about another).
+- "track price" / "alert me when it drops": kind=answer, followup type=track.
+- A different product than the previous research: a normal kind=research (no followup)."""
 
 
 # ------------------------------------------------------------------ helpers
@@ -250,7 +269,20 @@ def normalize_query(query: str) -> str:
 
 def cache_key(intent: Intent, country: str | None) -> str:
     budget = int(intent.budget_max) if intent.budget_max else ""
-    return f"{normalize_query(intent.query)}|max={budget}|{(country or '').upper()}"
+    key = f"{normalize_query(intent.query)}|max={budget}|{(country or '').upper()}"
+    extra = [f"{name}={','.join(sorted(v.lower() for v in vals))}"
+             for name, vals in (("b", intent.brands), ("m", intent.must_have), ("x", intent.exclude_brands)) if vals]
+    return "|".join([key, *extra])  # refinements ("other brands", "in black") never reuse the plain search
+
+
+def search_terms(intent: Intent) -> str:
+    """What the store agents search for: the product plus the brand / must-have refinements not already in it
+    ("hydration bladder" + brands [Camelbak] + must_have [2L] -> "Camelbak hydration bladder 2L")."""
+    q = intent.query.strip()
+    low = q.lower()
+    brands = [b for b in intent.brands[:2] if b.lower() not in low]
+    extras = [m for m in intent.must_have[:3] if m.lower() not in low and not m.lower().startswith("without ")]
+    return " ".join([*brands, q, *extras]).strip()
 
 
 def _singulars(tok: str) -> tuple[str, ...]:
@@ -463,24 +495,42 @@ def rule_based(message: str, default_currency: str = "EUR") -> Intent:
 
 
 async def parse(message: str, *, history: list[dict] | None = None, currency: str = "EUR",
-                country: str | None = None) -> Intent:
+                country: str | None = None, context: "ConversationContext | None" = None) -> Intent:
+    """chat | research | schedule | answer. With a conversation `context` (previous research + results),
+    follow-ups are understood: refinements become a research intent with followup.type == "refine",
+    questions about the results become kind "answer" (see app/core/followup.py)."""
+    from app.core import followup
+
     s = get_settings()
     if s.llm_enabled:
         try:
             msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
+            block = context.llm_block() if context else ""
+            if block:
+                msgs.append({"role": "system", "content": "Conversation context:\n" + block})
             for h in (history or [])[-6:]:
                 if h.get("role") in ("user", "assistant") and h.get("content"):
                     msgs.append({"role": h["role"], "content": h["content"][:500]})
             msgs.append({"role": "user", "content": message})
-            data = llm.extract_json(await llm.complete(msgs, temperature=0, max_tokens=400, timeout=10))
+            data = llm.extract_json(await llm.complete(msgs, temperature=0, max_tokens=500, timeout=10))
             if not data.get("currency"):
                 data["currency"] = currency
             data["query"] = data.get("query") or ""
             intent = Intent.model_validate(data)
             intent.country = country
+            base = context.base_intent if context else None
+            if intent.kind == "answer":
+                if not (context and context.results):
+                    raise ValueError("answer without previous results")
+                intent.followup = intent.followup or followup.FollowUp(type="best")
+                intent.query = intent.query or (base.query if base else message)
+                return intent
+            if intent.followup and intent.followup.type != "refine":
+                intent.followup = None
             if not intent.query.strip():
                 if intent.kind != "chat":
-                    intent.query = normalize_query(message) or message
+                    intent.query = (base.query if base and intent.followup else "") or normalize_query(message) \
+                        or message
                 else:
                     intent.query = message
             if intent.kind == "schedule" and intent.schedule is None:
@@ -488,6 +538,6 @@ async def parse(message: str, *, history: list[dict] | None = None, currency: st
             return intent
         except Exception as e:  # noqa: BLE001 - always fall back, never fail the chat
             log.warning("LLM intent parsing failed, using rules: %s", e)
-    intent = rule_based(message, currency)
+    intent = followup.detect(message, context) or rule_based(message, currency)
     intent.country = country
     return intent

@@ -32,7 +32,7 @@ and use `src/lib/api.ts`.
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/chat` | `{message, conversation_id?}` → `202 {conversation_id, user_message_id, assistant_message_id}` (never rate-limited) |
+| POST | `/v1/chat` | `{message, conversation_id?}` → `202 {conversation_id, user_message_id, assistant_message_id}` (never rate-limited). The assistant row always gets `created_at` = user row + 1 ms, so sorting by `created_at` never shows the reply above the message |
 | POST | `/v1/messages/{id}/research` | answer a research offer: `{accept: bool}` → `202 {conversation_id, assistant_message_id, search_id \| null}`. 404 not your pending offer · 409 already answered · 429 `daily search limit reached` (free plan, on accept only) |
 | POST | `/v1/messages/{id}/schedule` | answer a schedule proposal: `{accept: bool}` → `200 {schedule_id \| null}` (accept creates the schedule, computes `next_run_at`; 402 free plan limit) |
 | POST | `/v1/searches/{id}/cancel` | stop a running search |
@@ -52,13 +52,43 @@ Simple CRUD (saved products, tracking, notifications, profile) goes **directly f
 
 | `metadata` | when | next step |
 |---|---|---|
-| `{"type": "chat", "quick_replies": ["Find wireless headphones", "Best laptop under €800", ...]}` | greetings, thanks, small talk, general questions | none |
-| `{"type": "research_offer", "state": "pending", "offer": {"query", "title", "budget_max", "currency", "category", "must_have": [], "brands": [], "intent": {...}}}` | the message is about a product | `POST /v1/messages/{id}/research` → `state` becomes `accepted` (+ `search_id`) or `declined` |
+| `{"type": "chat", "quick_replies": ["Find wireless headphones", "Best laptop under €800", ...]}` | greetings, thanks, small talk, general questions, and **answers about the previous research** (see Follow-ups) | none |
+| `{"type": "chat", "action": {"kind": "track", "product_id": "<uuid>"}, "quick_replies": [...]}` | "Track price" / "alert me when it drops" after a research: the app can highlight / open the Track button of that product (text: "Tap **Track** on …") | optional: the app tracks `product_id` like the card's Track button |
+| `{"type": "research_offer", "state": "pending", "offer": {"query", "title", "budget_max", "currency", "category", "must_have": [], "brands": [], "exclude_brands": [], "refines"?: "cheaper", "intent": {...}}}` | the message is about a product, or refines the previous research ("cheaper options", "other brands", …) | `POST /v1/messages/{id}/research` → `state` becomes `accepted` (+ `search_id`) or `declined` |
 | `{"type": "schedule_confirm", "state": "pending", "schedule": {title, prompt, frequency, time_of_day, days_of_week, cron_expression, timezone}}` | recurring request | `POST /v1/messages/{id}/schedule` → `state` `accepted` (+ `schedule_id`) or `declined` |
-| `{"type": "search_answer", "quick_replies"?: [...]}` | the NEW assistant message inserted when a research offer is accepted (has `search_id`, starts `streaming` with "Researching…") | live research (below) |
+| `{"type": "search_answer", "quick_replies"?: ["Which is best?", "Compare top 2", "Cheaper options", "Track price"]}` | the NEW assistant message inserted when a research offer is accepted (has `search_id`, starts `streaming` with "Researching…") | live research (below); every quick reply is understood as a follow-up |
 
 Declining a research offer inserts a short `chat` reply. White-label: no assistant text, ranking `reason` or
 progress line ever names a store or domain ("Scanning 4 trusted stores…", "Comparing 12 offers…").
+New, optional fields (old apps can ignore them): `chat.action`, `offer.exclude_brands`, `offer.refines`
+(`cheaper | budget | brands | exclude | must_have | more | premium`, only on refinement offers).
+
+### Follow-ups (conversation memory)
+Every chat turn loads a conversation context (`app/core/context.py`): the recent history, the latest
+completed/partial search of the conversation (its intent + ranked results with the best offer price, stock,
+delivery, rating, reviews, key specs and badge) and the latest research offer that wasn't accepted. Then
+(`app/core/followup.py`, rule-based; the LLM gets the same context and returns the same shapes):
+
+| User says (after a research) | Reply |
+|---|---|
+| "Cheaper options", "something cheaper", "too expensive" | `research_offer` for the same product, `budget_max` = 70 % of the median result price (max 80 % of the old budget), rounded down: "Want me to look for cheaper **hydration bladders** under **€25**?" |
+| "under 30 euro", "max 25€" (also after a pending/declined offer: "under 50 then") | `research_offer`, same product, new budget |
+| "other brands", "not Sony", "no Bose please" | `research_offer` with `exclude_brands` (excluded brands are dropped from the ranking) |
+| "from Camelbak", "any Osprey ones?" | `research_offer` with `brands` |
+| "and in black?", "what about 2L?", "bigger", "with a bite valve", "without BPA", "waterproof ones" | `research_offer` with the feature added to `must_have` |
+| "more options", "show me more", "premium ones" | `research_offer` for the same product |
+| "which one is best?", "what do you recommend?", "is the 2nd one worth it?" | `chat`: top pick + why (+ a cheaper alternative) |
+| "compare top 2", "compare the first two", "compare 1 and 3", "which is better, 1 or 2?" | `chat`: side by side (price, rating, reviews, delivery, stock, key specs) + verdict |
+| "what's the cheapest", "best rated?", "fastest delivery?" | `chat` from the stored results |
+| "tell me more about the second one", "#2", "the last one" | `chat`: details of that product |
+| "is it waterproof?", "what size is it?", "does the 2nd one have a hose cover?", "which one has 3L?" | `chat` from specs / title; unknown → `research_offer` with the feature in `must_have` ("I don't have that detail…") |
+| "how much is it?", "is it in stock?", "which ones are in stock?", "delivery time?" | `chat` from the best offer |
+| "Track price", "notify me when it drops" | `chat` with `action: {kind: "track", product_id}` |
+| a different product ("I need a laptop") | a normal, fresh `research_offer` (no `refines`) |
+| greetings / thanks / small talk | `chat` as before; anything else unclear gets a reply that mentions the current product |
+
+Refinements keep `query` / `title` = the original product; the store agents search for
+`brands + query + must_have` and the search cache key includes brands / must-have / excluded brands.
 
 ### What the app subscribes to after accepting a research offer
 1. `messages` where `conversation_id=eq.<id>`: the new `search_answer` message goes `streaming → complete`.
@@ -77,7 +107,9 @@ app/
   deps.py            Supabase JWT verification (HS256 secret or JWKS)
   api/               chat, searches, schedules, admin, health
   core/
-    intent.py        intent: chat | research | schedule (rule-based classifier; LLM optional)
+    intent.py        intent: chat | research | schedule | answer (rule-based classifier; LLM optional)
+    context.py       conversation memory: history + last search intent + ranked results + open offer
+    followup.py      follow-ups: refinements -> new research offer, questions -> answers from stored results
     orchestrator.py  discover wave → dedupe → enrich wave → rank → stream answer
     executors/       cache.py · api_anything.py · hermes.py  (the executor ladder)
     matching.py      product fingerprint (GTIN → brand|model → title) + catalog upserts
@@ -163,5 +195,5 @@ repair hourly). Set `INLINE_WORKER=false` and `REDIS_URL`.
 
 ```powershell
 uv run pytest        # classifier, white-label, images, offers/schedules endpoints, end-to-end pipeline (mock Hermes)
-uv run ruff check app tests
+uv run ruff check app tests scripts
 ```

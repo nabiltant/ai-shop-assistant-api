@@ -193,11 +193,24 @@ class ScheduleDraft(BaseModel):
     cron_expression: str | None = None
 
 
-IntentKind = Literal["chat", "research", "schedule"]
+IntentKind = Literal["chat", "research", "schedule", "answer"]
+FollowUpType = Literal["refine", "best", "compare", "cheapest", "top_rated", "fastest", "detail", "feature",
+                       "price", "stock", "delivery", "track"]
 
 
 def _kind(v: Any) -> Any:
     return "research" if v in ("search", "product") else v  # "search" = the old name of "research"
+
+
+class FollowUp(BaseModel):
+    """A message that refers to the conversation's previous research (see app/core/followup.py).
+    kind=research + type=refine: a new offer built from the previous intent; kind=answer: answered from the
+    stored results. `refs` are 1-based ranks ("the second one" -> [2])."""
+
+    type: FollowUpType
+    refs: list[int] = Field(default_factory=list)
+    feature: str | None = None
+    change: str | None = None  # refine: cheaper | budget | brands | exclude | must_have | more | premium
 
 
 class Intent(BaseModel):
@@ -208,8 +221,10 @@ class Intent(BaseModel):
     currency: str = "EUR"
     must_have: list[str] = Field(default_factory=list)
     brands: list[str] = Field(default_factory=list)
+    exclude_brands: list[str] = Field(default_factory=list)
     country: str | None = None
     schedule: ScheduleDraft | None = None
+    followup: FollowUp | None = Field(default=None, exclude=True)  # never stored with the intent
 
 
 # ---------------------------------------------------------------- executor outputs

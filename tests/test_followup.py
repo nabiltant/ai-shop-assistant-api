@@ -1,0 +1,324 @@
+"""Conversation memory: message ordering, context loading and follow-ups about the previous research."""
+
+from datetime import datetime
+
+import pytest
+
+from app.core import context as context_mod
+from app.core import followup
+from app.core.context import ConversationContext, ResultItem
+from app.core.schemas import Intent
+from tests.test_pipeline import USER, _accept, _search, _turn, fake  # noqa: F401 - fake is a fixture
+
+
+async def _say(f, conv_id: str, text: str) -> dict:
+    """One more user turn in an existing conversation (like POST /v1/chat + the worker job)."""
+    from app.workers.jobs import process_chat_turn
+
+    await f.insert("messages", {"conversation_id": conv_id, "user_id": USER, "role": "user", "content": text})
+    msg = (await f.insert("messages", {"conversation_id": conv_id, "user_id": USER, "role": "assistant",
+                                       "status": "pending"}))[0]
+    await process_chat_turn({}, conversation_id=conv_id, user_id=USER, message=text, assistant_message_id=msg["id"])
+    return await f.select_one("messages", filters={"id": f"eq.{msg['id']}"})
+
+
+@pytest.fixture
+async def researched(fake, monkeypatch):  # noqa: F811
+    """A conversation that researched hydration bladders (mock agents) and has ranked results."""
+    answer = await _search(fake, "hydration bladder under 40 euro", monkeypatch)
+    conv_id = answer["conversation_id"]
+    ctx = await context_mod.load(conv_id)
+    return fake, conv_id, ctx
+
+
+# ------------------------------------------------------------------ bug 1: ordering
+def _ts(v: str) -> datetime:
+    return datetime.fromisoformat(v)
+
+
+async def test_assistant_row_sorts_after_user_row(fake, monkeypatch):  # noqa: F811
+    """Postgres gives every row of one statement the same now(): the reply must still sort below the message."""
+    from app.api import chat as chat_mod
+    from app.core.schemas import ChatRequest
+    from app.deps import CurrentUser
+    from tests import fake_db
+
+    monkeypatch.setattr(fake_db, "_now", lambda: "2026-12-17T10:00:00+00:00")  # same now() for every row
+
+    async def no_enqueue(job, **kw):
+        return None
+
+    monkeypatch.setattr(chat_mod, "enqueue", no_enqueue)
+    res = await chat_mod.chat(ChatRequest(message="hello"), user=CurrentUser(id=USER))
+    user_row = await fake.select_one("messages", filters={"id": f"eq.{res.user_message_id}"})
+    bot_row = await fake.select_one("messages", filters={"id": f"eq.{res.assistant_message_id}"})
+    assert _ts(bot_row["created_at"]) > _ts(user_row["created_at"])
+    rows = await fake.select("messages", filters={"conversation_id": f"eq.{res.conversation_id}"},
+                             order="created_at.asc")
+    assert [r["role"] for r in rows] == ["user", "assistant"]
+
+
+async def test_schedule_run_assistant_row_after_system_row(fake, monkeypatch):  # noqa: F811
+    from app.workers.jobs import run_schedule
+    from tests import fake_db
+
+    monkeypatch.setattr(fake_db, "_now", lambda: "2026-12-17T10:00:00+00:00")
+    sched = (await fake.insert("schedules", {"user_id": USER, "title": "XM5", "prompt": "sony wh-1000xm5 price",
+                                             "frequency": "daily", "time_of_day": "09:00", "days_of_week": [],
+                                             "timezone": "UTC", "is_active": True}))[0]
+    await run_schedule({}, schedule_id=sched["id"], manual=True)
+    system = next(m for m in fake.t("messages") if m["role"] == "system")
+    bot = next(m for m in fake.t("messages") if m["role"] == "assistant")
+    assert _ts(bot["created_at"]) > _ts(system["created_at"])
+
+
+# ------------------------------------------------------------------ bug 2: memory
+async def test_context_loads_history_search_and_results(researched):
+    _, _, ctx = researched
+    assert ctx.search_intent and ctx.search_intent.query == "hydration bladder"
+    assert ctx.search_intent.budget_max == 40
+    assert ctx.offer is None  # the offer was accepted -> the search is the subject
+    assert len(ctx.results) >= 2 and [r.rank for r in ctx.results] == sorted(r.rank for r in ctx.results)
+    top = ctx.results[0]
+    assert top.title and top.price is not None and top.currency == "EUR" and top.badge == "best_overall"
+    assert top.rating is not None and top.product_id
+    assert any(m["role"] == "user" and "hydration bladder" in m["content"] for m in ctx.history)
+    assert "Ranked results" in ctx.llm_block()
+
+
+async def test_cheaper_options_is_a_refined_offer(researched):
+    f, conv_id, ctx = researched
+    msg = await _say(f, conv_id, "Cheaper options")
+    meta = msg["metadata"]
+    assert meta["type"] == "research_offer" and meta["state"] == "pending"
+    offer = meta["offer"]
+    assert offer["query"] == "hydration bladder" and offer["title"] == "Hydration bladder"
+    assert offer["refines"] == "cheaper"
+    assert offer["budget_max"] < 40 and offer["budget_max"] < ctx.median_price()
+    assert offer["intent"]["budget_max"] == offer["budget_max"]
+    assert msg["content"].startswith("Want me to look for cheaper **hydration bladders** under **€")
+    assert len(f.t("searches")) == 1  # only offered
+
+
+async def test_cheaper_offer_can_be_accepted(researched, monkeypatch):
+    f, conv_id, _ = researched
+    msg = await _say(f, conv_id, "something cheaper please")
+    out = await _accept(f, msg, monkeypatch)
+    second = f.t("searches")[-1]
+    assert second["id"] == str(out["res"].search_id) and second["query"] == "hydration bladder"
+    assert second["intent"]["budget_max"] < 40 and second["status"] == "completed"
+
+
+async def test_compare_top_2(researched):
+    f, conv_id, ctx = researched
+    msg = await _say(f, conv_id, "compare top 2")
+    assert msg["metadata"]["type"] == "chat"
+    assert ctx.results[0].title in msg["content"] and ctx.results[1].title in msg["content"]
+    assert "€" in msg["content"] and "**" in msg["content"]
+    msg = await _say(f, conv_id, "Compare the first two")
+    assert ctx.results[1].title in msg["content"]
+
+
+async def test_which_one_is_best(researched):
+    f, conv_id, ctx = researched
+    for text in ("which one is best", "Which is best?", "what do you recommend?"):
+        msg = await _say(f, conv_id, text)
+        assert msg["metadata"]["type"] == "chat", text
+        assert msg["content"].startswith(f"I'd go for **{ctx.results[0].title}**"), (text, msg["content"])
+
+
+async def test_tell_me_more_about_the_second_one(researched):
+    f, conv_id, ctx = researched
+    for text in ("tell me more about the second one", "#2"):
+        msg = await _say(f, conv_id, text)
+        assert msg["metadata"]["type"] == "chat"
+        assert msg["content"].startswith(f"#2 **{ctx.results[1].title}**"), (text, msg["content"])
+
+
+async def test_unknown_feature_offers_research(researched):
+    f, conv_id, ctx = researched
+    msg = await _say(f, conv_id, "is it waterproof?")
+    assert "don't have that detail" in msg["content"] and ctx.results[0].title in msg["content"]
+    assert msg["metadata"]["type"] == "research_offer"
+    assert msg["metadata"]["offer"]["query"] == "hydration bladder"
+    assert "waterproof" in msg["metadata"]["offer"]["must_have"]
+
+
+async def test_known_feature_is_answered_from_specs(researched):
+    f, conv_id, ctx = researched
+    msg = await _say(f, conv_id, "what's the warranty?")
+    top = ctx.results[0]
+    if "Warranty" in top.specs:  # mock specs carry a Warranty row once the product was enriched
+        assert msg["content"] == f"**{top.title}**: Warranty: **{top.specs['Warranty']}**."
+        assert msg["metadata"]["type"] == "chat"
+    else:
+        assert msg["metadata"]["type"] == "research_offer"
+
+
+async def test_cheapest_and_track(researched):
+    f, conv_id, ctx = researched
+    msg = await _say(f, conv_id, "what's the cheapest?")
+    cheapest = min((r for r in ctx.results if r.price is not None), key=lambda r: r.price)
+    assert f"The cheapest is **{cheapest.title}**" in msg["content"]
+    msg = await _say(f, conv_id, "Track price")
+    assert msg["metadata"]["type"] == "chat"
+    assert msg["metadata"]["action"] == {"kind": "track", "product_id": ctx.results[0].product_id}
+    assert msg["content"].startswith("Tap **Track** on")
+
+
+async def test_new_product_after_search_is_a_fresh_offer(researched):
+    f, conv_id, _ = researched
+    msg = await _say(f, conv_id, "I need a laptop")
+    meta = msg["metadata"]
+    assert meta["type"] == "research_offer" and meta["offer"]["query"] == "laptop"
+    assert "refines" not in meta["offer"] and meta["offer"]["budget_max"] is None
+    assert msg["content"].startswith("Looks like you're shopping for **laptop**")
+
+
+async def test_hello_after_search_is_still_a_greeting(researched):
+    f, conv_id, _ = researched
+    msg = await _say(f, conv_id, "hello")
+    assert msg["metadata"]["type"] == "chat"
+    assert msg["content"] == "Hi! I'm your AI Shop Assistant. What product are you looking for today?"
+
+
+async def test_unclear_message_after_search_mentions_the_product(researched):
+    f, conv_id, _ = researched
+    msg = await _say(f, conv_id, "hmm let me think about it")
+    assert msg["metadata"]["type"] == "chat" and "**hydration bladders**" in msg["content"]
+    assert "Compare top 2" in msg["metadata"]["quick_replies"]
+
+
+async def test_followup_to_pending_offer(fake):  # noqa: F811
+    conv, offer = await _turn(fake, "wireless earbuds under 80€")
+    assert offer["metadata"]["type"] == "research_offer"
+    msg = await _say(fake, conv["id"], "under 50 then")
+    assert msg["metadata"]["type"] == "research_offer"
+    assert msg["metadata"]["offer"]["query"] == "wireless earbuds" and msg["metadata"]["offer"]["budget_max"] == 50
+    assert msg["content"].startswith("Want me to look for **wireless earbuds** under **€50**?")
+
+
+async def test_search_answer_quick_replies_are_followups(researched):
+    f, _, _ = researched
+    answer = next(m for m in f.t("messages") if (m.get("metadata") or {}).get("type") == "search_answer")
+    assert answer["metadata"]["quick_replies"] == ["Which is best?", "Compare top 2", "Cheaper options",
+                                                   "Track price"]
+
+
+# ------------------------------------------------------------------ rule-based detection (no DB)
+def _ctx() -> ConversationContext:
+    results = [
+        ResultItem(rank=1, product_id="p1", title="Sony Hydration Bladder 2L", brand="Sony", price=39.0,
+                   currency="EUR", rating=4.6, review_count=1200, specs={"Capacity": "2 L", "Material": "TPU"},
+                   badge="best_overall", delivery_eta="1-2 days", in_stock=True),
+        ResultItem(rank=2, product_id="p2", title="Bose Hydration Bladder 3L", brand="Bose", price=29.0,
+                   currency="EUR", rating=4.2, review_count=300, specs={"Capacity": "3 L"}, badge="best_price",
+                   delivery_eta="3-5 days", in_stock=False),
+        ResultItem(rank=3, product_id="p3", title="JBL Hydration Bladder", brand="JBL", price=45.0, currency="EUR",
+                   rating=4.8, review_count=90),
+    ]
+    return ConversationContext(search={"id": "s1", "query": "hydration bladder"},
+                               search_intent=Intent(query="hydration bladder", budget_max=50), results=results)
+
+
+@pytest.mark.parametrize(("text", "change", "check"), [
+    ("cheaper", "cheaper", lambda i: i.budget_max == 25),  # 70% of the median (39) -> 27.3 -> 25
+    ("under 30 euro", "budget", lambda i: i.budget_max == 30),
+    ("other brands", "exclude", lambda i: i.exclude_brands == ["Sony", "Bose", "JBL"] and not i.brands),
+    ("not Sony", "exclude", lambda i: i.exclude_brands == ["Sony"]),
+    ("any from Camelbak?", "brands", lambda i: i.brands == ["Camelbak"]),
+    ("from Sony", "brands", lambda i: i.brands == ["Sony"]),
+    ("and in black?", "must_have", lambda i: i.must_have == ["black"]),
+    ("what about 2L?", "must_have", lambda i: i.must_have == ["2L"]),
+    ("bigger", "must_have", lambda i: i.must_have == ["large"]),
+    ("with a bite valve", "must_have", lambda i: i.must_have == ["bite valve"]),
+    ("more options", "more", lambda i: i.budget_max == 50),
+])
+def test_refinements(text, change, check):
+    i = followup.detect(text, _ctx())
+    assert i is not None and i.kind == "research", text
+    assert i.followup.type == "refine" and i.followup.change == change, (text, i.followup)
+    assert i.query == "hydration bladder" and check(i), (text, i)
+
+
+@pytest.mark.parametrize(("text", "ftype", "refs"), [
+    ("which one is best?", "best", []),
+    ("compare top 2", "compare", [1, 2]),
+    ("compare the first and third", "compare", [1, 3]),
+    ("what's the cheapest", "cheapest", []),
+    ("best rated?", "top_rated", []),
+    ("tell me more about the second one", "detail", [2]),
+    ("#3", "detail", [3]),
+    ("is it waterproof?", "feature", []),
+    ("what size is it", "feature", []),
+    ("how much is the second one?", "price", [2]),
+    ("is it in stock?", "stock", []),
+    ("delivery time?", "delivery", []),
+    ("which one is fastest to deliver?", "fastest", []),
+    ("track price", "track", []),
+])
+def test_questions_about_results(text, ftype, refs):
+    i = followup.detect(text, _ctx())
+    assert i is not None and i.kind == "answer", text
+    assert i.followup.type == ftype and i.followup.refs == refs, (text, i.followup)
+
+
+def test_answers_use_stored_data():
+    ctx = _ctx()
+
+    def ans(text):
+        return followup.answer(followup.detect(text, ctx), ctx)
+
+    assert "Capacity: **2 L**" in ans("what size is it")[0]
+    text, meta = ans("is the second one in stock?")
+    assert "out of stock" in text and "**Sony Hydration Bladder 2L** is available" in text
+    assert "**€29**" in ans("how much is the second one?")[0]
+    assert "**JBL Hydration Bladder**: 4.8★" in ans("best rated?")[0]
+    text, meta = ans("does it have a bite valve?")
+    assert meta["type"] == "research_offer" and "bite valve" in meta["offer"]["must_have"]
+
+
+@pytest.mark.parametrize("text", ["hello", "thanks!", "I need a laptop", "best running shoes under 100",
+                                  "every morning check the price of the XM5", "ok"])
+def test_not_followups(text):
+    assert followup.detect(text, _ctx()) is None
+
+
+def test_plural():
+    assert followup.plural("hydration bladder") == "hydration bladders"
+    assert followup.plural("iPhone 15 Pro") == "iPhone 15 Pro"
+    assert followup.plural("wireless headphones") == "wireless headphones"
+    assert followup.plural("battery") == "batteries"
+
+
+async def test_llm_path_gets_context_and_falls_back(monkeypatch):
+    from app.config import get_settings
+    from app.core import intent as intent_mod
+    from app.core import llm
+
+    monkeypatch.setenv("LLM_BASE_URL", "http://llm.test/v1")
+    monkeypatch.setenv("LLM_MODEL", "test-model")
+    get_settings.cache_clear()
+    seen = {}
+
+    async def fake_complete(msgs, **kw):
+        seen["msgs"] = msgs
+        return '{"kind": "answer", "query": "", "followup": {"type": "compare", "refs": [1, 3]}}'
+
+    monkeypatch.setattr(llm, "complete", fake_complete)
+    try:
+        ctx = _ctx()
+        i = await intent_mod.parse("how do the first and last compare?", context=ctx)
+        assert i.kind == "answer" and i.followup.type == "compare" and i.followup.refs == [1, 3]
+        assert i.query == "hydration bladder"
+        block = next(m["content"] for m in seen["msgs"] if m["content"].startswith("Conversation context"))
+        assert "Sony Hydration Bladder 2L" in block and '"budget_max": 50' in block
+
+        async def broken(msgs, **kw):
+            raise llm.LLMError("down")
+
+        monkeypatch.setattr(llm, "complete", broken)  # rules still understand the follow-up
+        i = await intent_mod.parse("Cheaper options", context=ctx)
+        assert i.kind == "research" and i.followup.change == "cheaper" and i.query == "hydration bladder"
+    finally:
+        get_settings.cache_clear()

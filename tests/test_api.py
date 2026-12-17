@@ -64,7 +64,9 @@ def test_valid_token_passes_auth(client, monkeypatch):
         calls.setdefault(table, []).append(rows)
         if table == "conversations":
             return [{"id": "11111111-1111-1111-1111-111111111111"}]
-        return [{"id": "22222222-2222-2222-2222-222222222222"}, {"id": "33333333-3333-3333-3333-333333333333"}]
+        n = len(calls["messages"])  # user row first, then the assistant row (separate inserts)
+        return [{"id": "22222222-2222-2222-2222-222222222222" if n == 1 else "33333333-3333-3333-3333-333333333333",
+                 "created_at": "2026-12-17T10:00:00.000000+00:00"}]
 
     async def fake_enqueue(job, **kw):
         calls["job"] = (job, kw)
@@ -78,6 +80,9 @@ def test_valid_token_passes_auth(client, monkeypatch):
     assert r.json()["assistant_message_id"] == "33333333-3333-3333-3333-333333333333"
     assert calls["job"][0] == "process_chat_turn"
     assert calls["messages"][0][0]["role"] == "user"
+    # the assistant row is inserted after the user row with a strictly later created_at (+1 ms)
+    assert calls["messages"][1][0]["role"] == "assistant"
+    assert calls["messages"][1][0]["created_at"] == "2026-12-17T10:00:00.001000+00:00"
 
 
 @pytest.mark.parametrize("path", ["/v1/messages/00000000-0000-0000-0000-000000000009/research",

@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from pydantic import ValidationError
 
 from app.config import get_settings
+from app.core import intent as intent_mod
 from app.core import matching, ranking, writer
 from app.core.executors import api_anything, cache, hermes
 from app.core.executors.base import Blocked, TaskSpec, Unavailable
@@ -278,7 +279,8 @@ class SearchRun:
     async def discover(self) -> None:
         provs = self.pick_providers()
         await self._set_search(providers=[p["id"] for p in provs])
-        specs = [self._spec("discover", p, query=self.intent.query) for p in provs]
+        terms = intent_mod.search_terms(self.intent)  # product + brand / must-have refinements
+        specs = [self._spec("discover", p, query=terms) for p in provs]
         await self._create_task_rows(specs)
         self._d_planned = len(specs)
         if self.message_id:  # white-label: never name the stores
@@ -355,7 +357,7 @@ class SearchRun:
         await writer.stream_answer(self.message_id, self.search["query"], ranked, self.providers_by_id)
         await writer.set_message(self.message_id, metadata={
             "type": "search_answer",
-            "quick_replies": ["Track price", "Compare top 2", "Cheaper options"] if ranked else [],
+            "quick_replies": writer.SEARCH_QUICK_REPLIES if ranked else [],
         })
 
     # ---- main
