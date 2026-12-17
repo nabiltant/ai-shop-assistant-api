@@ -378,7 +378,7 @@ def test_compare_three_and_refs():
     assert fu.followup.refs == [1, 3]
     _, meta = followup.answer(fu, ctx)
     assert [p["product_id"] for p in meta["compare"]["products"]] == ["p1", "p3"]
-    assert meta["compare"]["rows"][0]["values"] == ["€5.79", "60.00 MAD"]
+    assert meta["compare"]["rows"][0]["values"] == ["€5.79", "60.00 MAD (≈ €6)"]
 
 
 def test_short_titles_in_followups():
@@ -389,3 +389,157 @@ def test_short_titles_in_followups():
     assert len(short_title("x" * 20 + " " + "word " * 30)) <= 61
     text, _ = followup.answer(Intent(kind="answer", query="x", followup=followup.FollowUp(type="best")), _cmp_ctx())
     assert "Sony WH-1000XM5 Wireless Headphones, Noise" not in text
+
+
+# ------------------------------------------------------------------ compare trust logic (bug B)
+def _trust_ctx() -> ConversationContext:
+    results = [
+        ResultItem(rank=1, product_id="p1", title="Garmin Hydration Pack 2L, Black", price=29.95, currency="EUR",
+                   rating=4.4, review_count=20633, in_stock=True, delivery_eta="3-5 days"),
+        ResultItem(rank=2, product_id="p2", title="Generic Water Bladder", price=650.0, currency="INR",
+                   rating=None, review_count=None, in_stock=True, delivery_eta="3-5 days"),
+    ]
+    return ConversationContext(search={"id": "s1", "query": "hydration pack"},
+                               search_intent=Intent(query="hydration pack"), results=results)
+
+
+def test_unrated_cheaper_product_does_not_win_the_compare():
+    ctx = _trust_ctx()
+    text, c = followup.compare(ctx.results)
+    assert c["winner_index"] == 0
+    rows = {r["label"]: r for r in c["rows"]}
+    assert rows["Price"]["values"] == ["€29.95", "₹650 (≈ €7)"] and rows["Price"]["winner"] == 1
+    assert rows["Rating"]["values"] == ["4.4★", "No reviews yet"] and rows["Rating"]["winner"] == 0
+    assert rows["Reviews"]["values"] == ["20,633", "No reviews yet"] and rows["Reviews"]["winner"] == 0
+    assert c["verdict"].startswith("I'd pick #1: it's well reviewed (4.4★, 20,633 reviews).")
+    assert "#2 is cheaper (~€7) but has no ratings, so it's a gamble" in c["verdict"]
+    assert c["verdict"] in text and "lower price" not in c["verdict"]
+
+
+def test_unrated_wins_only_when_much_cheaper_and_says_it_is_risky():
+    ctx = _trust_ctx()
+    solid = ctx.results[0]  # 4.0★ / 60 reviews, but absurdly priced and out of stock: the unrated one wins on score
+    solid.price, solid.rating, solid.review_count, solid.in_stock = 2000.0, 4.0, 60, False
+    _, c = followup.compare(ctx.results)
+    assert c["winner_index"] == 1
+    assert "no reviews, so it's riskier" in c["verdict"]
+
+
+def test_best_answer_prefers_the_reviewed_product():
+    ctx = _trust_ctx()
+    ctx.results[0], ctx.results[1] = ctx.results[1], ctx.results[0]  # an old ranking put the unrated one first
+    ctx.results[0].rank, ctx.results[1].rank = 1, 2
+    text, _ = followup.answer(Intent(kind="answer", query="x", followup=followup.FollowUp(type="best")), ctx)
+    assert text.startswith("I'd go for **Garmin Hydration Pack 2L**") and "no ratings yet" in text
+
+
+def test_ranking_never_crowns_an_unrated_product_over_a_well_rated_one():
+    from app.core import ranking
+
+    products = [{"id": "a", "title": "Unrated cheap", "rating": None, "review_count": None},
+                {"id": "b", "title": "Rated", "rating": 4.5, "review_count": 3000}]
+    offers = {"a": [{"provider_id": "x", "price": 25.0, "currency": "EUR", "in_stock": True}],
+              "b": [{"provider_id": "x", "price": 30.0, "currency": "EUR", "in_stock": True}]}
+    rows = ranking.rank(products, offers, {"x": {"priority": 10}}, Intent(query="thing"))
+    assert rows[0].product["id"] == "b" and rows[0].badge == "best_overall"
+    offers["a"][0]["price"] = 1.0  # even much cheaper: an unrated product never gets best_overall
+    rows = ranking.rank(products, offers, {"x": {"priority": 10}}, Intent(query="thing"))
+    assert rows[0].product["id"] == "b" and rows[0].rank == 1
+
+
+# ------------------------------------------------------------------ feedback about the previous answer (bug A)
+COMPLAINT = "The compared you do it look not logical, why you recommend the one who have no rating and reviews"
+
+
+@pytest.mark.parametrize("text", [
+    COMPLAINT, "that's wrong", "this makes no sense", "you are wrong", "why do you recommend this one?",
+    "why best choice?", "the second has no rating", "that doesn't make sense", "not logical",
+    "why is the first one the best?", "pas logique", "pourquoi tu recommandes celui-là ?", "n'importe quoi",
+    "machi m3qoul", "ghalat",
+])
+def test_feedback_is_detected_not_a_new_search(text):
+    i = followup.detect(text, _trust_ctx())
+    assert i is not None and i.kind == "answer" and i.followup.type == "feedback", text
+
+
+@pytest.mark.parametrize("text", ["which one is best?", "I want argan oil", "cheaper options", "compare top 2",
+                                  "find me a good laptop"])
+def test_normal_messages_are_not_feedback(text):
+    i = followup.detect(text, _trust_ctx())
+    assert i is None or i.followup is None or i.followup.type != "feedback"
+
+
+def test_feedback_answer_admits_and_corrects():
+    ctx = _trust_ctx()
+    ctx.results = [ctx.results[1], ctx.results[0]]  # the unrated one was ranked / crowned first
+    ctx.results[0].rank, ctx.results[1].rank = 1, 2
+    ctx.last_compare = {"products": [{"product_id": "p2"}, {"product_id": "p1"}], "winner_index": 0,
+                        "rows": [{"label": "Price", "values": ["a", "b"], "winner": 0}]}
+    text, meta = followup.answer(followup.detect(COMPLAINT, ctx), ctx)
+    assert text.startswith("You're right: **Generic Water Bladder** (#1) has no ratings or reviews yet")
+    assert "It only won on price." in text and "I'd pick #2 **Garmin Hydration Pack 2L**" in text
+    assert "20,633 reviews" in text and "gamble" in text
+    assert meta["type"] == "chat" and "Show only rated products" in meta["quick_replies"]
+    assert "Cheaper options" in meta["quick_replies"] and "compare" not in meta
+
+
+def test_feedback_explains_when_the_pick_was_reasonable():
+    ctx = _ctx()
+    text, meta = followup.answer(followup.detect("why do you recommend this one?", ctx), ctx)
+    assert text.startswith("Here's how I chose **Sony Hydration Bladder 2L**") and meta["type"] == "chat"
+
+
+def test_feedback_in_french_and_darija():
+    ctx = _trust_ctx()
+    ctx.results.reverse()
+    ctx.results[0].rank, ctx.results[1].rank = 1, 2
+    fr, _ = followup.answer(followup.detect("pas logique, pourquoi tu recommandes celui sans avis ?", ctx), ctx)
+    assert fr.startswith("Vous avez raison") and "avis" in fr
+    ary, _ = followup.answer(followup.detect("machi m3qoul, 3lach katnsa7 wa7ed bla avis", ctx), ctx)
+    assert ary.startswith("3ndek l7a9")
+
+
+def test_show_only_rated_products():
+    ctx = _trust_ctx()
+    i = followup.detect("Show only rated products", ctx)
+    assert i.kind == "answer" and i.followup.type == "rated"
+    text, _ = followup.answer(i, ctx)
+    assert "Garmin" in text and "Generic" not in text and "1 without ratings" in text
+
+
+async def test_complaint_after_compare_is_never_a_research_offer(researched):
+    f, conv_id, ctx = researched
+    cmp_msg = await _say(f, conv_id, "Compare top 2")
+    assert cmp_msg["metadata"]["compare"]
+    for text in (COMPLAINT, "that's wrong", "why do you recommend this one?", "this makes no sense"):
+        msg = await _say(f, conv_id, text)
+        assert msg["metadata"]["type"] == "chat", (text, msg["content"])
+        assert "Looks like you're shopping" not in msg["content"] and "research_offer" != msg["metadata"]["type"]
+    last = await _say(f, conv_id, COMPLAINT)
+    assert last["metadata"]["quick_replies"][0] == "Show only rated products"
+
+
+async def test_context_keeps_the_last_compare(researched):
+    f, conv_id, _ = researched
+    await _say(f, conv_id, "Compare top 2")
+    ctx = await context_mod.load(conv_id)
+    assert ctx.last_compare and ctx.last_compare["verdict"]
+    assert "latest answer was this comparison" in ctx.llm_block() and "followup.type=feedback" in ctx.llm_block()
+
+
+def test_complaint_without_results_is_chat_not_a_research_offer():
+    from app.core import intent as intent_mod
+
+    for text in (COMPLAINT, "why you recommend the one who have no rating", "this is not logical at all"):
+        assert intent_mod.rule_based(text).kind == "chat", text
+    for text in ("I want argan oil", "recommend me argan oil", "can you recommend me a good argan oil please",
+                 "argan oil", "something for dry skin"):
+        assert intent_mod.rule_based(text).kind == "research", text
+
+
+def test_llm_prompts_say_criticism_is_not_a_product_query():
+    from app.core import agent
+    from app.core import intent as intent_mod
+
+    assert "NOT a product query" in agent.AGENT_SYSTEM and "feedback" in agent.AGENT_SYSTEM
+    assert "NOT a product query" in intent_mod.SYSTEM_PROMPT

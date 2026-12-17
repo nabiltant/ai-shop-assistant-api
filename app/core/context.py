@@ -84,6 +84,8 @@ class ConversationContext:
     results: list[ResultItem] = field(default_factory=list)
     offer: dict | None = None  # latest research_offer NOT accepted and newer than the search: {message_id, state, ...}
     offer_intent: Intent | None = None
+    last_compare: dict | None = None  # metadata.compare of the latest assistant answer (when it was a comparison)
+    last_answer: str | None = None  # text of the latest completed assistant message
 
     @property
     def base_intent(self) -> Intent | None:
@@ -118,6 +120,18 @@ class ConversationContext:
         if self.results:
             lines.append("Ranked results of that research (JSON lines, rank 1 = best):")
             lines += [json.dumps(r.compact(), ensure_ascii=False) for r in self.results]
+        if self.last_compare:
+            c = self.last_compare
+            lines.append("Your latest answer was this comparison (JSON): " + json.dumps(
+                {"products": [{k: p.get(k) for k in ("title", "price", "currency", "rating", "review_count",
+                                                     "in_stock", "delivery_eta")} for p in c.get("products", [])],
+                 "rows": c.get("rows"), "verdict": c.get("verdict"), "winner_index": c.get("winner_index")},
+                ensure_ascii=False))
+        if self.results:
+            lines.append("If the user criticises or questions your answer ('not logical', 'why do you recommend "
+                         "...', 'that's wrong'), that is NOT a product query: use kind=answer with "
+                         "followup.type=feedback, explain from this data how you chose, admit valid points "
+                         "(e.g. a pick without ratings or reviews) and give the corrected pick.")
         return "\n".join(lines)
 
 
@@ -192,6 +206,13 @@ async def load(conversation_id: str, *, current: str | None = None, history_limi
             if ctx.search_intent:
                 ctx.search_intent.query = s.get("query") or ctx.search_intent.query
             ctx.results = await _results(s["id"])
+
+        last = next((m for m in msgs if m.get("role") == "assistant" and m.get("status") == "complete"
+                     and m.get("content")), None)
+        if last:
+            ctx.last_answer = last["content"]
+            cmp = (last.get("metadata") or {}).get("compare")
+            ctx.last_compare = cmp if isinstance(cmp, dict) else None
 
         offer_msg = next((m for m in msgs if m.get("role") == "assistant"
                           and (m.get("metadata") or {}).get("type") == "research_offer"), None)

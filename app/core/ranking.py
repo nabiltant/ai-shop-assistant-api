@@ -16,6 +16,24 @@ _EUR_PER_UNIT = {"EUR": 1.0, "USD": 0.92, "GBP": 1.17, "MAD": 0.093, "DZD": 0.00
                  "PLN": 0.23, "SEK": 0.088, "TRY": 0.027, "MXN": 0.05, "BRL": 0.17}
 
 
+# Trust rule shared by ranking, compare and "which is best": a product with no rating / reviews can only be
+# crowned over a solidly reviewed one (>= 4.0★ and >= 50 reviews) when it is much cheaper.
+SOLID_RATING, SOLID_REVIEWS, CHEAP_RATIO = 4.0, 50, 2.5
+
+
+def is_solid(rating: float | None, review_count: int | None) -> bool:
+    return rating is not None and float(rating) >= SOLID_RATING and (review_count or 0) >= SOLID_REVIEWS
+
+
+def is_unrated(rating: float | None, review_count: int | None) -> bool:
+    return rating is None or not review_count
+
+
+def much_cheaper(cheap_eur: float | None, other_eur: float | None) -> bool:
+    """True when `cheap_eur` is at least CHEAP_RATIO times cheaper than `other_eur`."""
+    return bool(cheap_eur is not None and other_eur is not None and cheap_eur * CHEAP_RATIO <= other_eur)
+
+
 def to_eur(value: float | None, currency: str | None) -> float | None:
     """Value in EUR for comparisons (unknown currency: unchanged)."""
     if value is None:
@@ -97,7 +115,7 @@ def _is_excluded(product: dict, excluded: set[str]) -> bool:
 def _rating_score(product: dict) -> float:
     r = product.get("rating")
     if r is None:
-        return 0.5
+        return 0.15  # no rating is a penalty, not a neutral
     confidence = min(1.0, math.log10((product.get("review_count") or 0) + 1) / 4)
     return float(r) / 5 * 0.7 + confidence * 0.3
 
@@ -138,12 +156,24 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
                                + W_DELIVERY * delivery_s + W_TRUST * trust_s), 2)
 
     rows.sort(key=lambda x: x.score, reverse=True)
+    _trust_top(rows)
     for i, r in enumerate(rows, start=1):
         r.rank = i
     _assign_badges(rows)
     for r in rows:
         r.reason = _reason(r, providers)
     return rows
+
+
+def _trust_top(rows: list[Ranked]) -> None:
+    """An unrated product never takes best_overall from a solidly reviewed one (moved in place)."""
+    top = rows[0]
+    if not is_unrated(top.product.get("rating"), top.product.get("review_count")):
+        return
+    for i, r in enumerate(rows[1:], start=1):
+        if is_solid(r.product.get("rating"), r.product.get("review_count")):
+            rows.insert(0, rows.pop(i))
+            return
 
 
 def _assign_badges(rows: list[Ranked]) -> None:

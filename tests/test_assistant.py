@@ -318,14 +318,11 @@ PROVS = [
 
 @pytest.mark.parametrize(("country", "currency", "expected"), [
     # MA: global, FR, ES, DE, then any other store (never AliExpress/eBay alone)
-    ("MA", "MAD", ["aliexpress", "ebay", "amazon_fr", "cdiscount", "amazon_es", "amazon_de", "amazon_com",
-                   "amazon_ae", "amazon_uk"]),
-    (None, "MAD", ["aliexpress", "ebay", "amazon_fr", "cdiscount", "amazon_es", "amazon_de", "amazon_com",
-                   "amazon_ae", "amazon_uk"]),
-    ("DZ", "EUR", ["aliexpress", "ebay", "amazon_fr", "cdiscount", "amazon_es", "amazon_de", "amazon_com",
-                   "amazon_ae", "amazon_uk"]),
-    ("TN", None, ["aliexpress", "ebay", "amazon_fr", "cdiscount", "amazon_de", "amazon_es", "amazon_com",
-                  "amazon_ae", "amazon_uk"]),
+    ("MA", "MAD", ["aliexpress", "ebay", "amazon_fr", "cdiscount", "amazon_es", "amazon_de"]),
+    (None, "MAD", ["aliexpress", "ebay", "amazon_fr", "cdiscount", "amazon_es", "amazon_de"]),
+    ("DZ", "EUR", ["aliexpress", "ebay", "amazon_fr", "cdiscount", "amazon_es", "amazon_de"]),
+    ("TN", None, ["aliexpress", "ebay", "amazon_fr", "cdiscount", "amazon_de", "amazon_es"]),
+    ("EG", "EGP", ["aliexpress", "ebay", "amazon_ae", "amazon_de", "amazon_fr", "cdiscount", "amazon_es"]),
     ("DE", "EUR", ["amazon_de", "aliexpress", "ebay"]),
     ("AT", "EUR", ["amazon_de", "aliexpress", "ebay"]),
     ("BE", "EUR", ["amazon_fr", "cdiscount", "aliexpress", "ebay"]),
@@ -347,6 +344,29 @@ def test_morocco_mixes_stores_within_the_limit():
     assert "amazon_de" in ids and len(ids) == 3
     ids2 = [p["id"] for p in regions.pick_providers(provs, "MA", "MAD", 2)]
     assert ids2 == ["aliexpress", "amazon_de"]
+
+
+FAR = [{"id": "amazon_in", "country": "IN"}, {"id": "amazon_ca", "country": "CA"},
+       {"id": "amazon_com", "country": "US"}]
+
+
+def test_north_africa_never_gets_far_stores_when_near_ones_exist():
+    provs = [*FAR, {"id": "aliexpress", "country": None}, {"id": "amazon_fr", "country": "FR"}]
+    ids = [p["id"] for p in regions.pick_providers(provs, "MA", "MAD", 10)]
+    assert ids == ["aliexpress", "amazon_fr"]
+    # fewer than 3 near stores: AE / GB come in (after the near ones), still never IN / CA / US
+    provs += [{"id": "amazon_uk", "country": "GB"}, {"id": "amazon_ae", "country": "AE"}]
+    ids = [p["id"] for p in regions.pick_providers(provs, "MA", "MAD", 10)]
+    assert ids == ["aliexpress", "amazon_fr", "amazon_ae", "amazon_uk"]
+    assert not {"amazon_in", "amazon_ca", "amazon_com"} & set(ids)
+
+
+def test_north_africa_far_stores_only_as_last_resort():
+    provs = [*FAR, {"id": "aliexpress", "country": None}]
+    ids = [p["id"] for p in regions.pick_providers(provs, "MA", "MAD", 10)]
+    assert ids == ["aliexpress", "amazon_in"]  # never one store only: one far store, no more than needed
+    only_far = [p["id"] for p in regions.pick_providers(FAR, "MA", "MAD", 10)]
+    assert len(only_far) == 2
 
 
 def test_only_one_regional_store_adds_the_rest_and_skips_blocked():

@@ -15,7 +15,7 @@ import re
 
 from app.core import intent as intent_mod
 from app.core.context import ConversationContext, ResultItem
-from app.core.ranking import delivery_days, money
+from app.core.ranking import delivery_days, is_solid, is_unrated, money, much_cheaper
 from app.core.schemas import FollowUp, Intent
 
 # ------------------------------------------------------------------ references ("the second one", "#2", "top 2")
@@ -73,6 +73,38 @@ _BEST = re.compile(
 )
 _WORTH = re.compile(r"\b(worth\s+it|worth\s+(buying|the\s+money)|any\s+good|good\s+(choice|option|deal|value|buy))\b",
                     re.I)
+_ONLY_RATED = re.compile(r"\b(only|just)\b[^.?!]*\b(rated|reviewed|ratings?|reviews?)\b|"
+                         r"\b(rated|reviewed)\s+(products?|ones|items|options)\b|\bwith\s+(ratings?|reviews?)\b",
+                         re.I)
+# criticism / doubt about the assistant's own answer ("not logical", "why do you recommend", "that's wrong")
+_FEEDBACK = re.compile(
+    r"\b(not|isn'?t|aren'?t|never|no)\s+(very\s+|so\s+|at\s+all\s+)?(logical|logic|right|correct|true|"
+    r"sensible|reasonable|fair|good\s+(choice|answer|pick|recommendation))\b|\billogical\b|\bunreasonable\b"
+    r"|\b(makes?|made|make)\s+no\s+sense\b|\b(doesn'?t|does\s+not|don'?t|do\s+not|didn'?t)\s+make\s+(any\s+)?sense\b"
+    r"|\bno\s+sense\b|\bnonsense\b|\bridiculous\b|\b(stupid|dumb|silly|bad|terrible|awful|poor)\s+"
+    r"(choice|answer|pick|recommendation|comparison|verdict|logic|suggestion)\b"
+    r"|\b(that'?s|that\s+is|this\s+is|it'?s|it\s+is|you\s+are|you'?re|you\s+r|u\s+r|you\s+were|you\s+got\s+it|"
+    r"answer\s+is)\s+(totally\s+|completely\s+|so\s+|just\s+)?(wrong|incorrect|mistaken|false|nonsense)\b"
+    r"|\bwrong\s+(answer|choice|pick|product|one|recommendation|comparison)\b|\byou\s+(made\s+a\s+mistake|"
+    r"got\s+it\s+wrong|are\s+wrong|were\s+wrong)\b"
+    r"|\bwhy\s+(do\s+|did\s+|would\s+|are\s+|were\s+)?(you|u)\s+(recommend|recommended|pick|picked|choose|chose|"
+    r"suggest|suggested|put|rank|ranked|crown|crowned|say|said|prefer|select|selected|think|favou?r)\b"
+    r"|\bwhy\s+(is\s+|was\s+)?(this|that|it|the\s+(first|second|third|top|winner|\w+\s+one)|#?\s*\d)\s*(one\s+)?"
+    r"(the\s+|a\s+)?(best|better|top|first|ranked|recommended|winner|chosen|number\s+(1|one))\b"
+    r"|\bwhy\s+(this|that|the\s+(first|second|third))\s+one\b|\bwhy\s+(the\s+)?best\s+(choice|pick|option|one)\b"
+    r"|\bhow\s+(come|is\s+(it|this|that))\s+[^?]*\b(best|better|winner|recommended)\b"
+    r"|\b(has|have|had|with|got|having)\s+no\s+(rating|ratings|review|reviews|stars|feedback)\b"
+    r"|\bwithout\s+(any\s+)?(rating|ratings|review|reviews)\b|\bno\s+(rating|ratings)\s+(and|or|&)\s+(reviews?)\b"
+    r"|\b(not|never)\s+(rated|reviewed)\b"
+    # French
+    r"|\bpas\s+(logique|normal|coh[ée]rent)\b|\bn'?a\s+pas\s+de\s+sens\b|\bn'?importe\s+quoi\b|\bc'?est\s+(faux|"
+    r"nul|bizarre)\b|\btu\s+(te\s+trompes|as\s+tort)\b|\bpourquoi\s+(tu|vous)\s+(recommandes?|recommandez|"
+    r"choisis|choisissez|proposes?|conseilles?)\b|\bsans\s+(note|avis)\b|\baucun\s+avis\b"
+    # Darija / Arabic
+    r"|\b(machi|mashi)\s+(m3?qoul|ma3?qoul|logique)\b|\bma\s*(m3?qoul|3qoul|ma3?qoul)\w*\b|\bghalt\b|\bghalat\b|"
+    r"\b3lach\s+(katnsa7|tnsa7|nsa7t|khtart|ikhtart)\b|\bbla\s+(note|avis|rating|reviews?)\b"
+    r"|غير\s*منطقي|غلط|خطأ|لماذا\s+(ترشح|اخترت|تنصح)",
+    re.I)
 _TRACK = re.compile(r"^\W*track\b|\b(track|watch|monitor|follow)\s+(the\s+|its\s+|this\s+|that\s+)?(price|it|them|"
                     r"one|product|this|that)\b|\bprice\s+(alert|drop\s+alert|tracking)\b|\balert\s+me\b|"
                     r"\bnotify\s+me\b|\blet\s+me\s+know\s+when\b", re.I)
@@ -338,6 +370,8 @@ def _answer_type(text: str, ctx: ConversationContext) -> FollowUp | None:
         return None  # a refinement, not a question
     if _CHEAPEST.search(text):
         return FollowUp(type="cheapest")
+    if _ONLY_RATED.search(text):
+        return FollowUp(type="rated")
     if _TOP_RATED.search(text):
         return FollowUp(type="top_rated")
     if _FASTEST.search(text):
@@ -376,6 +410,15 @@ def _answer_type(text: str, ctx: ConversationContext) -> FollowUp | None:
     return None
 
 
+def is_feedback(text: str, sig: intent_mod.Signals | None = None) -> bool:
+    """Criticism / doubt about the assistant's previous answer ("not logical", "why do you recommend ...")."""
+    if not _FEEDBACK.search(text):
+        return False
+    sig = sig or intent_mod.Signals(text)
+    # "I want a phone that isn't bad": an explicit request with a product is still a request
+    return not (sig.strong and sig.strong_verb and not re.search(r"\brecommend|\bsuggest|\bcompare", text, re.I))
+
+
 def detect(message: str, ctx: ConversationContext | None) -> Intent | None:
     """Rule-based follow-up detection. None -> not a follow-up (normal classification)."""
     if not ctx or not ctx.base_intent:
@@ -385,6 +428,9 @@ def detect(message: str, ctx: ConversationContext | None) -> Intent | None:
         return None
     base = ctx.base_intent
     sig = intent_mod.Signals(text)
+    if ctx.results and is_feedback(text, sig):  # criticism of the previous answer: never a product query
+        return Intent(kind="answer", query=base.query, currency=base.currency,
+                      followup=FollowUp(type="feedback", feature=text[:300]))
     if _is_new_product(text, sig, base):
         return None
     if ctx.results:
@@ -524,21 +570,114 @@ def _spec_key(k: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", k.lower()).strip()
 
 
+def _eur_approx(v: float | None) -> str:
+    if v is None:
+        return "n/a"
+    return money(round(v) if v >= 5 else round(v, 2), "EUR")
+
+
+def _only_side(values: list[float | None]) -> int | None:
+    """The one side that has data (the other has none): it wins the row. None when both / neither have data."""
+    known = [i for i, v in enumerate(values) if v is not None]
+    return known[0] if len(known) == 1 else None
+
+
+def overall_scores(picks: list[ResultItem]) -> list[float]:
+    """Quality / trust weighted score per product: price 2 (EUR-normalised, cheapest = 1), rating 3, reviews 2
+    (log-scaled), stock 2, delivery 1. Missing rating / reviews score 0 (a penalty, not a neutral)."""
+    eurs = [p.eur for p in picks if p.price is not None and p.eur is not None]
+    low = min(eurs) if eurs else None
+    out: list[float] = []
+    for p in picks:
+        price_s = 0.0 if p.price is None or not p.eur or low is None else min(1.0, low / p.eur)
+        rating_s = 0.0 if p.rating is None else max(0.0, min(1.0, p.rating / 5))
+        reviews_s = min(1.0, math.log10((p.review_count or 0) + 1) / 5)
+        stock_s = 0.5 if p.in_stock is None else (1.0 if p.in_stock else 0.0)
+        days = delivery_days(p.delivery_eta)
+        delivery_s = 0.5 if days is None else 1 - min(days, 14) / 14
+        out.append(2 * price_s + 3 * rating_s + 2 * reviews_s + 2 * stock_s + delivery_s)
+    return out
+
+
+def overall_best(picks: list[ResultItem]) -> int:
+    """Index of the overall winner. A product without ratings / reviews never beats a solidly reviewed one
+    (>= 4.0★ and >= 50 reviews) unless it is more than 2.5x cheaper."""
+    score = overall_scores(picks)
+    best = max(range(len(picks)), key=lambda i: (score[i], -i))  # ties: the better-ranked product
+    if is_unrated(picks[best].rating, picks[best].review_count):
+        solid = [i for i, p in enumerate(picks) if is_solid(p.rating, p.review_count)]
+        if solid:
+            cand = max(solid, key=lambda i: (score[i], -i))
+            if not much_cheaper(picks[best].eur, picks[cand].eur):
+                best = cand
+    return best
+
+
+def trusted_top(res: list[ResultItem]) -> ResultItem:
+    """The ranking's top pick, unless it has no ratings while a solidly reviewed result exists."""
+    top = res[0]
+    if is_unrated(top.rating, top.review_count):
+        for r in res[1:]:
+            if is_solid(r.rating, r.review_count):
+                return r
+    return top
+
+
+def _well_reviewed(p: ResultItem) -> str:
+    return f"{p.rating:.1f}★, {p.review_count:,} reviews"
+
+
+def _approx_price(p: ResultItem) -> str:
+    if p.price is not None and (p.currency or "EUR").upper() != "EUR":
+        return f"~{_eur_approx(p.eur)}"
+    return p.price_text
+
+
+def _trust_verdict(picks: list[ResultItem], best: int) -> str | None:
+    """Honest trade-off sentence when ratings / reviews are missing on some side; None when nothing is missing."""
+    b = picks[best]
+    others = [p for p in picks if p is not b]
+    if is_unrated(b.rating, b.review_count):
+        solid = [p for p in others if is_solid(p.rating, p.review_count)]
+        if not solid:
+            return None
+        s0 = solid[0]
+        return (f"I'd pick #{b.rank} only for the price ({_approx_price(b)}, much cheaper than #{s0.rank}), but it "
+                f"has no reviews, so it's riskier. #{s0.rank} is well reviewed ({_well_reviewed(s0)}).")
+    if not any(is_unrated(p.rating, p.review_count) for p in others):
+        return None
+    if is_solid(b.rating, b.review_count):
+        v = f"I'd pick #{b.rank}: it's well reviewed ({_well_reviewed(b)})."
+    else:
+        v = f"I'd pick #{b.rank}: it has ratings and the other doesn't."
+    for p in others:
+        if p.price is not None and b.price is not None and p.eur < b.eur:
+            if is_unrated(p.rating, p.review_count):
+                v += f" #{p.rank} is cheaper ({_approx_price(p)}) but has no ratings, so it's a gamble."
+            else:
+                v += f" #{p.rank} is cheaper ({p.price_text}) if price matters most."
+        elif is_unrated(p.rating, p.review_count):
+            v += f" #{p.rank} has no ratings yet, so it's a gamble."
+    return v
+
+
 def compare(picks: list[ResultItem]) -> tuple[str, dict]:
     """(text, metadata.compare) for 2-3 results: products, table rows with a winner per row, a one-sentence
-    verdict and the overall winner. Winner logic: lowest price, highest rating, more reviews, faster delivery,
-    in stock (prices compared in EUR-equivalent; each row shows the offer's own currency)."""
+    verdict and the overall winner. Row winners: lowest price (EUR-equivalent), highest rating / more reviews
+    (a product with data beats one without), faster delivery, in stock. Overall winner: weighted quality / trust
+    score (see overall_scores / overall_best); the verdict states the trade-off honestly."""
     products = [{
         "product_id": p.product_id, "title": p.short, "image": p.images[0] if p.images else None,
         "images": p.images[:8], "price": p.price, "currency": p.currency, "original_price": p.original_price,
         "rating": p.rating, "review_count": p.review_count, "in_stock": p.in_stock,
         "delivery_eta": p.delivery_eta, "badge": p.badge, "specs": dict(list(p.specs.items())[:6]),
     } for p in picks]
-    n = len(picks)
     na = "n/a"
+    no_reviews = "No reviews yet"
     days = [delivery_days(p.delivery_eta) for p in picks]
     stock_score = [None if p.in_stock is None else (1.0 if p.in_stock else 0.0) for p in picks]
     stock_win = _winner(stock_score, lowest=False)
+    mixed = len({(p.currency or "EUR").upper() for p in picks if p.price is not None}) > 1
     rows: list[dict] = []
     wins: dict[str, int | None] = {}
 
@@ -547,13 +686,23 @@ def compare(picks: list[ResultItem]) -> tuple[str, dict]:
         if known:
             rows.append({"label": label, "values": values, "winner": win})
 
-    add("price", "Price", [p.price_text if p.price is not None else na for p in picks],
+    def price_cell(p: ResultItem) -> str:
+        if p.price is None:
+            return na
+        if mixed and (p.currency or "EUR").upper() != "EUR":
+            return f"{p.price_text} (≈ {_eur_approx(p.eur)})"
+        return p.price_text
+
+    ratings = [p.rating for p in picks]
+    reviews = [float(p.review_count) if p.review_count else None for p in picks]
+    add("price", "Price", [price_cell(p) for p in picks],
         _winner([p.eur for p in picks], lowest=True), any(p.price is not None for p in picks))
-    add("rating", "Rating", [f"{p.rating:.1f}★" if p.rating is not None else na for p in picks],
-        _winner([p.rating for p in picks], lowest=False), any(p.rating is not None for p in picks))
-    add("reviews", "Reviews", [f"{p.review_count:,}" if p.review_count else na for p in picks],
-        _winner([float(p.review_count) if p.review_count else None for p in picks], lowest=False),
-        any(p.review_count for p in picks))
+    add("rating", "Rating", [f"{p.rating:.1f}★" if p.rating is not None else no_reviews for p in picks],
+        _winner(ratings, lowest=False) if sum(r is not None for r in ratings) > 1 else _only_side(ratings),
+        any(r is not None for r in ratings))
+    add("reviews", "Reviews", [f"{p.review_count:,}" if p.review_count else no_reviews for p in picks],
+        _winner(reviews, lowest=False) if sum(r is not None for r in reviews) > 1 else _only_side(reviews),
+        any(r is not None for r in reviews))
     add("delivery", "Delivery", [p.delivery_eta or na for p in picks], _winner(days, lowest=True),
         any(p.delivery_eta for p in picks))
     add("stock", "Stock", ["In stock" if p.in_stock else ("Out of stock" if p.in_stock is False else na)
@@ -569,17 +718,15 @@ def compare(picks: list[ResultItem]) -> tuple[str, dict]:
     for r in rows:
         r.pop("spec", None)
 
-    weight = {"price": 2.0, "rating": 2.0, "reviews": 1.0, "delivery": 1.0, "stock": 2.0}
-    score = [0.0] * n
-    for key, w in weight.items():
-        if wins.get(key) is not None:
-            score[wins[key]] += w
-    best = max(range(n), key=lambda i: (score[i], -i))  # ties: the better-ranked product
+    best = overall_best(picks)
     why = {"price": "the lower price", "rating": "the higher rating", "reviews": "more reviews",
            "delivery": "faster delivery", "stock": "stock availability"}
-    mine = [why[k] for k in weight if wins.get(k) == best]
+    mine = [why[k] for k in why if wins.get(k) == best]
     tag = f"#{picks[best].rank}"
-    if mine:
+    verdict = _trust_verdict(picks, best)
+    if verdict:
+        pass
+    elif mine:
         verdict = f"I'd pick {tag}: it has {_join(mine)}."
         cost = picks[best].price is not None and any(
             p is not picks[best] and p.price is not None and p.eur < picks[best].eur for p in picks)
@@ -634,13 +781,32 @@ def answer(intent: Intent, ctx: ConversationContext, currency: str = "EUR") -> t
         return text, meta
 
     if fu.type == "best":
-        r = top
+        r = trusted_top(res)
         why = r.reason or _line(r)
-        alt = next((x for x in res[1:] if x.price is not None and r.price is not None and x.eur < r.eur), None)
+        alt = next((x for x in res if x is not r and x.price is not None and r.price is not None
+                    and x.eur < r.eur), None)
         text = f"I'd go for {_b(r.short)}: it ranks best overall on price, specs, reviews and delivery ({why})."
+        if r is not top:
+            text += f" It's ahead of #{top.rank}, which has no ratings yet, so that one is riskier."
         if alt:
-            text += f" On a tighter budget, {_b(alt.short)} costs {_b(alt.price_text)}."
+            risky = " but it has no ratings, so it's a gamble" if is_unrated(alt.rating, alt.review_count) else ""
+            text += f" On a tighter budget, {_b(alt.short)} costs {_b(alt.price_text)}{risky}."
         return text, meta
+
+    if fu.type == "rated":
+        rated = [r for r in res if not is_unrated(r.rating, r.review_count)]
+        if not rated:
+            return "None of these products have ratings or reviews yet, so I can't filter on them.", meta
+        lines = ["Only the products with ratings and reviews:"] + [
+            f"• #{r.rank} {_b(r.short)}, {_b(r.price_text)}, {r.rating:.1f}★ ({r.review_count:,} reviews)"
+            for r in sorted(rated, key=lambda x: x.rank)[:5]]
+        if len(rated) < len(res):
+            lines.append(f"({len(res) - len(rated)} without ratings left out.)")
+        return "\n".join(lines), {**meta, "quick_replies": ["Which is best?", "Compare top 2", "Cheaper options",
+                                                          "Track price"]}
+
+    if fu.type == "feedback":
+        return feedback(ctx, fu.feature or "")
 
     if fu.type == "cheapest":
         priced = [r for r in res if r.price is not None]
@@ -721,6 +887,135 @@ def answer(intent: Intent, ctx: ConversationContext, currency: str = "EUR") -> t
         lines.append(f"Why it's here: {r.reason}.")
     lines.append("Tap the card for all offers and photos.")
     return "\n".join(lines), meta
+
+
+_FB = {
+    "en": {
+        "ack_unrated": "You're right: **{prev}** (#{pr}) has no ratings or reviews yet, so I shouldn't have put it "
+                       "ahead. Price alone isn't enough.",
+        "how": "It only won on {won}.",
+        "pick": "I'd pick #{cr} **{cur}** instead: it's well reviewed ({rev}) at {price}.",
+        "gamble": "#{pr} is cheaper ({cheap}) but there's nothing to tell how good it is, so it's a gamble.",
+        "explain": "Here's how I chose **{prev}** (#{pr}): it won on {won}.",
+        "explain_none": "Here's how I chose **{prev}** (#{pr}): it ranked best overall on the data I have.",
+        "fair": "Fair point to check: {gaps}.",
+        "same": "Having re-checked the numbers, I'd still pick #{pr}: {rev}.",
+        "switch": "Looking at it again, I'd pick #{cr} **{cur}** ({rev}) instead.",
+        "gap_unrated": "#{n} has no ratings or reviews",
+        "no_data": "I only have these results to go on, so tell me what matters most (price, ratings, delivery).",
+    },
+    "fr": {
+        "ack_unrated": "Vous avez raison : **{prev}** (#{pr}) n'a ni note ni avis pour l'instant, je n'aurais pas "
+                       "dû le placer devant. Le prix seul ne suffit pas.",
+        "how": "Il ne gagnait que sur {won}.",
+        "pick": "Je choisirais plutôt #{cr} **{cur}** : bien noté ({rev}), à {price}.",
+        "gamble": "#{pr} est moins cher ({cheap}) mais rien ne prouve sa qualité : c'est risqué.",
+        "explain": "Voici pourquoi j'ai choisi **{prev}** (#{pr}) : il gagne sur {won}.",
+        "explain_none": "Voici pourquoi j'ai choisi **{prev}** (#{pr}) : c'est le meilleur sur l'ensemble des données.",
+        "fair": "Point à vérifier : {gaps}.",
+        "same": "Après vérification, je garde #{pr} : {rev}.",
+        "switch": "Après réflexion, je choisirais plutôt #{cr} **{cur}** ({rev}).",
+        "gap_unrated": "#{n} n'a ni note ni avis",
+        "no_data": "Dites-moi ce qui compte le plus (prix, notes, livraison).",
+    },
+    "ary": {
+        "ack_unrated": "3ndek l7a9: **{prev}** (#{pr}) ma 3ndou la note la avis, ma kanch khassni nqeddmou. "
+                       "Taman bohdou ma kafich.",
+        "how": "Ghir rba7 f {won}.",
+        "pick": "Ana kan5tar #{cr} **{cur}**: 3ndou avis mzyanin ({rev}) b {price}.",
+        "gamble": "#{pr} arkhs ({cheap}) walakin ma kayn ma yt2kd mn jawdtou: mkhatra.",
+        "explain": "Hakda khtart **{prev}** (#{pr}): rba7 f {won}.",
+        "explain_none": "Hakda khtart **{prev}** (#{pr}): howa l-a7san 3la 7ssab l-ma3loumat.",
+        "fair": "No9ta khassha t-t2kd: {gaps}.",
+        "same": "Mn b3d ma t2kdt, mazal kan5tar #{pr}: {rev}.",
+        "switch": "Mn b3d ma 3awdt n9ra, kan5tar #{cr} **{cur}** ({rev}).",
+        "gap_unrated": "#{n} ma 3ndou la note la avis",
+        "no_data": "9olli cho7ssn lli khassk (taman, notes, tawsil).",
+    },
+}
+
+
+def _fb_lang(text: str) -> str:
+    from app.core import smalltalk
+
+    lang = smalltalk.reply_language(text) if text else "en"
+    return lang if lang in _FB else "en"
+
+
+def _previous_pick(ctx: ConversationContext, picks: list[ResultItem]) -> ResultItem:
+    """The product my last answer put first: the comparison's winner, else the top result."""
+    c = ctx.last_compare
+    if c and isinstance(c.get("winner_index"), int):
+        prods = c.get("products") or []
+        if 0 <= c["winner_index"] < len(prods):
+            pid = prods[c["winner_index"]].get("product_id")
+            hit = next((r for r in ctx.results if r.product_id == pid), None)
+            if hit:
+                return hit
+    return picks[0]
+
+
+def _feedback_picks(ctx: ConversationContext) -> list[ResultItem]:
+    c = ctx.last_compare
+    if c:
+        ids = [p.get("product_id") for p in c.get("products") or []]
+        picks = [r for pid in ids for r in ctx.results if r.product_id == pid]
+        if len(picks) >= 2:
+            return picks
+    return ctx.results[:2] if len(ctx.results) >= 2 else list(ctx.results)
+
+
+def _won_rows(ctx: ConversationContext, prev: ResultItem) -> list[str]:
+    c = ctx.last_compare
+    if not c:
+        return []
+    idx = next((i for i, p in enumerate(c.get("products") or []) if p.get("product_id") == prev.product_id), None)
+    if idx is None:
+        return []
+    return [str(r["label"]).lower() for r in c.get("rows") or [] if r.get("winner") == idx
+            and r.get("label") in ("Price", "Rating", "Reviews", "Delivery", "Stock")]
+
+
+def feedback(ctx: ConversationContext, message: str = "") -> tuple[str, dict]:
+    """Reply to criticism / doubt about my previous answer ("not logical", "why do you recommend ..."): explains
+    from the stored data how the pick was made, admits the valid point (an unrated pick ahead of a well-reviewed
+    one) and gives the corrected pick. Never a research offer."""
+    t = _FB[_fb_lang(message)]
+    meta = {"type": "chat", "quick_replies": ["Show only rated products", "Cheaper options", "Which is best?",
+                                               "Compare top 2"]}
+    picks = _feedback_picks(ctx)
+    if not picks:
+        return t["no_data"], meta
+    prev = _previous_pick(ctx, picks)
+    if len(picks) < 2:
+        return t["explain_none"].format(prev=prev.short, pr=prev.rank) + " " + t["no_data"], meta
+    best = picks[overall_best(picks)]
+    pool = picks if prev in picks else [prev, *picks]
+    solid_other = next((p for p in pool if p is not prev and is_solid(p.rating, p.review_count)), None)
+    won = _won_rows(ctx, prev)
+    fmt = {"prev": prev.short, "pr": prev.rank, "cur": best.short, "cr": best.rank,
+           "rev": _well_reviewed(best) if best.rating is not None and best.review_count else "",
+           "price": best.price_text, "cheap": _approx_price(prev), "won": _join(won) if won else "price"}
+    parts: list[str] = []
+    if is_unrated(prev.rating, prev.review_count) and solid_other:
+        parts.append(t["ack_unrated"].format(**fmt))
+        if won:
+            parts.append(t["how"].format(**fmt))
+        pick = solid_other if best is prev else best
+        fmt.update(cur=pick.short, cr=pick.rank, rev=_well_reviewed(pick), price=pick.price_text)
+        parts.append(t["pick"].format(**fmt))
+        if prev.price is not None and pick.price is not None and prev.eur < pick.eur:
+            parts.append(t["gamble"].format(**fmt))
+    else:
+        parts.append(t["explain"].format(**fmt) if won else t["explain_none"].format(**fmt))
+        gaps = [t["gap_unrated"].format(n=p.rank) for p in pool if is_unrated(p.rating, p.review_count)]
+        if gaps:
+            parts.append(t["fair"].format(gaps="; ".join(gaps)))
+        if best is prev:
+            parts.append(t["same"].format(**fmt) if fmt["rev"] else t["no_data"])
+        else:
+            parts.append(t["switch"].format(**fmt))
+    return " ".join(parts), meta
 
 
 def _unknown_feature(feature: str, r: ResultItem, ctx: ConversationContext, currency: str) -> tuple[str, dict]:

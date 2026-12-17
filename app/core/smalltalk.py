@@ -153,7 +153,8 @@ def facts_line(facts: dict) -> str:
 _DARIJA = {"salam", "slm", "labas", "bghit", "bghina", "chno", "chnou", "wach", "kifach", "smiti", "smitek", "ismi",
            "mzyan", "hamdullah", "hamdulillah", "wakha", "safi", "daba", "3afak", "shukran", "choukran", "bzaf",
            "kidayr", "kidayra", "nta", "nti", "ana", "dyal", "mrhba", "marhba", "bslama", "besslama", "khouya",
-           "khoya", "sahbi", "sa7bi", "3ndi", "fin", "chkoun", "chkon"}
+           "khoya", "sahbi", "sa7bi", "3ndi", "fin", "chkoun", "chkon", "3lach", "machi", "mashi", "katnsa7", "wa7ed",
+           "m3qoul", "ma3qoul", "ghalat", "ghalt", "bla", "katn9ter7"}
 
 
 def reply_language(text: str) -> str:

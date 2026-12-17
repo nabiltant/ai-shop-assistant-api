@@ -74,15 +74,21 @@ Simple CRUD (saved products, tracking, notifications, profile) goes **directly f
 ```
 `values[i]` belongs to `products[i]`; `winner` is the winning index per row or `null` (tie / unknown); rows with
 no data at all are omitted, spec rows are only the specs every compared product has (max 5, never a winner).
-Winner logic: lowest price (compared in EUR-equivalent, each value keeps its own currency), highest rating, more
-reviews, faster delivery, in stock; `winner_index` = most weighted row wins (price / rating / stock 2, reviews /
-delivery 1), ties go to the better-ranked product. The text is short ("Here's the head-to-head. **#1** wins on
+Row winners: lowest price (compared in EUR-equivalent), highest rating, more reviews (a product with data beats one
+with none: the missing side shows "No reviews yet"), faster delivery, in stock. When currencies differ, price values
+show both ("₹650 (≈ €7)"). `winner_index` = quality / trust score (`followup.overall_scores`): price 2 (EUR,
+cheapest = 1), rating 3, reviews 2 (log-scaled), stock 2, delivery 1; missing rating / reviews score 0 (a penalty),
+and an unrated product can't beat a solidly reviewed one (>= 4.0★ and >= 50 reviews) unless it is > 2.5x cheaper.
+The verdict states the trade-off ("I'd pick #1: it's well reviewed (4.4★, 20,633 reviews). #2 is cheaper (~€7) but
+has no ratings, so it's a gamble."). The same trust logic applies to "Which is best?" and to the ranking badge
+`best_overall` (an unrated product never gets it over a well-rated one). The text is short ("Here's the head-to-head. **#1** wins on
 price; **#2** wins on rating and reviews. I'd pick #2: ...") and never lists full store titles: all follow-up
 answers use short titles (cut at the first comma / spaced dash / bracket, max ~60 chars).
 
 Declining a research offer inserts a short `chat` reply. White-label: no assistant text, ranking `reason` or
 progress line ever names a store or domain ("Scanning 4 trusted stores…", "Comparing 12 offers…").
-New, optional fields (old apps can ignore them): `chat.action`, `offer.exclude_brands`, `offer.refines`
+New, optional fields (old apps can ignore them): the follow-up types `feedback` and `rated` (LLM `followup.type`; no new metadata keys),
+`chat.action`, `offer.exclude_brands`, `offer.refines`
 (`cheaper | budget | brands | exclude | must_have | more | premium`, only on refinement offers),
 `offer.intent.language` (ISO 639-1 of the user's message; the answer is written in it). With an LLM configured,
 `chat.quick_replies` are written by the model in the user's language, and `research_offer` / `schedule_confirm`
@@ -113,8 +119,9 @@ texts are the model's own words (same metadata).
   shopping question. Messages with a product request still become research offers (name remembered).
 - **Rules** (no LLM, or fallback): small talk and complaints get varied replies (several variants per reply type,
   never the same text twice in a row in a conversation); "why do you repeat?", "you are not smart", "?" get a
-  specific apology. Any product-like message becomes a research offer: shopping verbs + a noun phrase ("I want
-  argan oil", "need a gift for my mom") and short noun phrases of 1-6 words that aren't greetings / questions /
+  specific apology. Sentences / complaints / questions to the assistant (pronouns, question words, negations, no product signal; e.g.
+"why you recommend the one who have no rating") are conversation, never a research offer. Any product-like message becomes a research offer: shopping verbs + a noun phrase ("I want
+  argan oil", "need a gift for my mom") and short noun phrases of 1-5 words that aren't greetings / questions /
   small talk ("Argan oil", "olive oil 1L", "something for dry skin", "huile d'argan"). Language is detected
   roughly (Arabic script -> Arabic, common French / German / Spanish words) for greetings, fallbacks and offers.
 
@@ -138,6 +145,8 @@ delivery, rating, reviews, key specs and badge) and the latest research offer th
 | "tell me more about the second one", "#2", "the last one" | `chat`: details of that product |
 | "is it waterproof?", "what size is it?", "does the 2nd one have a hose cover?", "which one has 3L?" | `chat` from specs / title; unknown → `research_offer` with the feature in `must_have` ("I don't have that detail…") |
 | "how much is it?", "is it in stock?", "which ones are in stock?", "delivery time?" | `chat` from the best offer |
+| "that's not logical", "why do you recommend this one?", "makes no sense", "the second has no rating" (also FR / Darija basics) | `chat` (never a research offer): how the pick was made (rows it won), the valid point admitted ("You're right: #2 has no ratings yet, so I shouldn't have put it ahead. Price alone isn't enough."), the corrected pick; quick replies "Show only rated products", "Cheaper options" |
+| "show only rated products" | `chat`: the stored results that have ratings and reviews |
 | "Track price", "notify me when it drops" | `chat` with `action: {kind: "track", product_id}` |
 | a different product ("I need a laptop") | a normal, fresh `research_offer` (no `refines`) |
 | greetings / thanks / small talk | `chat` as before; anything else unclear gets a reply that mentions the current product |
@@ -261,17 +270,18 @@ not listed are skipped, blocked / failed stores are always skipped, at most `MAX
 **Never one store only**: when fewer than 2 stores qualify, the other usable stores are added. **Mixing**: when
 more stores qualify than the limit, one store per region comes first (e.g. AliExpress + Amazon DE + Amazon FR),
 then the rest by preference, so AliExpress can't take every slot. Countries without a store of their own
-(MA, DZ, TN, EG, ...) fall back to nearby stores: Amazon DE results are fine there: the link is localized to the
+(MA, DZ, TN, EG, ...) fall back to nearby stores (never far ones such as amazon.in / amazon.ca: a far store is only
+added, one at a time, when fewer than 2 stores exist at all): Amazon DE results are fine there: the link is localized to the
 user's Amazon marketplace by ASIN (`/v1/go`), offers are stored in the store's own currency (a DE store -> EUR,
 shown as "€4.19" to a MAD user; global stores -> the user's currency) and compared in EUR-equivalent
 (`ranking.to_eur`, approximate static rates) for ranking, badges and "cheapest"/compare:
 
 | User country | Store regions, in order |
 |---|---|
-| MA | `*`, FR, ES, DE, `ANY` |
-| DZ | `*`, FR, ES, DE, `ANY` |
-| TN | `*`, FR, DE, ES, `ANY` |
-| EG | `*`, AE, DE, FR, `ANY` |
+| MA | `*`, FR, ES, DE, IT, NL, then AE, GB only if fewer than 3 stores qualified (never IN / CA / US / AU / ...) |
+| DZ | `*`, FR, ES, DE, IT, NL, then AE, GB only if fewer than 3 stores qualified |
+| TN | `*`, FR, DE, ES, IT, NL, then AE, GB only if fewer than 3 stores qualified |
+| EG | `*`, AE, DE, FR, IT, ES, NL, then GB only if fewer than 3 stores qualified |
 | DE | DE, `*` |
 | AT / CH | AT / CH, DE, `*` |
 | FR | FR, `*` |

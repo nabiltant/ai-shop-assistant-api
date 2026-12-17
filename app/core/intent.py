@@ -125,7 +125,20 @@ _NOT_NOUN_PHRASE = {
     "love", "hate", "fine", "good", "bad", "cool", "nice", "wow", "oops", "idk", "dunno", "whatever", "again",
     "wait", "stop", "start", "continue", "go", "yo", "ah", "oh", "hmm", "and", "or", "but", "so", "really",
     "same", "this", "that", "it", "them", "him", "her", "your", "yours", "mine",
+    "my", "which", "whose", "because", "isn't", "isnt", "aren't", "wasn't", "doesn't", "didn't", "wrong", "right",
+    "logical", "sense", "makes", "make", "made", "look", "looks", "think", "feel", "say", "said", "mean", "means",
+    "compared", "recommend", "recommended", "rating", "ratings", "reviews", "review", "answer", "answers",
+    "mistake", "r", "nope", "none", "neither", "nor", "pas", "ne", "n'", "jamais", "kein",
+    "keine", "nicht", "nada", "ma", "machi", "mashi",
 }
+# shopping verbs that don't make a sentence a product request on their own ("why you recommend the one ...")
+_WEAK_VERBS = {"recommend", "recommendation", "suggest", "suggestion", "best", "compare", "comparing", "vs", "vs.",
+               "versus", "cheapest", "worth it", "worth buying"}
+_TALK_PRONOUNS = {"you", "your", "yours", "u", "ur", "i", "my", "me", "it", "the", "that", "this", "one", "have",
+                  "has"}
+_TALK_MARKERS = {"why", "how", "what", "which", "who", "because", "not", "no", "isn't", "don't", "doesn't",
+                 "didn't", "aren't", "wasn't", "wrong", "logical", "stupid", "is", "are", "was", "were", "do", "does",
+                 "did"}
 
 _WANT_TO_DO = re.compile(r"\b(want|need)\s+(to|you\s+to)\s+(?!buy|get|find|purchase|order|compare|replace|upgrade|"
                          r"try|see|know\s+the\s+price)\w+", re.IGNORECASE)
@@ -279,7 +292,7 @@ Return ONLY a JSON object:
  "budget_max": <number or null>, "currency": "<ISO code>",
  "must_have": ["<feature>", ...], "brands": ["<brand>", ...], "exclude_brands": ["<brand>", ...],
  "followup": null | {"type": "refine"|"best"|"compare"|"cheapest"|"top_rated"|"fastest"|"detail"|"feature"|
-                             "price"|"stock"|"delivery"|"track",
+                             "price"|"stock"|"delivery"|"track"|"rated"|"feedback",
                      "refs": [<1-based result ranks the user refers to>], "feature": "<asked feature or null>",
                      "change": "cheaper"|"budget"|"brands"|"exclude"|"must_have"|"more"|"premium"|null},
  "schedule": null | {"title": "<short>", "prompt": "<what to do each run>",
@@ -290,6 +303,8 @@ kind=research when the message is about a product the user may want to buy, comp
 kind=schedule when the user asks for something recurring (every day / week / morning, remind me...).
 kind=chat for greetings, thanks, small talk, questions about the assistant, and general questions with no
   product in them. When unsure, use chat.
+Criticism or doubt about the assistant's own previous answer ("not logical", "why do you recommend the one
+  with no reviews", "that's wrong") is NOT a product query: never kind=research for it (see Follow-ups).
 Follow-ups: you may get the conversation's previous research (its intent and its ranked results).
 - The user refines it ("cheaper options", "under 30 euro", "other brands", "not Sony", "from Camelbak",
   "bigger", "2 liter", "in black", "with a bite valve", "more options", "and in black?", "what about 2L?"):
@@ -299,6 +314,10 @@ Follow-ups: you may get the conversation's previous research (its intent and its
   "tell me more about the second one", "#2", "is it waterproof", "what size", "how much is it", "in stock?",
   "delivery time?"): kind=answer with followup type best|compare|cheapest|top_rated|fastest|detail|feature|
   price|stock|delivery, refs = the ranks referred to ("it" = rank 1 unless the previous turn was about another).
+- The user criticises or questions your previous answer ("not logical", "why do you recommend ...", "that's
+  wrong", "makes no sense", "the second has no rating"): kind=answer with followup type=feedback (needs previous
+  results; otherwise kind=chat). NEVER kind=research for it.
+- "show only rated products": kind=answer, followup type=rated.
 - "track price" / "alert me when it drops": kind=answer, followup type=track.
 - A different product than the previous research: a normal kind=research (no followup)."""
 
@@ -503,12 +522,27 @@ def looks_like_product(text: str, query: str, language: str = "en") -> bool:
     if language == "ar" or not query:
         return False
     words = [w.lower() for w in _TOKEN_ANY.findall(text)]
-    if not 1 <= len(words) <= 6 or _QUESTION.match(text) or chat_topic(text):
+    if not 1 <= len(words) <= 5 or _QUESTION.match(text) or chat_topic(text):
         return False
     if any(w in _NOT_NOUN_PHRASE for w in words):
         return False
     content = [w for w in _content_words(query) if re.search(r"[^\W\d_]{3,}", w)]
     return bool(content)
+
+
+def is_sentence(text: str, sig: "Signals | None" = None) -> bool:
+    """Free text that talks to the assistant (pronouns, question words, negations, complaints) without a product
+    signal (category / brand / model / unit / budget) and without an explicit request verb ("find", "buy", "looking
+    for"...). Such a message is conversation, never a research offer built from its words."""
+    sig = sig or Signals(text)
+    if sig.strong or sig.budget is not None:
+        return False
+    verbs = {m.group(0).lower() for m in _SHOP_VERBS.finditer(text)}
+    if verbs - _WEAK_VERBS:
+        return False
+    words = [w.lower() for w in _TOKEN_ANY.findall(text)]
+    return (len(words) > 4 and any(w in _TALK_MARKERS for w in words)
+            and sum(1 for w in words if w in _TALK_PRONOUNS | _TALK_MARKERS) >= 2)
 
 
 def rule_based(message: str, default_currency: str = "EUR") -> Intent:
@@ -553,6 +587,8 @@ def rule_based(message: str, default_currency: str = "EUR") -> Intent:
         return chat()
     if sig.strong:
         return Intent(kind="research", query=query, **base)
+    if is_sentence(text, sig):
+        return chat()  # a sentence / complaint / question about the assistant, not a product name
     if _QUESTION.match(text):
         # general question: only research with a clear shopping verb ("where can I buy ...", "what's the best ...")
         if sig.strong_verb:

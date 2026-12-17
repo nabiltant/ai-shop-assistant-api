@@ -4,26 +4,33 @@ REGION_PREFERENCES lists, per country, the store regions in order of preference.
 (providers.country is null: AliExpress, eBay, ...), "EU" = any euro-area store. Stores of regions that are not
 listed are skipped (a Moroccan user never gets amazon.de results). Blocked / failed stores are always skipped.
 A country that is not in the table gets [its own country, "*", "US"] (euro-area countries: [own, "*", "DE", "FR"]).
-"ANY" = every other store. Countries without a store of their own (MA, DZ, TN, EG, ...) list nearby regions
-and end with ANY, so they never end up with a single store (e.g. AliExpress only) while other stores are active:
-their links are localized to the user's marketplace by ASIN (links.localize_url) and offers keep the store's own
-currency (STORE_CURRENCY). pick_providers also reserves slots so one region cannot take all of `limit`.
+"ANY" = every other store (not used by the North Africa rows any more: a Moroccan user must never get amazon.in
+rupees or amazon.ca dollars). Countries without a store of their own (MA, DZ, TN, EG, ...) list nearby regions
+(global, FR, ES, DE, IT, NL, ...); the regions after LAST_RESORT (AE, GB) are only added when fewer than 3
+stores qualified before it. Far stores (IN, CA, US, AU, ...) are only used when nothing else exists (the
+"never one store" rule), always after the nearer ones. Their links are localized to the user's marketplace
+by ASIN (links.localize_url) and offers keep the store's own currency (STORE_CURRENCY).
+pick_providers also reserves slots so one region cannot take all of
+`limit`.
 Keep this table in sync with the README ("Stores per user").
 """
 
 GLOBAL = "*"
 ANY = "ANY"
 EURO = "EU"
+LAST_RESORT = "~"  # regions listed after it are only used when fewer than MIN_NEAR stores qualified before it
+MIN_NEAR = 3
+FAR_REGIONS = {"IN", "CA", "US", "AU", "JP", "BR", "MX", "SG"}  # useless (currency / shipping) for North Africa
 
 EUROZONE = {"DE", "AT", "FR", "IT", "ES", "NL", "BE", "IE", "PT", "FI", "LU", "GR", "SK", "SI", "EE", "LV", "LT",
             "HR", "CY", "MT"}
 
 REGION_PREFERENCES: dict[str, list[str]] = {
     # North Africa: global stores ship there; French / Spanish stores next
-    "MA": [GLOBAL, "FR", "ES", "DE", ANY],
-    "DZ": [GLOBAL, "FR", "ES", "DE", ANY],
-    "TN": [GLOBAL, "FR", "DE", "ES", ANY],
-    "EG": [GLOBAL, "AE", "DE", "FR", ANY],
+    "MA": [GLOBAL, "FR", "ES", "DE", "IT", "NL", LAST_RESORT, "AE", "GB"],
+    "DZ": [GLOBAL, "FR", "ES", "DE", "IT", "NL", LAST_RESORT, "AE", "GB"],
+    "TN": [GLOBAL, "FR", "DE", "ES", "IT", "NL", LAST_RESORT, "AE", "GB"],
+    "EG": [GLOBAL, "AE", "DE", "FR", "IT", "ES", "NL", LAST_RESORT, "GB"],
     # DACH
     "DE": ["DE", GLOBAL],
     "AT": ["AT", "DE", GLOBAL],
@@ -90,6 +97,8 @@ def preferences(country: str | None, currency: str | None) -> list[str]:
 def _tier(provider_country: str | None, prefs: list[str]) -> int | None:
     pc = cc(provider_country)
     for i, pref in enumerate(prefs):
+        if pref == LAST_RESORT:
+            continue
         if pref == ANY or (pref == GLOBAL and not pc) or (pref == EURO and pc in EUROZONE) or (pc and pc == pref):
             return i
     return None
@@ -104,9 +113,17 @@ def pick_providers(providers: list[dict], country: str | None, currency: str | N
     usable_all = [p for p in providers if p.get("setup_status") not in ("blocked", "failed")]
     pool = usable_all or list(providers)
     tiers = {id(p): _tier(p.get("country"), prefs) for p in pool}
-    eligible = sorted((p for p in pool if tiers[id(p)] is not None), key=lambda p: tiers[id(p)])
+    cut = prefs.index(LAST_RESORT) if LAST_RESORT in prefs else len(prefs)
+    eligible = sorted((p for p in pool if tiers[id(p)] is not None and tiers[id(p)] < cut),
+                      key=lambda p: tiers[id(p)])
+    if len(eligible) < MIN_NEAR:  # AE / GB ...: only when the near regions gave fewer than 3 stores
+        eligible += sorted((p for p in pool if tiers[id(p)] is not None and tiers[id(p)] > cut),
+                           key=lambda p: tiers[id(p)])
     if len(eligible) < min(2, len(pool)):  # one store (or none) for the region: add the rest, nearest first
-        eligible += [p for p in pool if tiers[id(p)] is None]
+        rest = [p for p in pool if p not in eligible]
+        near = [p for p in rest if cc(p.get("country")) not in FAR_REGIONS]
+        far = [p for p in rest if cc(p.get("country")) in FAR_REGIONS]
+        eligible += near + far[: max(0, 2 - len(eligible) - len(near))]  # far stores: only to reach two
     if len(eligible) <= limit:
         return eligible
     # reserve slots: the best store of every region first (in preference order), then fill by preference

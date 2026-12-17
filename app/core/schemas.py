@@ -195,7 +195,7 @@ class ScheduleDraft(BaseModel):
 
 IntentKind = Literal["chat", "research", "schedule", "answer"]
 FollowUpType = Literal["refine", "best", "compare", "cheapest", "top_rated", "fastest", "detail", "feature",
-                       "price", "stock", "delivery", "track"]
+                       "price", "stock", "delivery", "track", "rated", "feedback"]
 
 
 def _kind(v: Any) -> Any:
