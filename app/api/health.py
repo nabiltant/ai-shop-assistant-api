@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from app.config import get_settings
+from app.core import fx
 from app.db.postgrest import db
 
 router = APIRouter(tags=["health"])
@@ -18,6 +19,7 @@ async def health(deep: bool = False) -> dict:
         "llm": s.llm_enabled,
         "llm_model": s.llm_model if s.llm_enabled else None,  # never the key
         "proxy": bool(s.proxy_url_template),
+        "fx_date": fx.rates_date(),  # date of the exchange rates in use, or "static"
     }
     if deep:
         try:

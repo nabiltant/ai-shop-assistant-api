@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 from pydantic import ValidationError
 
-from app.core import ranking
+from app.core import fx, ranking
 from app.core.schemas import Intent
 from app.db import repo
 from app.db.postgrest import db, eq, in_
@@ -54,6 +54,7 @@ class ResultItem:
     badge: str | None = None
     reason: str = ""
     images: list[str] = field(default_factory=list)
+    user_currency: str | None = None  # the user's currency: every text / compare value is shown in it
 
     @property
     def short(self) -> str:
@@ -62,16 +63,31 @@ class ResultItem:
     @property
     def eur(self) -> float | None:
         """Price in EUR-equivalent (for comparing offers priced in different currencies)."""
-        return ranking.to_eur(self.price, self.currency)
+        return fx.to_eur(self.price, self.currency)
+
+    @property
+    def currency_user(self) -> str | None:
+        return (self.user_currency or self.currency or None)
+
+    @property
+    def price_user(self) -> float | None:
+        """Price converted to the user's currency (unchanged when there is no user currency)."""
+        return fx.convert(self.price, self.currency, self.user_currency) if self.user_currency else self.price
+
+    @property
+    def original_price_user(self) -> float | None:
+        if self.original_price is None or not self.user_currency:
+            return self.original_price
+        return fx.convert(self.original_price, self.currency, self.user_currency)
 
     @property
     def price_text(self) -> str:
-        return ranking.money(self.price, self.currency) if self.price is not None else "price n/a"
+        return ranking.money(self.price_user, self.currency_user) if self.price is not None else "price n/a"
 
     def compact(self) -> dict:
         """One row of the results table given to the LLM."""
-        return {"rank": self.rank, "title": self.title, "brand": self.brand, "price": self.price,
-                "currency": self.currency, "original_price": self.original_price, "in_stock": self.in_stock,
+        return {"rank": self.rank, "title": self.title, "brand": self.brand, "price": self.price_user,
+                "currency": self.currency_user, "original_price": self.original_price_user, "in_stock": self.in_stock,
                 "delivery": self.delivery_eta, "rating": self.rating, "reviews": self.review_count,
                 "badge": self.badge, "specs": dict(list(self.specs.items())[:_SPEC_LIMIT])}
 
@@ -97,7 +113,8 @@ class ConversationContext:
         return bool(self.results)
 
     def prices(self) -> list[float]:
-        return [r.price for r in self.results if r.price is not None]
+        """Result prices in the user's currency (budgets are in it too)."""
+        return [r.price_user for r in self.results if r.price_user is not None]
 
     def median_price(self) -> float | None:
         p = self.prices()
@@ -123,8 +140,10 @@ class ConversationContext:
         if self.last_compare:
             c = self.last_compare
             lines.append("Your latest answer was this comparison (JSON): " + json.dumps(
-                {"products": [{k: p.get(k) for k in ("title", "price", "currency", "rating", "review_count",
-                                                     "in_stock", "delivery_eta")} for p in c.get("products", [])],
+                {"products": [{"title": p.get("title"), "price": p.get("price_user", p.get("price")),
+                  "currency": p.get("currency_user", p.get("currency")),
+                  **{k: p.get(k) for k in ("rating", "review_count", "in_stock", "delivery_eta")}}
+                 for p in c.get("products", [])],
                  "rows": c.get("rows"), "verdict": c.get("verdict"), "winner_index": c.get("winner_index")},
                 ensure_ascii=False))
         if self.results:
@@ -147,7 +166,7 @@ def _intent(data: dict | None, query: str | None = None) -> Intent | None:
         return None
 
 
-async def _results(search_id: str) -> list[ResultItem]:
+async def _results(search_id: str, currency: str | None = None) -> list[ResultItem]:
     rows = await db.select("search_results", columns="product_id,best_offer_id,rank,badge,reason",
                            filters={"search_id": eq(search_id)}, order="rank.asc", limit=MAX_RESULTS)
     if not rows:
@@ -172,13 +191,14 @@ async def _results(search_id: str) -> list[ResultItem]:
             in_stock=best.get("in_stock"), delivery_eta=best.get("delivery_eta"),
             rating=float(p["rating"]) if p.get("rating") is not None else None,
             review_count=p.get("review_count"), specs=specs, badge=r.get("badge"), reason=r.get("reason") or "",
-            images=[str(u) for u in (p.get("images") or []) if u],
+            images=[str(u) for u in (p.get("images") or []) if u], user_currency=currency,
         ))
     out.sort(key=lambda x: x.rank)
     return out
 
 
-async def load(conversation_id: str, *, current: str | None = None, history_limit: int = 12) -> ConversationContext:
+async def load(conversation_id: str, *, current: str | None = None, history_limit: int = 12,
+               currency: str | None = None) -> ConversationContext:
     """Everything a follow-up can refer to. `current` is the user message being answered (left out of the
     history). Never raises: a broken context just means no memory."""
     ctx = ConversationContext()
@@ -205,7 +225,7 @@ async def load(conversation_id: str, *, current: str | None = None, history_limi
             ctx.search_intent = _intent(s.get("intent"), s.get("query"))
             if ctx.search_intent:
                 ctx.search_intent.query = s.get("query") or ctx.search_intent.query
-            ctx.results = await _results(s["id"])
+            ctx.results = await _results(s["id"], currency)
 
         last = next((m for m in msgs if m.get("role") == "assistant" and m.get("status") == "complete"
                      and m.get("content")), None)

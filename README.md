@@ -44,7 +44,7 @@ and use `src/lib/api.ts`.
 | POST | `/v1/admin/providers/{id}/learn` | `X-Admin-Key`: learn / repair one store |
 | GET | `/v1/admin/stats` | `X-Admin-Key`: executor mix (cache / api_anything / hermes), latency, tokens |
 | GET | `/v1/go?url=<offer url>` | JWT. `{"url": <link for the user's country>, "country": "MA" \| null}` (see "Links per country") |
-| GET | `/health` | liveness (`?deep=true` also checks Supabase). Shows `llm` (bool) and `llm_model` (model name, never the key) |
+| GET | `/health` | liveness (`?deep=true` also checks Supabase). Shows `llm` (bool), `llm_model` (model name, never the key) and `fx_date` (date of the exchange rates in use, or `"static"`) |
 
 Simple CRUD (saved products, tracking, notifications, profile) goes **directly from the app to Supabase** under RLS.
 
@@ -64,6 +64,7 @@ Simple CRUD (saved products, tracking, notifications, profile) goes **directly f
 ```json
 {"products": [{"product_id": "<uuid>", "title": "Short cleaned title (max ~60 chars)", "image": "<first image url>" | null,
                "images": ["<url>", ...], "price": 4.19 | null, "currency": "EUR", "original_price": 5.99 | null,
+               "price_user": 46.1 | null, "currency_user": "MAD",
                "rating": 4.6 | null, "review_count": 1200 | null, "in_stock": true | false | null,
                "delivery_eta": "3-5 days" | null, "badge": "best_price" | null, "specs": {"Capacity": "2 L"}}],
  "rows": [{"label": "Price", "values": ["€4.19", "€5.79"], "winner": 0},
@@ -74,9 +75,10 @@ Simple CRUD (saved products, tracking, notifications, profile) goes **directly f
 ```
 `values[i]` belongs to `products[i]`; `winner` is the winning index per row or `null` (tie / unknown); rows with
 no data at all are omitted, spec rows are only the specs every compared product has (max 5, never a winner).
-Row winners: lowest price (compared in EUR-equivalent), highest rating, more reviews (a product with data beats one
-with none: the missing side shows "No reviews yet"), faster delivery, in stock. When currencies differ, price values
-show both ("₹650 (≈ €7)"). `winner_index` = quality / trust score (`followup.overall_scores`): price 2 (EUR,
+`price` / `currency` are the original offer's; `price_user` / `currency_user` are the same price converted to the
+user's currency (`profiles.currency`). Row winners: lowest price (compared in EUR-equivalent), highest rating, more reviews (a product with data beats one
+with none: the missing side shows "No reviews yet"), faster delivery, in stock. Price values are always written in the
+user's currency only ("46.10 MAD"; no "≈" pairs). `winner_index` = quality / trust score (`followup.overall_scores`): price 2 (EUR,
 cheapest = 1), rating 3, reviews 2 (log-scaled), stock 2, delivery 1; missing rating / reviews score 0 (a penalty),
 and an unrated product can't beat a solidly reviewed one (>= 4.0★ and >= 50 reviews) unless it is > 2.5x cheaper.
 The verdict states the trade-off ("I'd pick #1: it's well reviewed (4.4★, 20,633 reviews). #2 is cheaper (~€7) but
@@ -274,7 +276,7 @@ then the rest by preference, so AliExpress can't take every slot. Countries with
 added, one at a time, when fewer than 2 stores exist at all): Amazon DE results are fine there: the link is localized to the
 user's Amazon marketplace by ASIN (`/v1/go`), offers are stored in the store's own currency (a DE store -> EUR,
 shown as "€4.19" to a MAD user; global stores -> the user's currency) and compared in EUR-equivalent
-(`ranking.to_eur`, approximate static rates) for ranking, badges and "cheapest"/compare:
+(`fx.to_eur`, live rates, see "Exchange rates") for ranking, badges and "cheapest"/compare:
 
 | User country | Store regions, in order |
 |---|---|
@@ -336,6 +338,28 @@ every other country amazon.com. `/v1/go` uses the profile country, or the curren
    (~50k tokens each, `IMAGES_HERMES_CONCURRENCY` at a time). Direct fetches are recorded as executor `api_anything` tier 1 in `agent_tasks` (the table's check
    constraint has no separate value). `IMAGES_DIRECT_FETCH=false` disables them; `HERMES_MODE=mock` never
    fetches real pages.
+
+## Exchange rates (FX)
+
+`app/core/fx.py` loads free live rates (no key) from
+`https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/eur.json`, falling back to
+`https://latest.currency-api.pages.dev/v1/currencies/eur.json` (`{"date": "...", "eur": {"mad": 11.01, ...}}`, 1 EUR = N units).
+Rates are cached in memory for 6 h (5 s timeouts, retry after 10 min on failure); if both URLs fail the last good
+rates, or the static table (MAD, DZD, TND, EGP, AED, SAR, INR, JPY, CAD, TRY, CHF, AUD, BRL, MXN, PLN, SEK, ...),
+stay in use. Nothing ever raises because of FX. Rates are refreshed at API / worker startup and at the start of every
+chat turn, search and tracker run (`await fx.ensure_fresh()`); `GET /health` shows `fx_date`.
+
+- **Comparing**: ranking, best offer, price score, "cheapest", compare winners all use `fx.to_eur`. A budget is in
+  `intent.currency` (the user's currency) and is converted before it is applied to offers.
+- **Text**: every price written into user-visible text (follow-up answers, compare rows, `search_results.reason`, the
+  search answer, research-offer budgets, quick replies, price-alert notifications) is converted into
+  `profiles.currency` and formatted by `fx.fmt_money` (`€4.19`, `$12.50`, `£3.00`, `₹650.00`, `45.00 MAD`, `1,249 JPY`).
+  A budget the user types in another currency ("under 30 euro") keeps that currency in its offer text.
+- **Compare metadata**: `compare.products[*]` keep the offer's numeric `price` + `currency` and add `price_user` +
+  `currency_user`.
+- **Price alerts**: `tracked_products.target_price`, `last_seen_price` and `lowest_seen_price` are in
+  `tracked_products.currency` (the app stores the user's currency there). The tracker converts the best offer's landed
+  price (price + shipping) into that currency before comparing and writes the notification in it.
 
 ## Production
 

@@ -2,3 +2,20 @@ import os
 
 # Tests never read the developer's real .env
 os.environ["APP_ENV_FILE"] = ""
+
+import httpx  # noqa: E402
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _static_fx(monkeypatch):
+    """Tests never hit the network for exchange rates: every fetch fails -> the static table."""
+    from app.core import fx
+
+    def boom(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503)
+
+    monkeypatch.setattr(fx, "_transport", httpx.MockTransport(boom))
+    fx.reset()
+    yield
+    fx.reset()

@@ -13,6 +13,7 @@ Reply text is white-label (never names a store) and uses **bold** for product na
 import math
 import re
 
+from app.core import fx
 from app.core import intent as intent_mod
 from app.core.context import ConversationContext, ResultItem
 from app.core.ranking import delivery_days, is_solid, is_unrated, money, much_cheaper
@@ -261,8 +262,10 @@ def _nice_floor(v: float) -> float:
 def cheaper_budget(ctx: ConversationContext, base: Intent) -> float | None:
     """A bit below what was found: 70% of the median result price (never above 80% of the old budget)."""
     cands = []
-    med = ctx.median_price()
+    med = ctx.median_price()  # in the user's currency
     if med:
+        user_cur = next((r.currency_user for r in ctx.results if r.price is not None), None)
+        med = fx.convert(med, user_cur, base.currency)  # the budget is written in the intent's currency
         cands.append(med * 0.7)
     if base.budget_max:
         cands.append(base.budget_max * 0.8)
@@ -570,12 +573,6 @@ def _spec_key(k: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", k.lower()).strip()
 
 
-def _eur_approx(v: float | None) -> str:
-    if v is None:
-        return "n/a"
-    return money(round(v) if v >= 5 else round(v, 2), "EUR")
-
-
 def _only_side(values: list[float | None]) -> int | None:
     """The one side that has data (the other has none): it wins the row. None when both / neither have data."""
     known = [i for i, v in enumerate(values) if v is not None]
@@ -628,8 +625,6 @@ def _well_reviewed(p: ResultItem) -> str:
 
 
 def _approx_price(p: ResultItem) -> str:
-    if p.price is not None and (p.currency or "EUR").upper() != "EUR":
-        return f"~{_eur_approx(p.eur)}"
     return p.price_text
 
 
@@ -669,6 +664,7 @@ def compare(picks: list[ResultItem]) -> tuple[str, dict]:
     products = [{
         "product_id": p.product_id, "title": p.short, "image": p.images[0] if p.images else None,
         "images": p.images[:8], "price": p.price, "currency": p.currency, "original_price": p.original_price,
+        "price_user": p.price_user, "currency_user": p.currency_user,
         "rating": p.rating, "review_count": p.review_count, "in_stock": p.in_stock,
         "delivery_eta": p.delivery_eta, "badge": p.badge, "specs": dict(list(p.specs.items())[:6]),
     } for p in picks]
@@ -677,7 +673,6 @@ def compare(picks: list[ResultItem]) -> tuple[str, dict]:
     days = [delivery_days(p.delivery_eta) for p in picks]
     stock_score = [None if p.in_stock is None else (1.0 if p.in_stock else 0.0) for p in picks]
     stock_win = _winner(stock_score, lowest=False)
-    mixed = len({(p.currency or "EUR").upper() for p in picks if p.price is not None}) > 1
     rows: list[dict] = []
     wins: dict[str, int | None] = {}
 
@@ -689,8 +684,6 @@ def compare(picks: list[ResultItem]) -> tuple[str, dict]:
     def price_cell(p: ResultItem) -> str:
         if p.price is None:
             return na
-        if mixed and (p.currency or "EUR").upper() != "EUR":
-            return f"{p.price_text} (≈ {_eur_approx(p.eur)})"
         return p.price_text
 
     ratings = [p.rating for p in picks]
@@ -751,9 +744,14 @@ def _pick(ctx: ConversationContext, refs: list[int]) -> ResultItem:
     return (ctx.by_rank(refs[0]) if refs else None) or ctx.results[0]
 
 
-def answer(intent: Intent, ctx: ConversationContext, currency: str = "EUR") -> tuple[str, dict]:
+def answer(intent: Intent, ctx: ConversationContext, currency: str | None = None) -> tuple[str, dict]:
     """Reply (content, metadata) for kind=answer, built only from the stored results (never invents data).
-    The metadata is a `chat` message, or a `research_offer` when the data doesn't have the answer."""
+    The metadata is a `chat` message, or a `research_offer` when the data doesn't have the answer.
+    `currency` = the user's currency: every price in the text is written in it."""
+    if currency:
+        for r in ctx.results:
+            r.user_currency = currency
+    currency = currency or "EUR"
     fu = intent.followup or FollowUp(type="best")
     res = ctx.results
     meta = {"type": "chat", "quick_replies": followup_quick_replies()}
@@ -855,8 +853,8 @@ def answer(intent: Intent, ctx: ConversationContext, currency: str = "EUR") -> t
     if fu.type == "price":
         if r.price is None:
             return f"I don't have a current price for {_b(r.short)} yet.", meta
-        was = f" (was {money(r.original_price, r.currency)})" if r.original_price and r.original_price > r.price \
-            else ""
+        was = (f" (was {money(r.original_price_user, r.currency_user)})"
+               if r.original_price and r.original_price > r.price else "")
         return f"{_b(r.short)} is {_b(r.price_text)}{was}, the lowest price I found across trusted stores.", meta
     if fu.type == "stock":
         state = {True: "is in stock", False: "is currently out of stock"}.get(r.in_stock, "has no stock info yet")

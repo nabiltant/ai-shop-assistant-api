@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -7,6 +8,7 @@ from fastapi.responses import JSONResponse
 
 from app.api import admin, chat, health, links, messages, schedules, searches
 from app.config import get_settings
+from app.core import fx
 from app.core.http import close_all
 from app.db.postgrest import DBError
 from app.workers import queue
@@ -24,6 +26,7 @@ async def lifespan(app: FastAPI):
         log.info("inline worker mode: scheduler/tracker loops running in the API process")
     if not s.supabase_url or not s.supabase_service_role_key:
         log.warning("SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY missing: database calls will fail")
+    loops.append(asyncio.create_task(fx.ensure_fresh()))  # live exchange rates, without delaying startup
     yield
     for t in loops:
         t.cancel()

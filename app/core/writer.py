@@ -11,8 +11,8 @@ import time
 from collections.abc import AsyncIterator, Callable
 
 from app.config import get_settings
-from app.core import llm
-from app.core.ranking import Ranked, money
+from app.core import fx, llm
+from app.core.ranking import Ranked, money, user_money
 from app.core.schemas import Intent
 from app.db.postgrest import db, eq
 
@@ -78,13 +78,15 @@ def scrub_stores(text: str, providers: dict[str, dict] | None = None) -> str:
 
 
 # ------------------------------------------------------------------ research answer
-def ranked_payload(ranked: list[Ranked], providers: dict[str, dict] | None = None) -> list[dict]:
+def ranked_payload(ranked: list[Ranked], providers: dict[str, dict] | None = None,
+                   currency: str | None = None) -> list[dict]:
+    """`currency` = the user's currency: prices are written in it (converted from the offer's currency)."""
     out = []
     for r in ranked[:5]:
         o = r.best_offer or {}
         out.append({
             "rank": r.rank, "badge": r.badge, "title": r.product["title"],
-            "price": money(float(o["price"]), o.get("currency")) if o.get("price") is not None else None,
+            "price": user_money(float(o["price"]), o.get("currency"), currency) if o.get("price") is not None else None,
             "offers": r.offer_count, "stores": r.store_count,
             "rating": r.product.get("rating"), "reviews": r.product.get("review_count"),
             "why": r.reason,
@@ -99,7 +101,7 @@ def _coverage(ranked: list[Ranked]) -> tuple[int, int]:
 
 
 def template_answer(query: str, ranked: list[Ranked], providers: dict[str, dict] | None = None,
-                    where: str | None = None) -> str:
+                    where: str | None = None, currency: str | None = None) -> str:
     if not ranked:
         return (f"I couldn't find good offers for “{query}” right now. Try different words or a higher budget, "
                 "or let me track it for you.")
@@ -110,7 +112,7 @@ def template_answer(query: str, ranked: list[Ranked], providers: dict[str, dict]
     for_you = f" for you in {where}" if where else ""
     lines = [f"Here are my top picks for “{query}”{for_you}, compared across {offers} offers from {stores} "
              f"{store_word}:"]
-    for item in ranked_payload(ranked)[:4]:
+    for item in ranked_payload(ranked, currency=currency)[:4]:
         tag = labels.get(item["badge"] or "", f"#{item['rank']}")
         lines.append(f"• {tag}: **{item['title']}**: {item['why']}")
     lines.append("Tap a product to see all offers, photos and specs, or track the price and I'll tell you when it "
@@ -119,29 +121,37 @@ def template_answer(query: str, ranked: list[Ranked], providers: dict[str, dict]
 
 
 async def stream_answer(message_id: str, query: str, ranked: list[Ranked], providers: dict[str, dict], *,
-                        where: str | None = None, language: str | None = None) -> str:
+                        where: str | None = None, language: str | None = None, currency: str | None = None) -> str:
     """`where` = the user's country name ("Morocco"), only ever mentioned generically; never a store."""
     s = get_settings()
     if s.llm_enabled and ranked:
         try:
             offers, stores = _coverage(ranked)
+            data = json.dumps(ranked_payload(ranked, currency=currency), ensure_ascii=False)
             msgs = [
                 {"role": "system", "content": ANSWER_SYSTEM},
                 {"role": "user", "content": f"Request: {query}\nUser's language: {language or 'same as the request'}"
                                             f"\nUser shops from: {where or 'unknown'}\n"
                                             f"Compared {offers} offers from {stores} trusted stores.\n"
                                             f"Ranked data (JSON):\n"
-                                            f"{json.dumps(ranked_payload(ranked), ensure_ascii=False)}"},
+                                            f"{data}"},
             ]
             return await _pump(message_id, llm.stream(msgs), clean=lambda t: scrub_stores(t, providers))
         except Exception as e:  # noqa: BLE001
             log.warning("LLM answer failed, using template: %s", e)
-    return await _pump(message_id, _fake_stream(template_answer(query, ranked, where=where)))
+    return await _pump(message_id, _fake_stream(template_answer(query, ranked, where=where, currency=currency)))
 
 
 # ------------------------------------------------------------------ chat replies
+def example_budget(eur: float, currency: str | None) -> str:
+    """A round example budget (about `eur` euros) written in the user's currency: "€800", "9,000.00 MAD"."""
+    v = fx.convert(eur, "EUR", currency) or eur
+    step = 10 ** max(0, len(str(int(v))) - 2)  # two significant digits
+    return money(max(step, round(v / step) * step), currency)
+
+
 def quick_replies(currency: str = "EUR") -> list[str]:
-    return ["Find wireless headphones", f"Best laptop under {money(800, currency)}",
+    return ["Find wireless headphones", f"Best laptop under {example_budget(800, currency)}",
             "Compare running shoes", "What can you do?"]
 
 
@@ -315,7 +325,7 @@ def chat_template(topic: str | None, currency: str = "EUR", *, language: str = "
                   history: list[dict] | None = None) -> str:
     by_lang = CHAT_TEMPLATES.get(topic or "fallback") or CHAT_TEMPLATES["fallback"]
     options = by_lang.get(language) or by_lang["en"]
-    return pick_variant(options, history).replace("{budget}", money(200, currency))
+    return pick_variant(options, history).replace("{budget}", example_budget(200, currency))
 
 
 def chat_metadata(currency: str = "EUR") -> dict:

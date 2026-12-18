@@ -355,7 +355,7 @@ def test_compare_shape_and_winners():
                                                                               "https://img.example/a2.jpg"]
     assert p1["image"] is None and p1["images"] == []
     assert set(p0) == {"product_id", "title", "image", "images", "price", "currency", "original_price", "rating",
-                       "review_count", "in_stock", "delivery_eta", "badge", "specs"}
+                       "review_count", "in_stock", "delivery_eta", "badge", "specs", "price_user", "currency_user"}
     rows = {r["label"]: r for r in c["rows"]}
     assert rows["Price"] == {"label": "Price", "values": ["€5.79", "€4.19"], "winner": 1}
     assert rows["Rating"]["values"] == ["4.6★", "4.2★"] and rows["Rating"]["winner"] == 0
@@ -376,9 +376,9 @@ def test_compare_three_and_refs():
     assert c["rows"][0]["winner"] == 1  # 60 MAD (~5.6 EUR) vs 5.79 / 4.19 EUR: compared in EUR-equivalent
     fu = followup.detect("compare 1 and 3", ctx)
     assert fu.followup.refs == [1, 3]
-    _, meta = followup.answer(fu, ctx)
+    _, meta = followup.answer(fu, ctx, "EUR")
     assert [p["product_id"] for p in meta["compare"]["products"]] == ["p1", "p3"]
-    assert meta["compare"]["rows"][0]["values"] == ["€5.79", "60.00 MAD (≈ €6)"]
+    assert meta["compare"]["rows"][0]["values"] == ["€5.79", "€5.58"]  # 60 MAD shown in the user's (EUR) currency
 
 
 def test_short_titles_in_followups():
@@ -395,9 +395,11 @@ def test_short_titles_in_followups():
 def _trust_ctx() -> ConversationContext:
     results = [
         ResultItem(rank=1, product_id="p1", title="Garmin Hydration Pack 2L, Black", price=29.95, currency="EUR",
-                   rating=4.4, review_count=20633, in_stock=True, delivery_eta="3-5 days"),
+                   rating=4.4, review_count=20633, in_stock=True, delivery_eta="3-5 days",
+                   user_currency="EUR"),
         ResultItem(rank=2, product_id="p2", title="Generic Water Bladder", price=650.0, currency="INR",
-                   rating=None, review_count=None, in_stock=True, delivery_eta="3-5 days"),
+                   rating=None, review_count=None, in_stock=True, delivery_eta="3-5 days",
+                   user_currency="EUR"),
     ]
     return ConversationContext(search={"id": "s1", "query": "hydration pack"},
                                search_intent=Intent(query="hydration pack"), results=results)
@@ -408,11 +410,11 @@ def test_unrated_cheaper_product_does_not_win_the_compare():
     text, c = followup.compare(ctx.results)
     assert c["winner_index"] == 0
     rows = {r["label"]: r for r in c["rows"]}
-    assert rows["Price"]["values"] == ["€29.95", "₹650 (≈ €7)"] and rows["Price"]["winner"] == 1
+    assert rows["Price"]["values"] == ["€29.95", "€7.15"] and rows["Price"]["winner"] == 1
     assert rows["Rating"]["values"] == ["4.4★", "No reviews yet"] and rows["Rating"]["winner"] == 0
     assert rows["Reviews"]["values"] == ["20,633", "No reviews yet"] and rows["Reviews"]["winner"] == 0
     assert c["verdict"].startswith("I'd pick #1: it's well reviewed (4.4★, 20,633 reviews).")
-    assert "#2 is cheaper (~€7) but has no ratings, so it's a gamble" in c["verdict"]
+    assert "#2 is cheaper (€7.15) but has no ratings, so it's a gamble" in c["verdict"]
     assert c["verdict"] in text and "lower price" not in c["verdict"]
 
 
@@ -543,3 +545,48 @@ def test_llm_prompts_say_criticism_is_not_a_product_query():
 
     assert "NOT a product query" in agent.AGENT_SYSTEM and "feedback" in agent.AGENT_SYSTEM
     assert "NOT a product query" in intent_mod.SYSTEM_PROMPT
+
+
+# ------------------------------------------------------------------ prices in the user's currency
+def test_compare_price_row_in_user_currency_mad():
+    from app.core import fx
+
+    results = [
+        ResultItem(rank=1, product_id="p1", title="A", price=10.0, currency="EUR", rating=4.5, review_count=100),
+        ResultItem(rank=2, product_id="p2", title="B", price=10.0, currency="USD", rating=4.5, review_count=100),
+    ]
+    ctx = ConversationContext(search={"id": "s1", "query": "x"}, search_intent=Intent(query="x"), results=results)
+    text, meta = followup.answer(Intent(kind="answer", query="x", followup=followup.FollowUp(type="compare",
+                                                                                           refs=[1, 2])), ctx, "MAD")
+    c = meta["compare"]
+    eur_mad = fx.convert(10.0, "EUR", "MAD")
+    usd_mad = fx.convert(10.0, "USD", "MAD")
+    row = next(r for r in c["rows"] if r["label"] == "Price")
+    assert row["values"] == [f"{eur_mad:,.2f} MAD", f"{usd_mad:,.2f} MAD"]
+    assert "≈" not in " ".join(row["values"]) and row["winner"] == 1  # 10 USD < 10 EUR
+    p0, p1 = c["products"]
+    assert (p0["price"], p0["currency"]) == (10.0, "EUR") and (p1["price"], p1["currency"]) == (10.0, "USD")
+    assert p0["currency_user"] == p1["currency_user"] == "MAD"
+    assert p0["price_user"] == pytest.approx(eur_mad) and p1["price_user"] == pytest.approx(usd_mad)
+    assert "MAD" in c["verdict"] or "€" not in text and "$" not in text
+
+
+def test_followup_texts_use_user_currency():
+    results = [ResultItem(rank=1, product_id="p1", title="Argan Oil", price=10.0, currency="EUR", rating=4.5,
+                          review_count=100, original_price=12.0)]
+    ctx = ConversationContext(search={"id": "s1", "query": "x"}, search_intent=Intent(query="x"), results=results)
+    text, _ = followup.answer(Intent(kind="answer", query="x", followup=followup.FollowUp(type="price", refs=[1])),
+                              ctx, "MAD")
+    assert " MAD" in text and "€" not in text
+
+
+def test_cheaper_budget_is_in_the_intent_currency():
+    results = [ResultItem(rank=1, product_id="p1", title="A", price=100.0, currency="EUR", user_currency="MAD")]
+    ctx = ConversationContext(search={"id": "s1", "query": "x"}, results=results)
+    from app.core import fx
+
+    mad = fx.convert(100.0, "EUR", "MAD")
+    assert followup.cheaper_budget(ctx, Intent(query="x", currency="MAD")) == pytest.approx(
+        followup._nice_floor(mad * 0.7), rel=0.01)
+    eur = followup.cheaper_budget(ctx, Intent(query="x", currency="EUR"))
+    assert 60 <= eur <= 70

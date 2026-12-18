@@ -13,8 +13,8 @@ from datetime import UTC, datetime, timedelta
 from pydantic import ValidationError
 
 from app.config import get_settings
+from app.core import fx, matching, ranking, writer
 from app.core import intent as intent_mod
-from app.core import matching, ranking, writer
 from app.core.executors import api_anything, cache, hermes, page_images
 from app.core.executors.base import Blocked, TaskSpec, Unavailable
 from app.core.lang import country_name
@@ -157,7 +157,7 @@ class SearchRun:
     async def write_results(self) -> list[ranking.Ranked]:
         async with self._rank_lock:
             products, offers = await repo.products_with_offers(self.product_ids)
-            ranked = ranking.rank(products, offers, self.providers_by_id, self.intent)
+            ranked = ranking.rank(products, offers, self.providers_by_id, self.intent, self.currency)
             if ranked:
                 await db.insert("search_results", [
                     {"search_id": self.search_id, "user_id": self.user_id, "product_id": r.product["id"],
@@ -390,7 +390,7 @@ class SearchRun:
         if not self.message_id:
             return
         await writer.stream_answer(self.message_id, self.search["query"], ranked, self.providers_by_id,
-                                   where=self.where, language=self.intent.language)
+                                   where=self.where, language=self.intent.language, currency=self.currency)
         await writer.set_message(self.message_id, metadata={
             "type": "search_answer",
             "quick_replies": writer.SEARCH_QUICK_REPLIES if ranked else [],
@@ -398,6 +398,7 @@ class SearchRun:
 
     # ---- main
     async def run(self) -> None:
+        await fx.ensure_fresh()
         await self._set_search(status="running", started_at=repo.now_iso(), progress=2)
         if await self.from_cache():
             ranked = await self.write_results()

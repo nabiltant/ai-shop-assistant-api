@@ -6,6 +6,7 @@ from arq import cron
 from arq.connections import RedisSettings
 
 from app.config import get_settings
+from app.core import fx
 from app.core.http import close_all
 from app.workers import jobs
 
@@ -13,7 +14,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 
 
 async def startup(ctx) -> None:
-    logging.getLogger(__name__).info("worker started")
+    await fx.ensure_fresh()
+    logging.getLogger(__name__).info("worker started (fx rates: %s)", fx.rates_date())
 
 
 async def shutdown(ctx) -> None:

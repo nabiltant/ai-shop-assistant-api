@@ -4,17 +4,10 @@ import math
 import re
 from dataclasses import dataclass, field
 
+from app.core import fx
 from app.core.schemas import Intent
 
 W_PRICE, W_SPEC, W_RATING, W_DELIVERY, W_TRUST = 0.35, 0.25, 0.20, 0.10, 0.10
-_SYMBOL = {"EUR": "€", "USD": "$", "GBP": "£", "INR": "₹", "CAD": "CA$", "AUD": "A$", "JPY": "¥"}
-
-# Approximate value of 1 unit in EUR. Only used to COMPARE prices of offers in different currencies (an
-# AliExpress price in MAD vs an Amazon price in EUR); displayed prices always keep the offer's own currency.
-_EUR_PER_UNIT = {"EUR": 1.0, "USD": 0.92, "GBP": 1.17, "MAD": 0.093, "DZD": 0.0069, "TND": 0.30, "EGP": 0.019,
-                 "INR": 0.011, "CAD": 0.67, "AUD": 0.60, "JPY": 0.0062, "CHF": 1.05, "AED": 0.25, "SAR": 0.245,
-                 "PLN": 0.23, "SEK": 0.088, "TRY": 0.027, "MXN": 0.05, "BRL": 0.17}
-
 
 # Trust rule shared by ranking, compare and "which is best": a product with no rating / reviews can only be
 # crowned over a solidly reviewed one (>= 4.0★ and >= 50 reviews) when it is much cheaper.
@@ -35,10 +28,8 @@ def much_cheaper(cheap_eur: float | None, other_eur: float | None) -> bool:
 
 
 def to_eur(value: float | None, currency: str | None) -> float | None:
-    """Value in EUR for comparisons (unknown currency: unchanged)."""
-    if value is None:
-        return None
-    return float(value) * _EUR_PER_UNIT.get((currency or "").upper(), 1.0)
+    """Value in EUR for comparisons (live rates, see app.core.fx)."""
+    return fx.to_eur(value, currency)
 
 
 @dataclass
@@ -81,10 +72,16 @@ def delivery_days(eta: str | None) -> float | None:
 
 
 def money(v: float | None, currency: str | None) -> str:
+    return fx.fmt_money(v, currency, trim=True)
+
+
+def user_money(v: float | None, currency: str | None, user_currency: str | None) -> str:
+    """`v` (in `currency`) written in the user's currency (no user currency: the offer's own)."""
     if v is None:
         return "n/a"
-    sym = _SYMBOL.get((currency or "").upper())
-    return f"{sym}{v:,.2f}".replace(".00", "") if sym else f"{v:,.2f} {currency or ''}".strip()
+    if not user_currency:
+        return money(v, currency)
+    return money(fx.convert(v, currency, user_currency), user_currency)
 
 
 def best_offer(offers: list[dict]) -> dict | None:
@@ -121,7 +118,8 @@ def _rating_score(product: dict) -> float:
 
 
 def rank(products: list[dict], offers_by_product: dict[str, list[dict]], providers: dict[str, dict],
-         intent: Intent) -> list[Ranked]:
+         intent: Intent, currency: str | None = None) -> list[Ranked]:
+    """`currency` = the user's currency: the texts (reason) are written in it; prices are compared in EUR."""
     rows: list[Ranked] = []
     if intent.exclude_brands:  # "other brands" / "not Sony" (keep everything if nothing else is left)
         excluded = {b.lower() for b in intent.exclude_brands}
@@ -143,6 +141,7 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
             price_s = 0.2
         else:
             price_s = 1.0 if hi == lo else 1 - (lp - lo) / (hi - lo)
+            # the budget is in the user's currency (intent.currency): same unit as the EUR-converted offer
             budget = to_eur(intent.budget_max, intent.currency) if intent.budget_max else None
             if budget and lp > budget:
                 price_s = max(0.0, price_s - 0.6 * min(1.0, lp / budget - 1) - 0.2)
@@ -161,7 +160,7 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
         r.rank = i
     _assign_badges(rows)
     for r in rows:
-        r.reason = _reason(r, providers)
+        r.reason = _reason(r, providers, currency)
     return rows
 
 
@@ -191,13 +190,13 @@ def _assign_badges(rows: list[Ranked]) -> None:
     take("top_rated", lambda r: r.product.get("rating"), reverse=True)
 
 
-def _reason(r: Ranked, providers: dict[str, dict]) -> str:
+def _reason(r: Ranked, providers: dict[str, dict], currency: str | None = None) -> str:
     """Why this product ranks here. White-label: never names a store, provider or domain."""
     bits = []
     o = r.best_offer
     if o:
         if o.get("price") is not None:
-            price = money(float(o["price"]), o.get("currency"))
+            price = user_money(float(o["price"]), o.get("currency"), currency)
             bits.append(f"{price}, lowest of {r.store_count} stores" if r.store_count > 1 else price)
         if o.get("original_price") and o.get("price") and float(o["original_price"]) > float(o["price"]) * 1.03:
             pct = round(100 * (1 - float(o["price"]) / float(o["original_price"])))

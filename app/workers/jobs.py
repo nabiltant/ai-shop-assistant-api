@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 
 from app.agent import setup as agent_setup
 from app.config import get_settings
-from app.core import agent, followup, matching, ranking, smalltalk, writer
+from app.core import agent, followup, fx, matching, ranking, smalltalk, writer
 from app.core import context as context_mod
 from app.core import intent as intent_mod
 from app.core import lang as lang_mod
@@ -35,10 +35,11 @@ async def process_chat_turn(
     · recurring request -> schedule confirmation (POST /v1/messages/{id}/schedule).
     LLM configured -> one conversational agent call (app/core/agent.py); on any error -> rule-based path."""
     try:
+        await fx.ensure_fresh()
         profile = await repo.get_profile(user_id)
         currency = profile.get("currency") or "EUR"
         country = profile.get("country")
-        ctx = await context_mod.load(conversation_id, current=message, history_limit=24)
+        ctx = await context_mod.load(conversation_id, current=message, history_limit=24, currency=currency)
 
         # user memory: what the user tells us (name, country, likes) is remembered across conversations
         stored = profile.get("memory") if isinstance(profile.get("memory"), dict) else {}
@@ -287,6 +288,7 @@ async def refresh_product(ctx, *, product_id: str, ttl_s: int = 3600) -> None:
 
 async def tracker_tick(ctx) -> int:
     """Every 15 min: refresh prices of tracked products and send alerts."""
+    await fx.ensure_fresh()
     tracked = await db.select("tracked_products", filters={"is_active": eq(True)}, limit=1000)
     if not tracked:
         return 0
@@ -314,9 +316,15 @@ async def tracker_tick(ctx) -> int:
 
 
 async def _evaluate_alert(t: dict, product: dict, offers: list[dict]) -> int:
+    """tracked_products.target_price / last_seen_price / lowest_seen_price are all in tracked_products.currency
+    (the user's currency, EUR when unset): the best offer's landed price is converted into it first."""
+    tcur = (t.get("currency") or "EUR").upper()
     best = ranking.best_offer(offers)
     in_stock_now = any(o.get("in_stock") is not False and o.get("price") is not None for o in offers)
-    price = ranking.landed_price(best) if best else None
+    landed = None
+    if best:  # landed price in the offer's own currency, then converted to the tracking currency
+        landed = fx.convert(float(best["price"]) + float(best.get("shipping_cost") or 0), best.get("currency"), tcur)
+    price = round(landed, 2) if landed is not None else None
     last = float(t["last_seen_price"]) if t.get("last_seen_price") is not None else None
     target = float(t["target_price"]) if t.get("target_price") is not None else None
     recently = (t.get("last_notified_at") and datetime.now(UTC) - datetime.fromisoformat(t["last_notified_at"])
@@ -340,10 +348,10 @@ async def _evaluate_alert(t: dict, product: dict, offers: list[dict]) -> int:
         update["last_seen_price"] = None  # out of stock -> enables a back_in_stock alert later
 
     if kind and best:
-        cur = best.get("currency") or t.get("currency")
         titles = {"target_reached": "🎯 Target price reached", "price_drop": "📉 Price drop",
                   "back_in_stock": "✅ Back in stock"}
-        body = f"{product['title'][:80]} is now {ranking.money(price, cur)}"  # white-label: no store names
+        # white-label (no store names), in the user's currency
+        body = f"{product['title'][:80]} is now {ranking.money(price, tcur)}"
         if kind == "price_drop" and last:
             body += f" (-{round(100 * (1 - price / last))}%)"
         await notify_and_push(t["user_id"], kind, titles[kind], body, product_id=product["id"],
