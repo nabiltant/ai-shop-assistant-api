@@ -111,6 +111,9 @@ class SearchRun:
         self.providers_by_id = {p["id"]: p for p in providers}
         self.message_id = assistant_message_id
         self.intent = Intent.model_validate({**(search.get("intent") or {}), "query": search["query"]})
+        # 'specific' (one named product, compared across stores) | 'broad' (a variety of products). Recomputed
+        # here so searches stored before the field existed get it too.
+        intent_mod.set_mode(self.intent)
         self.currency = profile.get("currency") or self.intent.currency or "EUR"
         self.country = shopping_region(profile.get("country"), self.currency)
         self.product_ids: list[str] = []
@@ -156,9 +159,13 @@ class SearchRun:
 
     # ---- ranking / results
     async def write_results(self) -> list[ranking.Ranked]:
+        """Rank what we have and write the result rows. Irrelevant products are dropped by the relevance gate
+        (app/core/relevance.py) and never written; at most `ranking.result_cap()` (<= 10) rows exist per search,
+        so a product that an earlier, thinner wave put in the top 10 is removed again when better ones arrive."""
         async with self._rank_lock:
             products, offers = await repo.products_with_offers(self.product_ids)
             ranked = ranking.rank(products, offers, self.providers_by_id, self.intent, self.currency)
+            ranked = ranked[: ranking.result_cap()]  # belt and braces: never more than 10 cards
             if ranked:
                 await db.insert("search_results", [
                     {"search_id": self.search_id, "user_id": self.user_id, "product_id": r.product["id"],
@@ -166,7 +173,20 @@ class SearchRun:
                      "score": r.score, "badge": r.badge, "reason": r.reason}
                     for r in ranked
                 ], upsert=True, on_conflict="search_id,product_id", returning=False)
+            await self._drop_stale_results({r.product["id"] for r in ranked})
             return ranked
+
+    async def _drop_stale_results(self, keep: set[str]) -> None:
+        """Remove result rows of products that are no longer in the top `result_cap()` (filtered out or pushed
+        out by better matches). Without this an early wave could leave more than 10 rows behind."""
+        try:
+            rows = await db.select("search_results", columns="product_id",
+                                  filters={"search_id": eq(self.search_id)})
+            stale = [r["product_id"] for r in rows if r["product_id"] not in keep]
+            for pid in stale:
+                await db.delete("search_results", {"search_id": eq(self.search_id), "product_id": eq(pid)})
+        except Exception:  # noqa: BLE001 - a stale card is better than a failed search
+            log.exception("dropping stale search results failed")
 
     # ---- live updates
     def _track(self, t: asyncio.Task, bucket: set) -> asyncio.Task:
@@ -536,6 +556,9 @@ class SearchRun:
         await writer.set_message(self.message_id, metadata={
             "type": "search_answer",
             "quick_replies": writer.SEARCH_QUICK_REPLIES if ranked else [],
+            # additive fields (older apps ignore them): how many cards there really are and how they were picked
+            "result_count": len(ranked),
+            "mode": self.intent.mode,
         })
 
     # ---- main

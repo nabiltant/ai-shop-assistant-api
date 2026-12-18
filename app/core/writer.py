@@ -102,16 +102,23 @@ def _coverage(ranked: list[Ranked]) -> tuple[int, int]:
 
 def template_answer(query: str, ranked: list[Ranked], providers: dict[str, dict] | None = None,
                     where: str | None = None, currency: str | None = None) -> str:
+    """The rule-based research answer. The count is always the REAL number of matches: nothing is padded, and
+    a thin result set is reported honestly (the relevance gate drops products that don't match the query)."""
     if not ranked:
-        return (f"I couldn't find good offers for “{query}” right now. Try different words or a higher budget, "
-                "or let me track it for you.")
+        return (f"Nothing matched well for “{query}” — I'd rather show you nothing than the wrong product. "
+                "Want me to widen the search, or try different words?")
     labels = {"best_overall": "🏆 Best overall", "best_price": "💸 Lowest price",
               "fastest_delivery": "🚚 Fastest delivery", "top_rated": "⭐ Top rated"}
     offers, stores = _coverage(ranked)
     store_word = "trusted store" if stores == 1 else "trusted stores"
     for_you = f" for you in {where}" if where else ""
-    lines = [f"Here are my top picks for “{query}”{for_you}, compared across {offers} offers from {stores} "
-             f"{store_word}:"]
+    if len(ranked) < 3:
+        match_word = "good match" if len(ranked) == 1 else "good matches"
+        lines = [f"I found {len(ranked)} {match_word} for “{query}”{for_you}, compared across {offers} offers "
+                 f"from {stores} {store_word}:"]
+    else:
+        lines = [f"Here are my top picks for “{query}”{for_you}, compared across {offers} offers from {stores} "
+                 f"{store_word}:"]
     for item in ranked_payload(ranked, currency=currency)[:4]:
         tag = labels.get(item["badge"] or "", f"#{item['rank']}")
         lines.append(f"• {tag}: **{item['title']}**: {item['why']}")
@@ -133,6 +140,8 @@ async def stream_answer(message_id: str, query: str, ranked: list[Ranked], provi
                 {"role": "user", "content": f"Request: {query}\nUser's language: {language or 'same as the request'}"
                                             f"\nUser shops from: {where or 'unknown'}\n"
                                             f"Compared {offers} offers from {stores} trusted stores.\n"
+                                            f"{len(ranked)} product(s) matched the request well enough to show"
+                                            f" (say the real number; never pretend there are more).\n"
                                             f"Ranked data (JSON):\n"
                                             f"{data}"},
             ]

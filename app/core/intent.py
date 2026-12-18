@@ -13,7 +13,7 @@ import re
 from typing import TYPE_CHECKING
 
 from app.config import get_settings
-from app.core import llm
+from app.core import llm, relevance
 from app.core.schemas import Intent, ScheduleDraft, parse_price
 
 if TYPE_CHECKING:
@@ -338,10 +338,21 @@ def cache_key(intent: Intent, country: str | None) -> str:
     return "|".join([key, *extra])  # refinements ("other brands", "in black") never reuse the plain search
 
 
+def set_mode(intent: Intent) -> Intent:
+    """Fill `intent.mode` ('specific' = one named product, 'broad' = a category) from the query. Additive:
+    an intent that already carries a mode from the LLM / an older row keeps working either way."""
+    if intent.kind in ("research", "schedule", "answer"):
+        intent.mode = relevance.query_mode(intent.query, intent.brands)
+    return intent
+
+
 def search_terms(intent: Intent) -> str:
     """What the store agents search for: the product plus the brand / must-have refinements not already in it
-    ("hydration bladder" + brands [Camelbak] + must_have [2L] -> "Camelbak hydration bladder 2L")."""
-    q = intent.query.strip()
+    ("hydration bladder" + brands [Camelbak] + must_have [2L] -> "Camelbak hydration bladder 2L").
+
+    The user's country is NEVER part of the keywords: it already decides which stores are asked, and sending it
+    ("pc gamer in morocco") makes stores return Morocco-themed junk. Conversational filler goes too."""
+    q = relevance.clean_search_text(intent.query, intent.country).strip() or intent.query.strip()
     low = q.lower()
     brands = [b for b in intent.brands[:2] if b.lower() not in low]
     extras = [m for m in intent.must_have[:3] if m.lower() not in low and not m.lower().startswith("without ")]
@@ -546,6 +557,11 @@ def is_sentence(text: str, sig: "Signals | None" = None) -> bool:
 
 
 def rule_based(message: str, default_currency: str = "EUR") -> Intent:
+    """chat | research | schedule from the rules (the LLM-free path). `mode` is filled for research intents."""
+    return set_mode(_rule_based(message, default_currency))
+
+
+def _rule_based(message: str, default_currency: str = "EUR") -> Intent:
     from app.core import lang as lang_mod
 
     text = message.strip()
@@ -632,7 +648,7 @@ async def parse(message: str, *, history: list[dict] | None = None, currency: st
                     raise ValueError("answer without previous results")
                 intent.followup = intent.followup or followup.FollowUp(type="best")
                 intent.query = intent.query or (base.query if base else message)
-                return intent
+                return set_mode(intent)
             if intent.followup and intent.followup.type != "refine":
                 intent.followup = None
             if not intent.query.strip():
@@ -643,11 +659,12 @@ async def parse(message: str, *, history: list[dict] | None = None, currency: st
                     intent.query = message
             if intent.kind == "schedule" and intent.schedule is None:
                 intent.kind = "research"
-            return intent
+            return set_mode(intent)
         except Exception as e:  # noqa: BLE001 - always fall back, never fail the chat
             log.warning("LLM intent parsing failed, using rules: %s", e)
     intent = followup.detect(message, context) or rule_based(message, currency)
     intent.country = country
+    set_mode(intent)
     if intent.language is None:
         from app.core import lang as lang_mod
 

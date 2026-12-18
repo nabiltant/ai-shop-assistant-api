@@ -354,7 +354,7 @@ async def _phone(f: FakeDB, *, stop: asyncio.Event) -> None:
         for j in [j for j in f.t("device_fetch_jobs") if j["status"] == "queued"]:
             await api.claim(j["id"], user=user)
             host = j["allowed_host"]
-            items = [{"title": f"Phone item {n} {host}", "url": f"https://www.{host}/dp/B0PHON{n:04d}",
+            items = [{"title": f"Wireless Earbuds Pro {n} {host}", "url": f"https://www.{host}/dp/B0PHON{n:04d}",
                       "price": 30 + n, "currency": "EUR", "image": f"https://img.example.com/{host}/{n}.jpg"}
                      for n in range(3)]
             await api.result(j["id"], api.DeviceResult(ok=True, final_url=j["url"], items=items, page_language="de",
@@ -430,11 +430,11 @@ async def test_product_detail_jobs(fake, monkeypatch):
                 await api.claim(j["id"], user=user)
                 host = j["allowed_host"]
                 if j["kind"] == "product":
-                    items = [{"title": "Detail", "url": j["url"], "price": 25, "currency": "EUR",
+                    items = [{"title": "Wireless Earbuds Pro detail", "url": j["url"], "price": 25, "currency": "EUR",
                               "images": [f"https://img.example.com/p/{k}.jpg" for k in range(4)],
                               "specs": {"Bluetooth": "5.3"}, "rating": 4.6, "review_count": 50}]
                 else:
-                    items = [{"title": f"Phone item {n} {host}", "url": f"https://www.{host}/dp/B0PHON{n:04d}",
+                    items = [{"title": f"Wireless Earbuds Pro {n} {host}", "url": f"https://www.{host}/dp/B0PHON{n:04d}",
                               "price": 30 + n, "currency": "EUR"} for n in range(2)]
                 await api.result(j["id"], api.DeviceResult(ok=True, final_url=j["url"], items=items), user=user)
             await asyncio.sleep(0.01)

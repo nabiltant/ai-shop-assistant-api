@@ -69,7 +69,8 @@ class Settings(BaseSettings):
 
     # Research tuning
     max_providers_per_search: int = 5
-    top_k_products: int = 5
+    # hard cap on the products one search returns (app/core/ranking.MAX_RESULTS caps it at 10)
+    top_k_products: int = 10
     discover_timeout_s: float = 8.0
     enrich_timeout_s: float = 10.0
     search_deadline_s: float = 15.0

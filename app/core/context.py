@@ -19,7 +19,7 @@ from app.db.postgrest import db, eq, in_
 
 log = logging.getLogger(__name__)
 
-MAX_RESULTS = 8
+MAX_RESULTS = 10  # a search never writes more than 10 result rows (app/core/ranking.MAX_RESULTS)
 _SPEC_LIMIT = 8
 _TITLE_CUT = re.compile(r"\s*(?:,|\s[-–—|/]\s|\s\(|\s\[|:\s)")
 

@@ -198,6 +198,10 @@ class ScheduleDraft(BaseModel):
 
 
 IntentKind = Literal["chat", "research", "schedule", "answer"]
+# How the results are selected: "specific" = the user named one concrete product (same product, many stores),
+# "broad" = a category / opinion question (a variety of distinct products). Default "broad" keeps older
+# intents (stored in searches.intent / research offers) working unchanged.
+QueryMode = Literal["specific", "broad"]
 FollowUpType = Literal["refine", "best", "compare", "cheapest", "top_rated", "fastest", "detail", "feature",
                        "price", "stock", "delivery", "track", "rated", "feedback"]
 
@@ -228,6 +232,7 @@ class Intent(BaseModel):
     exclude_brands: list[str] = Field(default_factory=list)
     country: str | None = None
     language: str | None = None  # user's language ("en", "fr", "ar", ...): answers are written in it
+    mode: QueryMode = "broad"  # additive: set by app/core/relevance.query_mode (see app/core/ranking)
     schedule: ScheduleDraft | None = None
     followup: FollowUp | None = Field(default=None, exclude=True)  # never stored with the intent
 

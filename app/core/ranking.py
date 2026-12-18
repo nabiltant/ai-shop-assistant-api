@@ -1,13 +1,36 @@
-"""Deterministic ranking. The LLM only explains it, so prices and scores can't be hallucinated."""
+"""Deterministic ranking. The LLM only explains it, so prices and scores can't be hallucinated.
 
+Relevance first: every candidate goes through `app/core/relevance.py` and is DROPPED when it doesn't really
+match what the user asked for (accessories, magazines, other models, other brands). What survives is scored
+with relevance as the dominant term, so a weakly matching product can never outrank a strongly matching one,
+and at most `MAX_RESULTS` (10) products are ever returned for a search.
+"""
+
+import logging
 import math
 import re
 from dataclasses import dataclass, field
 
-from app.core import fx
+from app.config import get_settings
+from app.core import fx, relevance
 from app.core.schemas import Intent
 
+log = logging.getLogger(__name__)
+
 W_PRICE, W_SPEC, W_RATING, W_DELIVERY, W_TRUST = 0.35, 0.25, 0.20, 0.10, 0.10
+
+# Hard cap on the products one search may return (also the upper bound of settings.top_k_products).
+MAX_RESULTS = 10
+# How much of the final score the quality part (price / specs / rating / delivery / trust) may contribute;
+# the rest is relevance. Relevance is multiplied in, so 0.5 relevance can never beat 1.0 relevance.
+QUALITY_SHARE = 0.65
+# Relevance band used for sorting: products are ordered by relevance in 0.1 steps first, score second.
+RELEVANCE_BAND = 0.1
+
+
+def result_cap() -> int:
+    """`settings.top_k_products`, never more than MAX_RESULTS (10) and never less than 1."""
+    return max(1, min(MAX_RESULTS, get_settings().top_k_products))
 
 # Trust rule shared by ranking, compare and "which is best": a product with no rating / reviews can only be
 # crowned over a solidly reviewed one (>= 4.0★ and >= 50 reviews) when it is much cheaper.
@@ -43,6 +66,8 @@ class Ranked:
     offer_count: int = 0
     store_ids: set = field(default_factory=set)
     parts: dict = field(default_factory=dict)
+    relevance: float = 1.0          # 0..1 match with the user's query (app/core/relevance.py)
+    relevance_reason: str = ""      # why it matched / what was missing (logged, useful in tests)
 
     @property
     def store_count(self) -> int:
@@ -117,18 +142,60 @@ def _rating_score(product: dict) -> float:
     return float(r) / 5 * 0.7 + confidence * 0.3
 
 
+def judge_products(products: list[dict], intent: Intent) -> dict[str, relevance.RelevanceVerdict]:
+    """Relevance verdict per product id (see app/core/relevance.judge)."""
+    mode = intent_mode(intent)
+    return {p["id"]: relevance.judge(p.get("title") or "", intent.query, mode=mode, brands=intent.brands,
+                                     must_have=intent.must_have, product_brand=p.get("brand"))
+            for p in products}
+
+
+def intent_mode(intent: Intent) -> str:
+    """'specific' | 'broad' for this intent (computed from the query when the intent doesn't carry it)."""
+    mode = getattr(intent, "mode", None)
+    if mode in ("specific", "broad"):
+        return mode
+    return relevance.query_mode(intent.query, intent.brands)
+
+
+def _dedupe(rows: list[Ranked]) -> list[Ranked]:
+    """One card per real product: the same listing repeated (by title signature) collapses to the best one."""
+    def key(r: Ranked) -> str:
+        sig = relevance.title_signature(r.product.get("title") or "", r.product.get("brand"),
+                                        r.product.get("model"))
+        return sig if sig.strip(":t ") else f"id:{r.product['id']}"  # nothing to compare: keep the product
+
+    seen: dict[str, Ranked] = {}
+    for r in rows:
+        keep = seen.get(key(r))
+        if keep is None or (r.relevance, r.offer_count, r.score) > (keep.relevance, keep.offer_count, keep.score):
+            seen[key(r)] = r
+    return [r for r in rows if seen.get(key(r)) is r]
+
+
 def rank(products: list[dict], offers_by_product: dict[str, list[dict]], providers: dict[str, dict],
          intent: Intent, currency: str | None = None) -> list[Ranked]:
-    """`currency` = the user's currency: the texts (reason) are written in it; prices are compared in EUR."""
+    """Relevance gate + deterministic score, capped at `result_cap()` (<= 10) products.
+
+    `currency` = the user's currency: the texts (reason) are written in it; prices are compared in EUR.
+    """
     rows: list[Ranked] = []
     if intent.exclude_brands:  # "other brands" / "not Sony" (keep everything if nothing else is left)
         excluded = {b.lower() for b in intent.exclude_brands}
         kept = [p for p in products if not _is_excluded(p, excluded)]
         products = kept or products
+
+    # Relevance gate: junk never reaches the ranking (nothing is padded back in - a short, honest list is better)
+    verdicts = judge_products(products, intent)
     for p in products:
+        v = verdicts[p["id"]]
+        if not v.ok:
+            log.debug("relevance: dropped %r (%.2f, %s)", (p.get("title") or "")[:80], v.score, v.reason)
+            continue
         offers = offers_by_product.get(p["id"], [])
         rows.append(Ranked(product=p, best_offer=best_offer(offers), score=0, offer_count=len(offers),
-                           store_ids={o.get("provider_id") for o in offers}))
+                           store_ids={o.get("provider_id") for o in offers},
+                           relevance=v.score, relevance_reason=v.reason))
     if not rows:
         return []
 
@@ -150,12 +217,20 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
         prio = providers.get(r.best_offer["provider_id"], {}).get("priority", 100) if r.best_offer else 100
         trust_s = max(0.3, min(1.0, 1 - (prio - 5) / 100))
         r.parts = {"price": price_s, "spec": _spec_fit(r.product, intent), "rating": _rating_score(r.product),
-                   "delivery": delivery_s, "trust": trust_s}
-        r.score = round(100 * (W_PRICE * price_s + W_SPEC * r.parts["spec"] + W_RATING * r.parts["rating"]
-                               + W_DELIVERY * delivery_s + W_TRUST * trust_s), 2)
+                   "delivery": delivery_s, "trust": trust_s, "relevance": r.relevance}
+        quality = (W_PRICE * price_s + W_SPEC * r.parts["spec"] + W_RATING * r.parts["rating"]
+                   + W_DELIVERY * delivery_s + W_TRUST * trust_s)
+        # Relevance is multiplied in: it is the dominant term, so the scores actually separate good from bad
+        # (a 0.6-relevance product tops out at ~60 where a perfect match sits at ~95).
+        r.score = round(100 * r.relevance * ((1 - QUALITY_SHARE) + QUALITY_SHARE * quality), 2)
 
-    rows.sort(key=lambda x: x.score, reverse=True)
+    rows = _dedupe(rows)
+    # Relevance band first, score second: a weak match can never outrank a strong one. In 'specific' mode the
+    # product offered by the most stores comes first, so the user compares the SAME product's prices.
+    specific = intent_mode(intent) == "specific"
+    rows.sort(key=lambda x: (_band(x.relevance), x.store_count if specific else 0, x.score), reverse=True)
     _trust_top(rows)
+    rows = rows[: result_cap()]
     for i, r in enumerate(rows, start=1):
         r.rank = i
     _assign_badges(rows)
@@ -164,12 +239,20 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
     return rows
 
 
+def _band(rel: float) -> float:
+    """Relevance rounded down to RELEVANCE_BAND steps (the primary sort key)."""
+    return int(max(0.0, min(1.0, rel)) / RELEVANCE_BAND) * RELEVANCE_BAND
+
+
 def _trust_top(rows: list[Ranked]) -> None:
-    """An unrated product never takes best_overall from a solidly reviewed one (moved in place)."""
+    """An unrated product never takes best_overall from a solidly reviewed one of the SAME relevance band
+    (relevance always wins: a better-matching product is never pushed down by reviews)."""
     top = rows[0]
     if not is_unrated(top.product.get("rating"), top.product.get("review_count")):
         return
     for i, r in enumerate(rows[1:], start=1):
+        if _band(r.relevance) < _band(top.relevance):
+            return
         if is_solid(r.product.get("rating"), r.product.get("review_count")):
             rows.insert(0, rows.pop(i))
             return

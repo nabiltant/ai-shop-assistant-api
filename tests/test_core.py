@@ -183,7 +183,8 @@ def test_ranking_badges_and_budget():
 def test_answer_is_white_label():
     from app.core import writer
 
-    products = [{"id": "a", "title": "Sony WH-1000XM5", "rating": 4.7, "review_count": 900, "specs": {}}]
+    products = [{"id": "a", "title": "Sony WH-1000XM5 Wireless Headphones", "rating": 4.7, "review_count": 900,
+                 "specs": {}}]
     offers = {"a": [
         {"id": "o1", "provider_id": "amazon_de", "price": 279, "currency": "EUR", "shipping_cost": 0},
         {"id": "o2", "provider_id": "mediamarkt_de", "price": 299, "currency": "EUR"},
