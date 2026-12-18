@@ -5,12 +5,20 @@ Contract with the app: `docs/smart-browsing.md` in the Expo repo; DB: `device_fe
 
   - `device_available(profile)`: feature on for the user and a heartbeat within `device_fetch_online_s`.
   - `build_job(provider, profile, kind, query=/url=)`: the page localized for the user (marketplace domain,
-    language, currency) + locale cookies + the extractor id inside `app/device/extractor.js`. None when the
-    store has no device support or isn't meant for the user's country (Walmart / Best Buy: US only, ...).
+    language, currency) + locale cookies + request headers (`Accept-Language`) + the extractor id inside
+    `app/device/extractor.js`. None when the store has no device support or isn't meant for the user's country
+    (Walmart / Best Buy: US only, ...).
   - `plan_search(...)`: which stores a search uses when the phone is online (server-blocked stores become usable)
     and one job per store page (stores that resolve to the same marketplace page are loaded once).
   - `validate_result(job, body)`: everything the phone posts is checked (host of the store family, https images,
     sane prices, <= 60 items, html fallback parsed server-side) before it touches the shared catalog.
+    Currency is never guessed: an item keeps a price only when the page itself said which currency it is
+    (`currency_source` page / meta / symbol); otherwise the price is dropped and `currency_source` is `unknown`.
+    `page_currency` is what the store really served - a store that ignores the requested currency is reported
+    (`/v1/device/test` shows "requested MAD, got EUR"), never overridden.
+  - `retry_values(job, values, ttl_s)`: a job the app could not finish (`interrupted`: backgrounded mid-load) or
+    that timed out goes back to `queued` with a fresh `expires_at` (up to `device_fetch_max_attempts` claims),
+    instead of failing right away; after that the search falls back to the server executors.
   - results travel from the API process (POST /v1/device/jobs/{id}/result) to the worker (the search run) through
     Redis when REDIS_URL is set, else in memory (inline mode: API and searches share one process). The worker
     notices finished jobs by polling `device_fetch_jobs` (`JobWaiter`, one query per search every 0.5 s).
@@ -221,8 +229,36 @@ STEAM_CURRENCY = {"US": "USD", "GB": "GBP", "CA": "CAD", "AU": "AUD", "IN": "INR
                   "AE": "AED", "SA": "SAR", "BR": "BRL", "MX": "MXN", "CH": "CHF", "NO": "NOK", "KR": "KRW"}
 
 
+# AliExpress site codes per country (the `site` part of aep_usuc_f). Countries without their own AliExpress site
+# (Morocco, Algeria, Tunisia, ...) use the global site with `region=<CC>` + `b_locale` + `c_tp` - claiming
+# `site=fra` for a Moroccan shopper is what makes AliExpress serve French prices instead of local ones.
+ALI_SITE_BY_COUNTRY = {"FR": "fra", "ES": "esp", "IT": "ita", "DE": "deu", "AT": "deu", "NL": "nld", "PL": "pol",
+                       "BR": "bra", "RU": "rus", "US": "usa", "IL": "isr", "TR": "tur", "JP": "jpn", "KR": "kor"}
+# Amazon's "deliver to" country cookie (value `"<token>:<CC>"`); the token is opaque, only the country matters.
+AMAZON_CDN_COOKIE = "sp-cdn"
+# Google Shopping only serves some countries' own currency; for these it answers in EUR / USD whatever we ask
+# (confirmed for MA: requested MAD -> page EUR). Their store stays usable (fx converts), but goes last.
+GOOGLE_FOREIGN_CURRENCY = {"MA", "DZ", "TN", "EG", "SN", "CI", "NG", "KE", "GH", "LB", "JO"}
+
+
 def _cookie(name: str, value: str, domain: str) -> dict:
     return {"name": name, "value": value, "domain": domain, "path": "/"}
+
+
+def accept_language(lang: str | None, country: str | None) -> str:
+    """A real local shopper's `Accept-Language`: the user's language for their country first, then the country's
+    other common language, then English ("fr-FR,fr;q=0.9,ar;q=0.8,en;q=0.7" for Morocco)."""
+    la = (lang or "en").lower()[:2]
+    cu = cc(country)
+    tags = [LOCALE_TAG.get(la, f"{la}_{cu or la.upper()}").replace("_", "-"), la]
+    second = COUNTRY_LANG.get(cu)
+    for extra in ([second] if second and second != la else []) + (["ar"] if cu in ("MA", "DZ", "TN") else []):
+        if extra and extra not in tags:
+            tags.append(extra)
+    if "en" not in tags:
+        tags.append("en")
+    qs = (1.0, 0.9, 0.8, 0.7, 0.6)
+    return ",".join(t if i == 0 else f"{t};q={qs[min(i, len(qs) - 1)]:.1f}" for i, t in enumerate(tags[:5]))
 
 
 def _amazon_lang(host: str, lang: str) -> str:
@@ -230,11 +266,37 @@ def _amazon_lang(host: str, lang: str) -> str:
     return next((t for t in tags if t.startswith(lang + "_")), tags[0])
 
 
+def _amazon_cookies(host: str, tag: str, cur: str, country: str | None) -> list[dict]:
+    """Display language (`lc-<site>`), display currency (`i18n-prefs`, Amazon Currency Converter) and the
+    "deliver to" country (`sp-cdn`, so prices / stock / delivery are the ones a local shopper sees)."""
+    cookies = [_cookie("i18n-prefs", cur, "." + host)]
+    if host in AMAZON_LANG_COOKIE:
+        cookies.append(_cookie(AMAZON_LANG_COOKIE[host], tag, "." + host))
+    if country:
+        cookies.append(_cookie(AMAZON_CDN_COOKIE, f'"L5Z9:{cc(country)}"', "." + host))
+    return cookies
+
+
+def _ali_cookies(tag: str, lang: str, cur: str, country: str | None) -> list[dict]:
+    c = cc(country)
+    site = ALI_SITE_BY_COUNTRY.get(c) or ("glo" if c else ALI_SITE.get(lang, "glo"))
+    region = c or "US"
+    return [_cookie("aep_usuc_f", f"site={site}&c_tp={cur}&region={region}&b_locale={tag}", ".aliexpress.com"),
+            _cookie("intl_locale", tag, ".aliexpress.com"),
+            _cookie("aep_common_f", f"site={site}&region={region}&b_locale={tag}", ".aliexpress.com")]
+
+
 def _job(provider: dict, kind: str, url: str, host: str, extractor: str, country: str | None, currency: str | None,
          language: str | None, cookies: list[dict] | None = None) -> dict:
-    return {"provider_id": provider.get("id"), "kind": kind, "url": url, "allowed_host": host,
-            "extractor": extractor, "country": country, "currency": currency, "language": language,
-            "cookies": cookies or []}
+    """One device_fetch_jobs row. `headers` / `user_agent` are optional columns (migration
+    20261218000100_device_fetch_resident.sql): `create_jobs` drops them when the DB doesn't have them yet."""
+    job = {"provider_id": provider.get("id"), "kind": kind, "url": url, "allowed_host": host,
+           "extractor": extractor, "country": country, "currency": currency, "language": language,
+           "cookies": cookies or [], "headers": {"Accept-Language": accept_language(language, country)}}
+    ua = (get_settings().device_fetch_user_agent or "").strip()
+    if ua:  # empty by default: the app's own WebView UA is a real phone UA, a wrong one changes the page layout
+        job["user_agent"] = ua
+    return job
 
 
 def build_job(provider: dict, profile: dict, kind: str = "search", *, query: str | None = None,
@@ -258,30 +320,26 @@ def build_job(provider: dict, profile: dict, kind: str = "search", *, query: str
     if fam == "amazon":
         host = amazon_domain(country)
         tag = _amazon_lang(host, lang)
-        cookies = [_cookie("i18n-prefs", cur, "." + host)]
-        if host in AMAZON_LANG_COOKIE:
-            cookies.append(_cookie(AMAZON_LANG_COOKIE[host], tag, "." + host))
         return _job(provider, kind, f"https://www.{host}/s?k={quote_plus(q)}&language={tag}", host, ext, country,
-                    cur, tag[:2], cookies)
+                    cur, tag[:2], _amazon_cookies(host, tag, cur, country))
     if fam == "aliexpress":
         tag = ALI_LOCALE.get(lang, "en_US")
-        site = ALI_SITE.get(lang, "glo")
-        region = country or "US"
         slug = re.sub(r"[^\w]+", "-", q.lower(), flags=re.UNICODE).strip("-") or "search"
-        cookies = [_cookie("aep_usuc_f", f"site={site}&c_tp={cur}&region={region}&b_locale={tag}", ".aliexpress.com"),
-                   _cookie("intl_locale", tag, ".aliexpress.com")]
         return _job(provider, kind, f"https://www.aliexpress.com/w/wholesale-{quote(slug)}.html?SearchText="
-                    f"{quote_plus(q)}", "aliexpress.com", ext, country, cur, tag[:2], cookies)
+                    f"{quote_plus(q)}", "aliexpress.com", ext, country, cur, tag[:2],
+                    _ali_cookies(tag, lang, cur, country))
     if fam == "ebay":
         host = EBAY_SITE.get(country or "", "ebay.com")
         site_lang, site_cur = EBAY_LOCALE.get(host, ("en", "USD"))
         return _job(provider, kind, f"https://www.{host}/sch/i.html?_nkw={quote_plus(q)}", host, ext, country,
                     site_cur, site_lang)
     if fam == "google":
-        gl = (country or "US").lower()
-        exp_cur = country_currency(country) or cur
-        return _job(provider, kind, f"https://www.google.com/search?tbm=shop&q={quote_plus(q)}&hl={lang}&gl={gl}",
-                    "google.com", ext, country, exp_cur, lang)
+        c = cc(country) or "US"
+        # gl + hl + cr: country of the results, interface language, country restriction. Google still prices in
+        # EUR / USD for the countries in GOOGLE_FOREIGN_CURRENCY (the page currency is reported as it is).
+        exp_cur = "EUR" if c in GOOGLE_FOREIGN_CURRENCY else (country_currency(country) or cur)
+        return _job(provider, kind, f"https://www.google.com/search?tbm=shop&q={quote_plus(q)}&hl={lang}"
+                    f"&gl={c.lower()}&cr=country{c}", "google.com", ext, country, exp_cur, lang)
     if fam == "walmart":
         if country != "US":
             return None
@@ -341,20 +399,15 @@ def _product_job(fam: str, provider: dict, profile: dict, url: str | None) -> di
             return None
         host = amazon_domain(country)
         tag = _amazon_lang(host, lang)
-        cookies = [_cookie("i18n-prefs", cur, "." + host)]
-        if host in AMAZON_LANG_COOKIE:
-            cookies.append(_cookie(AMAZON_LANG_COOKIE[host], tag, "." + host))
         return _job(provider, "product", f"https://www.{host}/dp/{m.group(1).upper()}?language={tag}", host, ext,
-                    country, cur, tag[:2], cookies)
+                    country, cur, tag[:2], _amazon_cookies(host, tag, cur, country))
     if fam == "aliexpress":
         m = _ALI_ID.search(u.path)
         if not m:
             return None
         tag = ALI_LOCALE.get(lang, "en_US")
-        cookies = [_cookie("aep_usuc_f", f"site={ALI_SITE.get(lang, 'glo')}&c_tp={cur}&region={country or 'US'}"
-                           f"&b_locale={tag}", ".aliexpress.com"), _cookie("intl_locale", tag, ".aliexpress.com")]
         return _job(provider, "product", f"https://www.aliexpress.com/item/{m.group(1)}.html", "aliexpress.com",
-                    ext, country, cur, tag[:2], cookies)
+                    ext, country, cur, tag[:2], _ali_cookies(tag, lang, cur, country))
     host = u.hostname.lower().removeprefix("www.")
     if fam == "ebay":
         lang_, cur_ = EBAY_LOCALE.get(host, (lang, cur))
@@ -372,6 +425,9 @@ def plan_search(providers: list[dict], profile: dict, currency: str, limit: int,
     pool = [{**p, "setup_status": None} if supported(p) and server_blocked(p) else p for p in providers]
     by_id = {p["id"]: p for p in providers}
     chosen = [by_id[p["id"]] for p in pick_providers(pool, profile.get("country"), currency, limit)]
+    # stores that can't serve this country's currency go last (Google Shopping answers a Moroccan shopper in EUR)
+    low = {"google_shopping"} if cc(profile.get("country")) in GOOGLE_FOREIGN_CURRENCY else set()
+    chosen.sort(key=lambda p: p["id"] in low)
     jobs: dict[str, dict] = {}
     seen: set[str] = set()
     out: list[dict] = []
@@ -388,18 +444,94 @@ def plan_search(providers: list[dict], profile: dict, currency: str, limit: int,
     return out, jobs
 
 
+# Columns added by 20261218000100_device_fetch_resident.sql. Until that migration is applied the API still works:
+# the first insert / update that PostgREST rejects drops them and they are not sent again.
+OPTIONAL_COLUMNS = ("headers", "user_agent", "page_currency_source")
+_no_optional = False
+
+
+def _strip_optional(row: dict) -> dict:
+    return {k: v for k, v in row.items() if k not in OPTIONAL_COLUMNS}
+
+
+def _missing_column(e: Exception) -> bool:
+    msg = str(e)
+    return any(c in msg for c in OPTIONAL_COLUMNS) and ("column" in msg.lower() or "PGRST204" in msg)
+
+
 async def create_jobs(user_id: str, search_id: str | None, jobs: list[dict], ttl_s: float) -> list[dict]:
+    global _no_optional
     if not jobs:
         return []
     exp = (datetime.now(UTC) + timedelta(seconds=ttl_s)).isoformat()
     rows = [{**j, "user_id": user_id, "search_id": search_id, "status": "queued", "expires_at": exp} for j in jobs]
-    return await db.insert("device_fetch_jobs", rows)
+    if _no_optional:
+        rows = [_strip_optional(r) for r in rows]
+    try:
+        return await db.insert("device_fetch_jobs", rows)
+    except Exception as e:  # noqa: BLE001 - an older DB (no `headers` / `user_agent` column) must still work
+        if _no_optional or not _missing_column(e):
+            raise
+        log.warning("device_fetch_jobs: optional columns missing (%s); continuing without them", type(e).__name__)
+        _no_optional = True
+        return await db.insert("device_fetch_jobs", [_strip_optional(r) for r in rows])
+
+
+async def update_job(job_id: str, values: dict, filters: dict, *, returning: bool = True) -> list[dict]:
+    """device_fetch_jobs update that tolerates the optional columns not existing yet."""
+    global _no_optional
+    vals = _strip_optional(values) if _no_optional else values
+    try:
+        return await db.update("device_fetch_jobs", vals, filters, returning=returning) or []
+    except Exception as e:  # noqa: BLE001
+        if _no_optional or not _missing_column(e):
+            raise
+        _no_optional = True
+        return await db.update("device_fetch_jobs", _strip_optional(values), filters, returning=returning) or []
 
 
 async def expire(job_ids: list[str]) -> None:
     if job_ids:
         await db.update("device_fetch_jobs", {"status": "expired", "finished_at": repo.now_iso()},
                         {"id": in_(job_ids), "status": in_(["queued", "claimed"])})
+
+
+def retryable(error: str | None) -> bool:
+    """The phone could not finish the page through no fault of the store: the app was backgrounded / killed
+    mid-load, the WebView was torn down, or the load timed out. Worth one more try on the same phone."""
+    e = (error or "").lower()
+    return any(k in e for k in ("interrupt", "timeout", "timed out", "background", "inactive", "cancel", "aborted",
+                                "webview", "network"))
+
+
+def retry_values(job: dict, values: dict, ttl_s: float, max_attempts: int) -> dict | None:
+    """Job values that put a failed/interrupted job back in the queue (fresh `expires_at`), or None when it must
+    stay failed (blocked / real error, too many attempts, or the result was fine)."""
+    if values.get("status") != "failed" or job.get("kind") == "test":
+        return None
+    if int(job.get("attempts") or 0) >= max(1, max_attempts) or not retryable(values.get("error")):
+        return None
+    return {**values, "status": "queued", "finished_at": None, "claimed_at": None,
+            "expires_at": (datetime.now(UTC) + timedelta(seconds=ttl_s)).isoformat()}
+
+
+async def requeue(job_ids: list[str], ttl_s: float, max_attempts: int) -> list[str]:
+    """Jobs the phone never finished (still queued / claimed at the deadline): back to `queued` with a fresh
+    expiry while they have attempts left, the rest `expired`. Returns the ids that were re-queued."""
+    if not job_ids:
+        return []
+    rows = await db.select("device_fetch_jobs", columns="id,attempts,status,kind",
+                           filters={"id": in_(sorted(job_ids))})
+    # only jobs the phone really took (claimed) and never answered: a job still `queued` means no phone at all
+    again = [r["id"] for r in rows if r.get("status") == "claimed" and r.get("kind") != "test"
+             and int(r.get("attempts") or 0) < max(1, max_attempts)]
+    if again:
+        await db.update("device_fetch_jobs", {
+            "status": "queued", "claimed_at": None, "finished_at": None, "error": "interrupted: re-queued",
+            "expires_at": (datetime.now(UTC) + timedelta(seconds=ttl_s)).isoformat(),
+        }, {"id": in_(sorted(again))})
+    await expire([i for i in job_ids if i not in set(again)])
+    return again
 
 
 class JobWaiter:
@@ -431,7 +563,10 @@ class JobWaiter:
                 await asyncio.sleep(min(self.poll_s, max(0.0, deadline - time.monotonic())))
             if pending:
                 try:
-                    await expire(sorted(pending))
+                    s = get_settings()
+                    again = await requeue(sorted(pending), s.device_fetch_job_ttl_s, s.device_fetch_max_attempts)
+                    if again:
+                        log.info("device jobs re-queued after timeout: %s", ", ".join(again))
                 except Exception:  # noqa: BLE001
                     log.exception("expiring device jobs failed")
         finally:
@@ -543,7 +678,24 @@ def _str(v: Any, n: int) -> str | None:
     return s[:n] if s else None
 
 
-def clean_item(raw: Any, *, base: str, allowed_host: str, page_currency: str | None) -> dict | None:
+CURRENCY_SOURCES = ("page", "meta", "symbol", "unknown")
+
+
+def _currency_of(raw: dict, page_currency: str | None, page_source: str | None) -> tuple[str | None, str]:
+    """(currency, currency_source) for one item. NEVER the user's / requested currency: only what the page said.
+    No page signal at all -> (None, 'unknown') and the caller drops the price."""
+    src = str(raw.get("currency_source") or "").strip().lower()
+    cur = parse_currency(raw.get("currency"))
+    if cur and re.fullmatch(r"[A-Z]{3}", cur):
+        return cur, src if src in CURRENCY_SOURCES and src != "unknown" else "page"
+    if page_currency and re.fullmatch(r"[A-Z]{3}", page_currency):
+        # the page's own currency (the extractor only reports it from page signals / the items' own codes)
+        return page_currency, page_source if page_source in CURRENCY_SOURCES and page_source != "unknown" else "page"
+    return None, "unknown"
+
+
+def clean_item(raw: Any, *, base: str, allowed_host: str, page_currency: str | None,
+               page_currency_source: str | None = None) -> dict | None:
     """One item from the phone -> a DiscoverItem-compatible dict, or None when it must be dropped."""
     if not isinstance(raw, dict):
         return None
@@ -553,9 +705,7 @@ def clean_item(raw: Any, *, base: str, allowed_host: str, page_currency: str | N
     url = _abs(raw.get("url"), base)
     if not url or not host_matches(_host(url), allowed_host):
         return None
-    currency = parse_currency(raw.get("currency")) or page_currency
-    if currency and not re.fullmatch(r"[A-Z]{3}", currency):
-        currency = page_currency
+    currency, currency_source = _currency_of(raw, page_currency, page_currency_source)
     price = _num(raw.get("price"))
     if raw.get("price") not in (None, "") and price is None:
         return None
@@ -564,6 +714,11 @@ def clean_item(raw: Any, *, base: str, allowed_host: str, page_currency: str | N
     original = _num(raw.get("original_price"))
     if original is not None and (not _sane_price(original, currency) or price is None or original <= price):
         original = None
+    if price is not None and currency is None:
+        # an amount without a currency is worse than no amount: it would be compared / shown as the user's own
+        # currency. Keep the listing (title, photos, link) and let the server / a product job price it.
+        log.info("device item without a page currency: price dropped (%s)", url[:120])
+        price = original = None
     images = _https_images(raw.get("image"), raw.get("images"))
     rating = parse_rating(raw.get("rating"))
     count = parse_count(raw.get("review_count"))
@@ -576,7 +731,8 @@ def clean_item(raw: Any, *, base: str, allowed_host: str, page_currency: str | N
                 specs[ks] = vs
     gtin = _str(raw.get("gtin"), 20)
     return {
-        "title": title, "url": url, "price": price, "currency": currency, "original_price": original,
+        "title": title, "url": url, "price": price, "currency": currency,
+        "currency_source": currency_source, "original_price": original,
         "image": images[0] if images else None, "images": images, "rating": rating,
         "review_count": count if count is not None and count >= 0 else None, "in_stock": in_stock,
         "delivery_eta": _str(raw.get("delivery_eta"), 120), "brand": _str(raw.get("brand"), 120),
@@ -595,6 +751,8 @@ def validate_result(job: dict, body: dict, *, max_items: int = 60) -> tuple[dict
     page_currency = parse_currency(body.get("page_currency"))
     if page_currency and not re.fullmatch(r"[A-Z]{3}", page_currency):
         page_currency = None
+    page_source = str(body.get("page_currency_source") or "").strip().lower()
+    page_source = page_source if page_source in CURRENCY_SOURCES else ""
     base = final_url or job["url"]
     raw_items = body.get("items") if isinstance(body.get("items"), list) else []
     html = body.get("html") if isinstance(body.get("html"), str) else None
@@ -604,15 +762,23 @@ def validate_result(job: dict, body: dict, *, max_items: int = 60) -> tuple[dict
     seen: set[str] = set()
     if ok and not blocked:
         for raw in raw_items[: max_items * 2]:
-            it = clean_item(raw, base=base, allowed_host=job["allowed_host"], page_currency=page_currency)
+            it = clean_item(raw, base=base, allowed_host=job["allowed_host"], page_currency=page_currency,
+                            page_currency_source=page_source or None)
             if it and it["url"] not in seen:
                 seen.add(it["url"])
                 items.append(it)
             if len(items) >= max_items:
                 break
-    if not page_currency and items:  # majority of the item currencies
+    if not page_currency and items:  # majority of the item currencies (search AND product jobs)
         curs = [i["currency"] for i in items if i["currency"]]
-        page_currency = max(set(curs), key=curs.count) if curs else None
+        if curs:
+            page_currency = max(set(curs), key=curs.count)
+            ranked = {"page": 3, "meta": 2, "symbol": 1}
+            srcs = [i["currency_source"] for i in items if i["currency"] == page_currency]
+            page_source = max(srcs, key=lambda s: ranked.get(s, 0)) if srcs else "unknown"
+            for it in items:  # items the page priced in a currency nobody could read keep price=None
+                if not it["currency"]:
+                    it["currency"], it["currency_source"] = page_currency, page_source
 
     def _int(v: Any, hi: int) -> int | None:
         return max(0, min(int(v), hi)) if isinstance(v, int | float) and not isinstance(v, bool) else None
@@ -622,7 +788,8 @@ def validate_result(job: dict, body: dict, *, max_items: int = 60) -> tuple[dict
     lang = _str(body.get("page_language"), 16)
     values = {
         "status": status, "error": error, "page_language": lang.lower() if lang else None,
-        "page_currency": page_currency, "item_count": len(items),
+        "page_currency": page_currency, "page_currency_source": (page_source or None) if page_currency else None,
+        "item_count": len(items),
         "bytes": _int(body.get("bytes"), 2_000_000_000), "duration_ms": _int(body.get("duration_ms"), 3_600_000),
         "finished_at": repo.now_iso(),
     }

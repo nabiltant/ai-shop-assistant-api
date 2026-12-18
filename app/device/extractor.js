@@ -3,7 +3,16 @@
  * Injected by the app into the invisible WebView after the store page loaded:
  *   const result = await window.__SA_EXTRACT(job.extractor, job);
  * Returns the Result the app posts to POST /v1/device/jobs/{id}/result:
- *   {ok, final_url, blocked, items: [...], page_language, page_currency, duration_ms, bytes, error, html}
+ *   {ok, final_url, blocked, items: [...], page_language, page_currency, page_currency_source,
+ *    requested_currency, duration_ms, bytes, error, html}
+ *
+ * Currency is NEVER guessed: every item carries `currency_source`
+ *   'page'    - a currency code from the page's own data (embedded state JSON, price objects)
+ *   'meta'    - JSON-LD `priceCurrency` / `og:price:currency` / `product:price:currency`
+ *   'symbol'  - the code or symbol inside the rendered price text ("MAD 45,90", "45,90 Dhs", "US $12.34")
+ *   'unknown' - nothing on the page said which currency it is -> `currency: null` (the API then drops the price)
+ * `page_currency` is what the store REALLY served, even when the job asked for another currency
+ * (`requested_currency`): a mismatch is reported, never overridden.
  * Pure DOM, ES2017, no dependencies. Never throws (every extractor is wrapped); waits up to ~8 s for products to
  * render. Never interacts with captchas / bot checks: they are reported as `blocked: true`.
  */
@@ -178,6 +187,54 @@
     return l ? l.replace('_', '-').split('-')[0].slice(0, 8) : null;
   }
 
+  // What currency the page REALLY shows. Only page-owned signals: never the currency the job asked for.
+  // Returns {currency, source} ('meta' | 'page' | 'symbol') or null when the page says nothing.
+  function stateObjects() {
+    var out = aliStates();
+    var nd = scriptJSON('__NEXT_DATA__');
+    if (nd) out.push(nd);
+    try { if (root.__PRELOADED_STATE__) out.push(root.__PRELOADED_STATE__); } catch (e) { /* */ }
+    return out;
+  }
+
+  function isoCode(v) {
+    if (typeof v !== 'string') return null;
+    var c = clean(v).toUpperCase();
+    return /^[A-Z]{3}$/.test(c) && ISO.indexOf(c) >= 0 ? c : null;
+  }
+
+  function pageCurrency() {
+    try {
+      var m = isoCode(meta(['product:price:currency', 'og:price:currency', 'priceCurrency']));
+      if (m) return { currency: m, source: 'meta' };
+      var ld = [];
+      ldNodes().forEach(function (j) {
+        deepFind(j, function (n) { return !!isoCode(n.priceCurrency); }, ld);
+      });
+      for (var i = 0; i < ld.length; i++) {
+        var c = isoCode(ld[i].priceCurrency);
+        if (c) return { currency: c, source: 'meta' };
+      }
+      var counts = {}, best = null;
+      stateObjects().forEach(function (o) {
+        var hits = [];
+        deepFind(o, function (n) {
+          return !!(isoCode(n.currencyCode) || isoCode(n.currency) || isoCode(n.currencyUnit));
+        }, hits);
+        hits.forEach(function (n) {
+          var cc = isoCode(n.currencyCode) || isoCode(n.currency) || isoCode(n.currencyUnit);
+          counts[cc] = (counts[cc] || 0) + 1;
+          if (!best || counts[cc] > counts[best]) best = cc;
+        });
+      });
+      if (best) return { currency: best, source: 'page' };
+      var sym = txt(q('.a-price-symbol')) || (q('#twister-plus-price-data-price-unit') || {}).value || '';
+      var sc = sym ? detectCurrency(sym) : null;
+      if (sc) return { currency: sc, source: 'symbol' };
+    } catch (e) { /* a page without any currency signal stays honest: null */ }
+    return null;
+  }
+
   function bytesLoaded() {
     try {
       var total = 0;
@@ -216,9 +273,19 @@
     if (typeof rc === 'string') rc = parseCount(rc);
     var price = typeof p.value === 'number' && p.value > 0 ? p.value : null;
     var orig = typeof op.value === 'number' && price && op.value > price ? op.value : null;
+    // never guess: an explicit code from the page's data beats the symbol in the price text, and when neither
+    // says anything the currency stays null (currency_source 'unknown')
+    var cur = null, curSrc = 'unknown';
+    if (typeof o.currency === 'string' && /^[A-Za-z]{3}$/.test(o.currency.trim())) {
+      cur = o.currency.trim().toUpperCase();
+      curSrc = o.currency_source || 'page';
+    } else if (p.currency) {
+      cur = p.currency;
+      curSrc = 'symbol';
+    }
     return {
       title: clean(o.title).slice(0, 300), url: abs(o.url), price: price,
-      currency: o.currency || p.currency || null, original_price: orig,
+      currency: cur, currency_source: curSrc, original_price: orig,
       image: images[0] || null, images: images.slice(0, 12), rating: rating == null ? null : rating,
       review_count: typeof rc === 'number' && isFinite(rc) ? rc : null,
       in_stock: typeof o.in_stock === 'boolean' ? o.in_stock : null, delivery_eta: o.delivery_eta ? clean(o.delivery_eta).slice(0, 120) : '',
@@ -268,7 +335,8 @@
     var avail = String(off.availability || '').toLowerCase();
     return item({
       title: n.name, url: n.url || off.url || location.href, price: parseNumber(off.price),
-      currency: off.priceCurrency || null, images: imgs, rating: ar.ratingValue != null ? parseFloat(ar.ratingValue) : null,
+      currency: off.priceCurrency || null, currency_source: off.priceCurrency ? 'meta' : 'unknown',
+      images: imgs, rating: ar.ratingValue != null ? parseFloat(ar.ratingValue) : null,
       review_count: ar.reviewCount || ar.ratingCount || null, brand: n.brand && (n.brand.name || n.brand),
       model: n.model || n.mpn, gtin: n.gtin13 || n.gtin12 || n.gtin || n.gtin14, description: n.description,
       in_stock: avail ? avail.indexOf('instock') >= 0 : null
@@ -304,7 +372,7 @@
     return [item({
       title: title, url: (link && link.getAttribute('href')) || meta(['og:url']) || location.href,
       price: parseNumber(meta(['product:price:amount', 'og:price:amount', 'price'])),
-      currency: meta(['product:price:currency', 'og:price:currency', 'priceCurrency']),
+      currency: meta(['product:price:currency', 'og:price:currency', 'priceCurrency']), currency_source: 'meta',
       images: [meta(['og:image', 'og:image:secure_url', 'twitter:image'])], description: meta(['og:description'])
     })];
   }
@@ -456,9 +524,13 @@
       specs.Brand || specs.Marque || specs.Marke || specs.Marca || null;
     var canonical = q('link[rel="canonical"]');
     var asin = (location.pathname.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})/i) || [])[1];
+    // the price text usually carries the symbol / code; when it doesn't, the page's own signals decide
+    var amzCur = (priceText ? detectCurrency(priceText) : null) ? null : (pageCurrency() || {});
     return [item({
       title: txt(q('#productTitle')) || txt(q('#title')), url: asin ? location.origin + '/dp/' + asin.toUpperCase() : (canonical && canonical.getAttribute('href')) || location.href,
       priceText: priceText, originalText: origEl ? txt(origEl) : null, images: amazonImages(),
+      currency: amzCur ? (amzCur.currency || null) : null,
+      currency_source: amzCur ? (amzCur.source || 'unknown') : null,
       rating: (q('#acrPopover') && q('#acrPopover').getAttribute('title')) || firstText(document, ['[data-hook="rating-out-of-text"]', '#acrPopover .a-icon-alt']) || null,
       review_count: firstText(document, ['#acrCustomerReviewText']) || null, in_stock: inStock,
       delivery_eta: firstText(document, ['#mir-layout-DELIVERY_BLOCK-slot-PRIMARY_DELIVERY_MESSAGE_LARGE', '#deliveryBlockMessage .a-text-bold', '#deliveryBlockMessage']),
@@ -483,8 +555,22 @@
     return out;
   }
   function aliItemUrl(id) { return 'https://' + location.hostname + '/item/' + id + '.html'; }
+
+  // AliExpress serves whatever `aep_usuc_f` it accepted - which is not always what we asked for. Read the real
+  // currency from the page: runParams / __INIT_DATA__ price objects, og:price:currency, JSON-LD, else the symbol
+  // or code inside the rendered price ("MAD 45,90", "45,90 Dhs", "DH 45,90", "US $12.34", "€12,34").
+  function aliCurrency() {
+    var sig = pageCurrency();
+    if (sig) return sig;
+    var t = firstText(document, ['[class*="price--currentPriceText"]', '[class*="price-default--current"]',
+      '[class*="price--current"]', '[class*="price-sale"]', '[class*="multi--price-sale"]', '.product-price-current',
+      '[class*="price"]']);
+    var c = t ? detectCurrency(t) : null;
+    return c ? { currency: c, source: 'symbol' } : null;
+  }
   function aliFromState() {
     var found = [];
+    var fallback = aliCurrency() || {};
     aliStates().forEach(function (st) {
       deepFind(st, function (n) { return n.productId && (n.title || n.prices || n.image); }, found);
     });
@@ -499,7 +585,10 @@
         title: t, url: aliItemUrl(n.productId),
         priceText: sale.formattedPrice || (sale.minPrice != null ? String(sale.minPrice) : null),
         originalText: orig.formattedPrice || (orig.minPrice != null ? String(orig.minPrice) : null),
-        currency: sale.currencyCode || pr.currencyCode || null, image: img ? aliFull(abs(img)) : null,
+        currency: sale.currencyCode || sale.currency || pr.currencyCode || pr.currency || fallback.currency || null,
+        currency_source: (sale.currencyCode || sale.currency || pr.currencyCode || pr.currency) ? 'page'
+          : (fallback.source || 'unknown'),
+        image: img ? aliFull(abs(img)) : null,
         rating: ev.starRating != null ? parseFloat(ev.starRating) : null,
         review_count: null, delivery_eta: ''
       });
@@ -507,6 +596,7 @@
   }
   function aliFromDom() {
     var byId = {};
+    var fallback = aliCurrency() || {};
     qa('a[href*="/item/"]').forEach(function (a) {
       var m = (a.getAttribute('href') || '').match(/\/item\/(?:[^/]*\/)?(\d{6,})\.html/);
       if (!m || byId[m[1]]) return;
@@ -517,8 +607,11 @@
       var origEl = first(card, ['[class*="price-original"]', '[class*="price--original"]', '[class*="multi--price-original"]']);
       var title = firstText(card, ['h3', 'h1', '[class*="title" i]']) || clean(a.getAttribute('title')) || clean((q('img', card) || {}).alt);
       var img = imgSrc(q('img[src*="alicdn"], img[data-src*="alicdn"], img', card));
+      var fromText = priceEl ? detectCurrency(txt(priceEl)) : null;
       byId[m[1]] = item({
         title: title, url: aliItemUrl(m[1]), priceText: priceEl ? txt(priceEl) : null, originalText: origEl ? txt(origEl) : null,
+        currency: fromText || fallback.currency || null,
+        currency_source: fromText ? 'symbol' : (fallback.source || 'unknown'),
         image: img ? aliFull(img) : null, rating: firstText(card, ['[class*="evaluation"]', '[class*="star"]']) || null
       });
     });
@@ -560,9 +653,12 @@
     var id = (location.pathname.match(/\/item\/(?:[^/]*\/)?(\d{6,})\.html/) || [])[1];
     var title = firstText(document, ['h1[data-pl="product-title"]', '[class*="title--wrap"] h1', '.product-title-text', 'h1']) ||
       (rp && rp.titleModule && rp.titleModule.subject) || meta(['og:title']);
+    var pmCur = (pm.minActivityAmount && pm.minActivityAmount.currency) || (pm.minAmount && pm.minAmount.currency) ||
+      (pm.maxAmount && pm.maxAmount.currency) || null;
+    var aliCur = pmCur ? { currency: pmCur, source: 'page' } : (aliCurrency() || {});
     return [item({
       title: title, url: id ? aliItemUrl(id) : location.href, priceText: priceText, originalText: origText,
-      currency: pm.minActivityAmount && pm.minActivityAmount.currency || null,
+      currency: aliCur.currency || null, currency_source: aliCur.source || 'unknown',
       images: uniq(imgs.map(function (u) { return aliFull(abs(u)); }).filter(Boolean)),
       rating: firstText(document, ['[class*="reviewer--rating"] strong', '.overview-rating-average', '[data-pl="product-reviewer"] strong']) || null,
       review_count: firstText(document, ['[class*="reviewer--reviews"]', 'a[href="#nav-review"]', '.product-reviewer-reviews']) || null,
@@ -744,6 +840,8 @@
     steam_search: steamSearch, generic: generic, generic_product: genericProduct
   };
 
+  var SRC_RANK = { page: 3, meta: 2, symbol: 1, unknown: 0 };
+
   function majority(items) {
     var c = {}, best = null;
     items.forEach(function (it) { if (it.currency) c[it.currency] = (c[it.currency] || 0) + 1; });
@@ -751,9 +849,19 @@
     return best;
   }
 
+  // strongest source among the items that carry `cur` (page > meta > symbol)
+  function majoritySource(items, cur) {
+    var best = 'symbol';
+    items.forEach(function (it) {
+      if (it.currency === cur && (SRC_RANK[it.currency_source] || 0) > (SRC_RANK[best] || 0)) best = it.currency_source;
+    });
+    return best;
+  }
+
   async function extract(extractorId, job) {
     var t0 = Date.now();
     var res = { ok: false, final_url: location.href, blocked: false, items: [], page_language: null, page_currency: null,
+      page_currency_source: null, requested_currency: (job && job.currency) || null,
       duration_ms: 0, bytes: 0, error: null, html: null };
     try {
       root.__SA_JOB = job || {};
@@ -770,10 +878,20 @@
             items = finalize(await (/_product$/.test(extractorId || '') ? genericProduct() : generic()));
           }
           res.blocked = !items.length && isBlocked();
-          var pc = majority(items);
-          items.forEach(function (it) { if (!it.currency && pc) it.currency = pc; });
+          // the page's own currency first; only then the currency the items agree on
+          var sig = pageCurrency();
+          var pc = sig ? sig.currency : null;
+          var pcSrc = sig ? sig.source : null;
+          if (!pc) {
+            pc = majority(items);
+            pcSrc = pc ? majoritySource(items, pc) : null;
+          }
+          items.forEach(function (it) {
+            if (!it.currency && pc) { it.currency = pc; it.currency_source = pcSrc; }
+          });
           res.items = items;
           res.page_currency = pc;
+          res.page_currency_source = pc ? (pcSrc || 'unknown') : null;
           res.ok = !res.blocked;
           if (res.ok && !items.length) {
             var html = document.documentElement ? document.documentElement.outerHTML : '';
@@ -797,6 +915,7 @@
   root.__SA_EXTRACT = function (extractorId, job) {
     try { return extract(extractorId, job); } catch (e) {
       return Promise.resolve({ ok: false, final_url: '', blocked: false, items: [], page_language: null, page_currency: null,
+        page_currency_source: null, requested_currency: (job && job.currency) || null,
         duration_ms: 0, bytes: 0, error: String(e).slice(0, 300), html: null });
     }
   };

@@ -99,6 +99,17 @@ class Settings(BaseSettings):
     device_fetch_job_ttl_s: int = 60  # search / product jobs expire after this (test jobs: 3x)
     device_fetch_product_top: int = 6  # product-page jobs for the top N ranked products missing photos / specs
     device_fetch_max_items: int = 60
+    # stores that get a search job (0 = max_providers_per_search)
+    device_fetch_search_stores: int = 0
+    # how many jobs the app may run at once (reported in the heartbeat response; the app caps itself too)
+    device_fetch_max_concurrent: int = 3
+    # claims per job: an `interrupted` / timed-out job goes back to the queue until this many, then the server
+    device_fetch_max_attempts: int = 2
+    # resident-proxy mode: photos / specs / price of the top products come from the phone, the server's own page
+    # fetch (page_images / Hermes) is only the fallback for products the phone could not deliver
+    device_fetch_images_first: bool = True
+    # optional UA for the WebView (empty: the app keeps its own real phone UA - a wrong one changes the layout)
+    device_fetch_user_agent: str = ""
 
     @field_validator("cors_origins", mode="before")
     @classmethod

@@ -206,8 +206,13 @@ class SearchRun:
             specs = [self._spec("price", provider, url=offer["url"], product_id=product["id"], offer_id=offer["id"])]
             specs[0].context["full"] = True
         else:
+            kinds = ("price", "images", "specs", "reviews")
+            if self.device and self.settings.device_fetch_images_first:
+                # resident-proxy mode: the gallery comes from the phone's product page (0 tokens, real local page);
+                # the server's own image fetch stays as the fallback for whatever the phone misses
+                kinds = ("price", "specs", "reviews")
             specs = [self._spec(t, provider, url=offer["url"], product_id=product["id"], offer_id=offer["id"])
-                     for t in ("price", "images", "specs", "reviews")]
+                     for t in kinds]
         for sp in specs:
             sp.context["last_price"] = offer.get("price")
         self._e_planned += len(specs)
@@ -270,8 +275,9 @@ class SearchRun:
         terms = intent_mod.search_terms(self.intent)  # product + brand / must-have refinements
         device_plan: dict[str, dict] = {}
         if self.device:
-            provs, device_plan = device_fetch.plan_search(self.providers, self.profile, self.currency,
-                                                          self.settings.max_providers_per_search, terms)
+            provs, device_plan = device_fetch.plan_search(
+                self.providers, self.profile, self.currency,
+                self.settings.device_fetch_search_stores or self.settings.max_providers_per_search, terms)
         else:
             provs = self.pick_providers()
         await self._set_search(providers=[p["id"] for p in provs])
@@ -368,28 +374,41 @@ class SearchRun:
         return True
 
     # ---- product pages through the phone: photos / specs / price of the top products
-    async def device_details(self) -> None:
-        """Top `device_fetch_product_top` ranked products missing photos (< 3) or specs: their best offer's page is
-        loaded by the phone. Products the phone doesn't deliver go back to the normal photo fill."""
+    async def device_detail_plans(self) -> list[tuple[dict, dict, dict]]:
+        """Resident-proxy mode: the phone is the DEFAULT source for the top `device_fetch_product_top` ranked
+        products that lack photos (< 3) or specs. Any of the product's offers may be used (best offer first), so a
+        product found at a store the phone can't load is still filled from another store's page. The products are
+        reserved here (`_images_planned`) so the server photo fill leaves them alone until the phone failed."""
         s = self.settings
         try:
             ranked = await self.write_results()
+            _, offers = await repo.products_with_offers([r.product["id"] for r in ranked[:s.device_fetch_product_top]])
         except Exception:
             log.exception("device details: ranking failed")
-            return
+            return []
         plans: list[tuple[dict, dict, dict]] = []  # (product, offer, job)
         for r in ranked[: s.device_fetch_product_top]:
-            p, o = r.product, r.best_offer
-            if not o or (len(p.get("images") or []) >= cache.MIN_IMAGES and p.get("specs")):
+            p = r.product
+            if len(p.get("images") or []) >= cache.MIN_IMAGES and p.get("specs"):
                 continue
-            prov = self.providers_by_id.get(o.get("provider_id"))
-            job = device_fetch.build_job(prov, self.profile, "product", url=o.get("url")) if prov else None
-            if job:
-                plans.append((p, o, job))
+            best_id = (r.best_offer or {}).get("id")
+            cands = sorted(offers.get(p["id"], []), key=lambda o: o.get("id") != best_id)
+            for o in cands:
+                prov = self.providers_by_id.get(o.get("provider_id"))
+                job = device_fetch.build_job(prov, self.profile, "product", url=o.get("url")) if prov else None
+                if job:
+                    plans.append((p, o, job))
+                    self._images_planned.add(p["id"])
+                    break
+        return plans
+
+    async def device_details(self, plans: list[tuple[dict, dict, dict]]) -> None:
+        """Run the plans from `device_detail_plans`: one `product` job per product, results merged into the
+        catalog (photos up to 12, specs merged, price / rating / stock). Products the phone doesn't deliver fall
+        back to the server's own photo fill."""
+        s = self.settings
         if not plans:
             return
-        for p, _, _ in plans:
-            self._images_planned.add(p["id"])
         try:
             rows = await device_fetch.create_jobs(self.user_id, self.search_id, [j for _, _, j in plans],
                                                   s.device_fetch_job_ttl_s)
@@ -413,6 +432,8 @@ class SearchRun:
                 return
             await apply_device_product(item, product_id=product["id"], offer_id=offer["id"])
             self._schedule_rank()
+            if len(item.get("images") or []) < cache.MIN_IMAGES:
+                missed.append(product["id"])  # the page gave few photos: let the server fill (it re-checks)
 
         await asyncio.gather(*(one(p, o, r["id"]) for (p, o, _), r in zip(plans, rows, strict=True)),
                              return_exceptions=True)
@@ -532,8 +553,10 @@ class SearchRun:
         if await self._cancelled():
             return
         if self.device and self.product_ids and self.settings.device_fetch_product_top > 0:
-            self._track(asyncio.create_task(self.device_details()), self._enrich_tasks)
-            await asyncio.sleep(0)  # let it reserve its products before the photo fill picks its own
+            # the products are reserved here, before the server photo fill picks its own
+            plans = await self.device_detail_plans()
+            if plans:
+                self._track(asyncio.create_task(self.device_details(plans)), self._enrich_tasks)
         # photos for the top cards that have none / only a thumbnail (e.g. search ops that return image: null)
         self._track(asyncio.create_task(self.fill_images(list(self.product_ids))), self._enrich_tasks)
         if self.message_id and self.product_ids:
@@ -558,11 +581,13 @@ class SearchRun:
 
 
 async def apply_device_product(item: dict, *, product_id: str, offer_id: str | None) -> None:
-    """A product page read by the phone (already validated) -> price / photos / specs / rating on the catalog."""
-    if item.get("price") is not None and offer_id:
+    """A product page read by the phone (already validated) -> price / photos / specs / rating on the catalog.
+    A price is only written with the currency the page itself showed (`currency_source`); an item whose currency
+    could not be read has no price at all (device_fetch.clean_item), so nothing is ever priced by assumption."""
+    if item.get("price") is not None and offer_id and item.get("currency"):
         await matching.apply_enrichment("price", {k: item.get(k) for k in (
-            "price", "original_price", "currency", "in_stock", "delivery_eta")}, product_id=product_id,
-            offer_id=offer_id)
+            "price", "original_price", "currency", "currency_source", "in_stock", "delivery_eta")},
+            product_id=product_id, offer_id=offer_id)
     if item.get("images"):
         await matching.apply_enrichment("images", {"images": item["images"]}, product_id=product_id, offer_id=None)
     specs = {k: item.get(k) for k in ("brand", "model", "gtin", "description", "specs") if item.get(k)}

@@ -59,8 +59,10 @@ _IMG_SKIP = re.compile(
 )
 _IMG_DIM = re.compile(r"(?<![\d])(\d{1,4})x(\d{1,4})(?![\d])")
 _IMG_WIDTH = re.compile(r"[?&](?:w|width|h|height|size|sz)=(\d{1,4})\b", re.IGNORECASE)
-# Amazon-style size tokens: "._AC_US40_.jpg", "._SX679_.jpg" -> the full-size original
+# Amazon-style size tokens: "._AC_US40_.jpg", "._SX679_.jpg", "._AC_UY218_.jpg" -> the full-size original
 _AMZ_SIZE = re.compile(r"\._[A-Za-z0-9,_-]+_\.(jpe?g|png|webp)", re.IGNORECASE)
+# AliExpress / alicdn CDN size suffix: ".../abc.jpg_50x50.jpg", ".../abc.jpg_220x220q75.jpg_.webp" -> ".../abc.jpg"
+_ALI_SIZE = re.compile(r"(\.(?:jpe?g|png|webp))_[^/?#]*$", re.IGNORECASE)
 
 
 def _image_url(v: Any) -> str | None:
@@ -85,6 +87,8 @@ def _image_url(v: Any) -> str | None:
         return None
     if "media-amazon.com" in u or "images-amazon.com" in u or "ssl-images-amazon" in u:
         u = _AMZ_SIZE.sub(r".\1", u)  # thumbnail -> full-size image
+    elif "alicdn.com" in u:
+        u = _ALI_SIZE.sub(r"\1", u)  # ".jpg_220x220q75.jpg_.webp" -> ".jpg"
     for m in _IMG_DIM.finditer(u):
         w, h = int(m.group(1)), int(m.group(2))
         if w < 100 and h < 100:
@@ -234,6 +238,9 @@ class DiscoverItem(BaseModel):
     url: HttpStr = None
     price: Price = None
     currency: Currency = None
+    # where `currency` comes from: 'page' | 'meta' | 'symbol' (a real page signal) | 'unknown' (nothing said it).
+    # Smart browsing fills it; server executors leave it None (their currency is the store's / the request's).
+    currency_source: str | None = None
     image: HttpStr = None
     images: list[str] = Field(default_factory=list)
     gtin: str | None = None

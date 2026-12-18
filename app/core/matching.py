@@ -78,21 +78,67 @@ async def upsert_item(item: DiscoverItem, provider: dict, currency: str) -> tupl
 
     offer = None
     if item.url:
-        rows = await db.insert(
-            "offers",
-            {
-                "product_id": product["id"],
-                "provider_id": provider["id"],
-                "url": item.url,
-                "price": item.price,
-                "currency": item.currency or store_currency(provider) or currency,
-                "last_checked_at": _now(),
-            },
-            upsert=True,
-            on_conflict="product_id,provider_id,url",
-        )
+        values = {
+            "product_id": product["id"],
+            "provider_id": provider["id"],
+            "url": item.url,
+            "price": item.price,
+            "currency": offer_currency(item, provider, currency),
+            "last_checked_at": _now(),
+        }
+        if item.currency_source:
+            values["currency_source"] = item.currency_source
+        rows = await _insert_offer(values)
         offer = rows[0] if rows else None
     return product, offer
+
+
+def offer_currency(item: DiscoverItem, provider: dict, currency: str) -> str | None:
+    """The currency an offer's price is really in. The item's own currency wins; a single-currency store
+    (`providers.country`) is a safe fallback. Otherwise NOTHING is assumed: a price whose currency nobody could
+    read is not stored as the user's currency (smart browsing already dropped such prices, see
+    device_fetch.clean_item), so the offer keeps no currency at all when it also has no price."""
+    if item.currency:
+        return item.currency
+    fixed = store_currency(provider)
+    if fixed:
+        return fixed
+    if item.currency_source == "unknown" and item.price is None:
+        return None
+    return currency
+
+
+# offers.currency_source needs migration 20261218000100_device_fetch_resident.sql; without it the API keeps working
+_no_currency_source = False
+
+
+def _without_source(values: dict) -> dict:
+    return {k: v for k, v in values.items() if k != "currency_source"}
+
+
+async def _insert_offer(values: dict) -> list[dict]:
+    global _no_currency_source
+    vals = _without_source(values) if _no_currency_source else values
+    try:
+        return await db.insert("offers", vals, upsert=True, on_conflict="product_id,provider_id,url")
+    except Exception as e:  # noqa: BLE001 - an older DB (no offers.currency_source) must still work
+        if _no_currency_source or "currency_source" not in str(e):
+            raise
+        _no_currency_source = True
+        return await db.insert("offers", _without_source(values), upsert=True,
+                               on_conflict="product_id,provider_id,url")
+
+
+async def _update_offer(values: dict, offer_id: str) -> None:
+    global _no_currency_source
+    vals = _without_source(values) if _no_currency_source else values
+    try:
+        await db.update("offers", vals, {"id": eq(offer_id)})
+    except Exception as e:  # noqa: BLE001
+        if _no_currency_source or "currency_source" not in str(e):
+            raise
+        _no_currency_source = True
+        await db.update("offers", _without_source(values), {"id": eq(offer_id)})
 
 
 async def apply_enrichment(task_type: str, data: dict, *, product_id: str | None, offer_id: str | None) -> None:
@@ -102,8 +148,10 @@ async def apply_enrichment(task_type: str, data: dict, *, product_id: str | None
                                            "seller", "coupon") if data.get(k) is not None}
         if data.get("currency"):
             values["currency"] = data["currency"]
+            if data.get("currency_source"):
+                values["currency_source"] = data["currency_source"]
         values["last_checked_at"] = _now()
-        await db.update("offers", values, {"id": eq(offer_id)})
+        await _update_offer(values, offer_id)
     elif task_type == "images" and product_id and data.get("images"):
         row = await db.select_one("products", columns="images", filters={"id": eq(product_id)})
         current = (row or {}).get("images") or []
@@ -112,8 +160,16 @@ async def apply_enrichment(task_type: str, data: dict, *, product_id: str | None
             await db.update("products", {"images": merged}, {"id": eq(product_id)})
     elif task_type == "specs" and product_id:
         values = {k: data[k] for k in ("brand", "model", "gtin", "description") if data.get(k)}
-        if data.get("specs"):
-            values["specs"] = data["specs"]
+        if isinstance(data.get("specs"), dict) and data["specs"]:
+            # MERGE, never replace: a later server task must not wipe the specs the phone read off the page
+            row = await db.select_one("products", columns="specs", filters={"id": eq(product_id)})
+            current = (row or {}).get("specs")
+            merged = dict(current) if isinstance(current, dict) else {}
+            for k, v in data["specs"].items():
+                if v not in (None, "") and (k not in merged or merged[k] in (None, "")):
+                    merged[k] = v
+            if merged != current:
+                values["specs"] = dict(list(merged.items())[:60])
         if values:
             await db.update("products", values, {"id": eq(product_id)})
     elif task_type == "reviews" and product_id:

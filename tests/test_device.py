@@ -271,13 +271,19 @@ def test_build_job_morocco():
     assert amz["currency"] == "MAD" and amz["language"] == "fr" and amz["country"] == "MA"
     ali = df.build_job(BY_ID["aliexpress"], p, query="wireless earbuds")
     assert ali["url"] == "https://www.aliexpress.com/w/wholesale-wireless-earbuds.html?SearchText=wireless+earbuds"
-    assert ali["cookies"][0] == {"name": "aep_usuc_f", "value": "site=fra&c_tp=MAD&region=MA&b_locale=fr_FR",
+    # Morocco has no AliExpress site of its own: the global site with region=MA (not site=fra, which would make
+    # AliExpress price the page like a French shopper's)
+    assert ali["cookies"][0] == {"name": "aep_usuc_f", "value": "site=glo&c_tp=MAD&region=MA&b_locale=fr_FR",
                                  "domain": ".aliexpress.com", "path": "/"}
     assert ali["cookies"][1]["name"] == "intl_locale" and ali["cookies"][1]["value"] == "fr_FR"
+    assert {"name": "sp-cdn", "value": '"L5Z9:MA"', "domain": ".amazon.fr", "path": "/"} in amz["cookies"]
+    assert amz["headers"]["Accept-Language"] == "fr-FR,fr;q=0.9,ar;q=0.8,en;q=0.7"
     ebay = df.build_job(BY_ID["ebay"], p, query="earbuds")
     assert ebay["url"] == "https://www.ebay.fr/sch/i.html?_nkw=earbuds" and ebay["currency"] == "EUR"
     g = df.build_job(BY_ID["google_shopping"], p, query="earbuds")
-    assert g["url"] == "https://www.google.com/search?tbm=shop&q=earbuds&hl=fr&gl=ma" and g["currency"] == "MAD"
+    # Google Shopping prices Morocco in EUR whatever we ask: the job says so instead of promising MAD
+    assert g["url"] == "https://www.google.com/search?tbm=shop&q=earbuds&hl=fr&gl=ma&cr=countryMA"
+    assert g["currency"] == "EUR"
     for pid in ("walmart", "bestbuy", "mediamarkt_de", "otto_de"):
         assert df.build_job(BY_ID[pid], p, query="earbuds") is None
 
@@ -444,3 +450,128 @@ async def test_product_detail_jobs(fake, monkeypatch):
     assert product_jobs and all(j["status"] == "done" for j in product_jobs)
     enriched = [p for p in fake.t("products") if p.get("specs", {}).get("Bluetooth") == "5.3"]
     assert enriched and all(len(p["images"]) >= 3 for p in enriched)
+
+
+# ------------------------------------------------------------------------------ currency honesty (never guessed)
+def test_accept_language_per_country():
+    assert df.accept_language("fr", "MA") == "fr-FR,fr;q=0.9,ar;q=0.8,en;q=0.7"
+    assert df.accept_language("de", "DE") == "de-DE,de;q=0.9,en;q=0.8"
+    assert df.accept_language("en", "US") == "en-US,en;q=0.9"
+
+
+def test_clean_item_never_invents_a_currency():
+    kw = {"base": "https://www.amazon.fr/s?k=x", "allowed_host": "amazon.fr"}
+    # the page said nothing: the price is dropped rather than stored as the user's currency
+    it = df.clean_item({"title": "Argan oil", "url": "https://www.amazon.fr/dp/B0ABCDEFGH", "price": 45.9},
+                       page_currency=None, **kw)
+    assert it["price"] is None and it["currency"] is None and it["currency_source"] == "unknown"
+    # a page signal: kept, with where it came from
+    it = df.clean_item({"title": "Argan oil", "url": "https://www.amazon.fr/dp/B0ABCDEFGH", "price": 45.9,
+                        "currency": "MAD", "currency_source": "symbol"}, page_currency=None, **kw)
+    assert it["price"] == 45.9 and it["currency"] == "MAD" and it["currency_source"] == "symbol"
+    # no item currency but the page has one: the page's
+    it = df.clean_item({"title": "Argan oil", "url": "https://www.amazon.fr/dp/B0ABCDEFGH", "price": 45.9},
+                       page_currency="EUR", page_currency_source="meta", **kw)
+    assert it["currency"] == "EUR" and it["currency_source"] == "meta"
+
+
+async def test_result_reports_the_page_currency_honestly(client, fake):
+    """A store that ignores the requested currency (Google: MAD -> EUR) is reported, never overridden."""
+    job = await _job(fake)
+    client.post(f"/v1/device/jobs/{job['id']}/claim", headers=_auth())
+    r = client.post(f"/v1/device/jobs/{job['id']}/result", json={
+        "ok": True, "final_url": "https://www.amazon.de/s?k=x", "page_currency": "EUR",
+        "page_currency_source": "meta",
+        "items": [{**_amz(1), "currency": "EUR", "currency_source": "symbol"},
+                  {**_amz(2), "currency": None, "currency_source": "unknown"}],
+    }, headers=_auth())
+    assert r.status_code == 200 and r.json()["page_currency"] == "EUR"
+    assert r.json()["requested_currency"] == "EUR"
+    row = fake.t("device_fetch_jobs")[0]
+    assert row["page_currency"] == "EUR" and row["page_currency_source"] == "meta"
+    stored = (await df.take_result(job["id"]))["items"]
+    assert all(i["currency"] == "EUR" for i in stored)
+    assert [i["currency_source"] for i in stored] == ["symbol", "meta"]
+
+
+async def test_page_currency_from_items_when_the_page_is_silent(client, fake):
+    job = await _job(fake)
+    client.post(f"/v1/device/jobs/{job['id']}/claim", headers=_auth())
+    r = client.post(f"/v1/device/jobs/{job['id']}/result", json={
+        "ok": True, "final_url": "https://www.amazon.de/dp/B0TEST0001", "page_currency": None,
+        "items": [{**_amz(1), "currency": "MAD", "currency_source": "symbol"}]}, headers=_auth())
+    assert r.status_code == 200
+    row = fake.t("device_fetch_jobs")[0]
+    assert row["page_currency"] == "MAD" and row["page_currency_source"] == "symbol"
+
+
+# ------------------------------------------------------------------------------ interrupted jobs are re-queued
+async def test_interrupted_job_is_requeued_then_fails(client, fake):
+    job = await _job(fake)
+    body = {"ok": False, "error": "interrupted: app went background", "final_url": job["url"]}
+    for attempt in (1, 2):
+        assert client.post(f"/v1/device/jobs/{job['id']}/claim", headers=_auth()).status_code == 200
+        r = client.post(f"/v1/device/jobs/{job['id']}/result", json=body, headers=_auth())
+        assert r.status_code == 200, r.text
+        row = fake.t("device_fetch_jobs")[0]
+        assert row["attempts"] == attempt
+        if attempt == 1:  # back in the queue for the same phone, with a fresh expiry
+            assert r.json()["requeued"] is True and row["status"] == "queued" and row["finished_at"] is None
+        else:  # attempts used up: the search falls back to the server
+            assert r.json()["requeued"] is False and row["status"] == "failed"
+
+
+async def test_blocked_job_is_not_requeued(client, fake):
+    job = await _job(fake)
+    client.post(f"/v1/device/jobs/{job['id']}/claim", headers=_auth())
+    r = client.post(f"/v1/device/jobs/{job['id']}/result", json={"ok": False, "blocked": True}, headers=_auth())
+    assert r.json()["requeued"] is False and fake.t("device_fetch_jobs")[0]["status"] == "failed"
+
+
+async def test_requeue_only_touches_claimed_jobs(fake):
+    queued = await _job(fake)
+    claimed = await _job(fake, status="claimed", attempts=1)
+    done = await _job(fake, status="done")
+    again = await df.requeue([queued["id"], claimed["id"], done["id"]], 60, 2)
+    assert again == [claimed["id"]]
+    rows = {r["id"]: r for r in fake.t("device_fetch_jobs")}
+    assert rows[claimed["id"]]["status"] == "queued" and rows[queued["id"]]["status"] == "expired"
+    assert rows[done["id"]]["status"] == "done"
+
+
+# ------------------------------------------------------------------------------ catalog writes
+async def test_specs_are_merged_not_replaced(fake):
+    from app.core import matching
+
+    rows = await fake.insert("products", {"fingerprint": "t:x", "title": "T", "images": [],
+                                          "specs": {"Bluetooth": "5.3", "Volume": "100 ml"}})
+    pid = rows[0]["id"]
+    await matching.apply_enrichment("specs", {"specs": {"Brand": "Argan", "Volume": "50 ml"}},
+                                    product_id=pid, offer_id=None)
+    specs = fake.t("products")[0]["specs"]
+    assert specs == {"Bluetooth": "5.3", "Volume": "100 ml", "Brand": "Argan"}  # phone data survives
+
+
+def test_images_are_stored_full_size():
+    from app.core.schemas import clean_images
+
+    out = clean_images([
+        "https://ae01.alicdn.com/kf/abc.jpg_220x220q75.jpg_.webp",
+        "https://ae01.alicdn.com/kf/def.jpg_50x50.jpg",
+        "https://m.media-amazon.com/images/I/ghi._AC_UY218_.jpg",
+    ])
+    assert out == ["https://ae01.alicdn.com/kf/abc.jpg", "https://ae01.alicdn.com/kf/def.jpg",
+                   "https://m.media-amazon.com/images/I/ghi.jpg"]
+
+
+def test_test_endpoint_reports_what_each_store_was_asked_for(client, fake):
+    fake.t("profiles")[0].update({"country": "MA", "currency": "MAD", "locale": "fr"})
+    r = client.post("/v1/device/test", json={}, headers=_auth())
+    assert r.status_code == 200, r.text
+    by = {j["provider_id"]: j for j in r.json()["jobs"]}
+    assert by["amazon_de"]["requested_currency"] == "MAD" and by["amazon_de"]["currency_honoured"] is True
+    assert by["amazon_de"]["user_language"] == "fr" and by["amazon_de"]["requested_language"] == "fr"
+    # eBay France and Google Shopping cannot serve MAD: the app can say so before the page even loads
+    assert by["ebay"]["requested_currency"] == "EUR" and by["ebay"]["currency_honoured"] is False
+    assert by["google_shopping"]["requested_currency"] == "EUR"
+    assert by["google_shopping"]["currency_honoured"] is False

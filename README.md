@@ -46,8 +46,8 @@ and use `src/lib/api.ts`.
 | GET | `/v1/go?url=<offer url>` | JWT. `{"url": <link for the user's country>, "country": "MA" \| null}` (see "Links per country") |
 | POST | `/v1/device/heartbeat` | JWT. Smart browsing: `{platform, network, app_version}` → `{ok, active, extractor_version}`; sets `profiles.device_seen_at` (cleared when Wi-Fi-only and `network=cellular`) |
 | POST | `/v1/device/jobs/{id}/claim` | JWT. `200 {...job, job}` (the row, also nested under `job`) · 404 not yours · 409 not queued / expired |
-| POST | `/v1/device/jobs/{id}/result` | JWT. The phone's Result → `{accepted: n}` · 404 not yours · 409 not claimed / expired · 422 final URL left the store |
-| POST | `/v1/device/test` | JWT. `{provider_ids?, query?}` → `{job_ids}` (`kind=test` jobs, one per store the user would get) |
+| POST | `/v1/device/jobs/{id}/result` | JWT. The phone's Result → `{accepted: n, requeued, page_currency, requested_currency}` · 404 not yours · 409 not claimed / expired · 422 final URL left the store |
+| POST | `/v1/device/test` | JWT. `{provider_ids?, query?}` → `{job_ids, jobs}` (`kind=test` jobs, one per store the user would get; `jobs[]` says per store what it was asked for: `requested_currency` / `requested_language` / `user_currency` / `currency_honoured`) |
 | GET | `/v1/device/extractor.js` | public. The extraction script (`application/javascript`, `ETag` / `X-Extractor-Version` = short sha1, `max-age=300`, `If-None-Match` → 304) |
 | GET | `/health` | liveness (`?deep=true` also checks Supabase). Shows `llm` (bool), `llm_model` (model name, never the key) and `fx_date` (date of the exchange rates in use, or `"static"`) |
 
@@ -386,10 +386,26 @@ repo (DB: migration `20261218000000_device_fetch.sql`). Code: `app/core/device_f
 
   | Store | URL | Cookies / expected currency |
   |---|---|---|
-  | Amazon (all) | `https://www.<links.AMAZON_MARKETPLACE host>/s?k=<q>&language=<ll_CC>`, product `/dp/<ASIN>?language=` | `i18n-prefs=<CUR>`, `lc-<site>=<ll_CC>` on `.<host>`; user currency (Amazon Currency Converter: not every currency is offered, the test screen shows it) |
-  | AliExpress | `https://www.aliexpress.com/w/wholesale-<q-dashed>.html?SearchText=<q>`, product `/item/<id>.html` | `aep_usuc_f=site=<site>&c_tp=<CUR>&region=<CC>&b_locale=<ll_CC>`, `intl_locale=<ll_CC>` on `.aliexpress.com`; user currency |
-  | eBay | country site (MA/DZ/TN/BE/LU→ebay.fr, AT→ebay.at, GB→ebay.co.uk, ...) `/sch/i.html?_nkw=<q>` | none; site currency |
-  | Google Shopping | `https://www.google.com/search?tbm=shop&q=<q>&hl=<ll>&gl=<cc>` | none; the country's currency |
+  | Amazon (all) | `https://www.<links.AMAZON_MARKETPLACE host>/s?k=<q>&language=<ll_CC>`, product `/dp/<ASIN>?language=` | `i18n-prefs=<CUR>`, `lc-<site>=<ll_CC>`, `sp-cdn="L5Z9:<CC>"` (deliver-to country) on `.<host>`; user currency (Amazon Currency Converter: not every currency is offered, the test screen shows it) |
+  | AliExpress | `https://www.aliexpress.com/w/wholesale-<q-dashed>.html?SearchText=<q>`, product `/item/<id>.html` | `aep_usuc_f=site=<site>&c_tp=<CUR>&region=<CC>&b_locale=<ll_CC>`, `intl_locale`, `aep_common_f` on `.aliexpress.com`; `<site>` is the country's own AliExpress site (`ALI_SITE_BY_COUNTRY`) or `glo` for countries without one (MA, DZ, TN: `site=fra` would price the page like a French shopper's); user currency, verified against the page |
+  | eBay | country site (MA/DZ/TN/BE/LU→ebay.fr, AT→ebay.at, GB→ebay.co.uk, ...) `/sch/i.html?_nkw=<q>` | none; site currency (EUR on ebay.fr: eBay converts foreign listings itself) |
+  | Google Shopping | `https://www.google.com/search?tbm=shop&q=<q>&hl=<ll>&gl=<cc>&cr=country<CC>` | none; the country's currency, except `GOOGLE_FOREIGN_CURRENCY` countries (MA, DZ, TN, EG, ...) where Google prices in EUR whatever we ask - the job says EUR and the store goes last in the plan |
+
+- **Headers**: every job carries `headers = {"Accept-Language": "<ll-CC>,<ll>;q=0.9,...,en;q=0.7"}`
+  (`accept_language()`: the user's language for their country, then the country's other language - `ar` for
+  MA/DZ/TN - then English) and, only when `DEVICE_FETCH_USER_AGENT` is set, a `user_agent`. Both are optional
+  columns (migration `20261218000100_device_fetch_resident.sql`): without them the API drops the fields and
+  keeps working. The app's own WebView UA is already a real phone UA, so no UA is sent by default - a wrong one
+  changes the page layout and breaks the extractors.
+- **What the stores really honour** (one real search from a Moroccan phone, MA / MAD / fr):
+
+  | Store | Requested | Served | Fallback |
+  |---|---|---|---|
+  | Amazon (amazon.fr) | fr + MAD | **fr + MAD** ✅ | - |
+  | eBay (ebay.fr) | fr + EUR | fr + EUR ✅ (site currency) | fx converts EUR → MAD for display |
+  | Google Shopping | fr + MAD | fr + **EUR** ❌ | page currency is kept as EUR, fx converts, store ranked last |
+  | AliExpress | fr + MAD | fr + whatever `aep_usuc_f` was accepted ⚠️ | the page's own currency is read and reported; no currency readable → the price is dropped |
+  | Product pages | fr + user currency | now always report `page_currency` | server executors |
   | Walmart / Best Buy (US) | `walmart.com/search?q=` · `bestbuy.com/site/searchpage.jsp?st=<q>&intl=nosplash` | Best Buy `intl_splash=false`; USD |
   | MediaMarkt (DE/AT) · OTTO (DE) | `mediamarkt.<de\|at>/de/search.html?query=` · `otto.de/suche/<q>/` | EUR |
   | Nike · Steam · Craigslist (if enabled) | `nike.com/<cc>/w?q=` · `store.steampowered.com/search/?term=&cc=&l=` · `craigslist.org/search/sss?query=` (US/CA) | local currency |
@@ -406,6 +422,24 @@ repo (DB: migration `20261218000000_device_fetch.sql`). Code: `app/core/device_f
 - **Product pages**: after the discover wave, the top `DEVICE_FETCH_PRODUCT_TOP` (6) ranked products with < 3 photos
   or no specs get a `kind=product` job for their best offer (`amazon_product`, `aliexpress_product`, else the generic
   product extractor); price / photos / specs / rating are applied to the catalog. Missed ones go to the normal photo fill.
+- **Currency is never guessed**: the extractor reports `items[].currency_source` / `page_currency_source`
+  (`page` = a code in the page's own data, `meta` = JSON-LD / `og:price:currency`, `symbol` = the rendered price
+  text, `unknown` = nothing said it) and `page_currency` is what the store REALLY served, never the requested
+  currency. An item whose currency is unknown keeps its title / photos / link but **loses its price**
+  (`device_fetch.clean_item`) instead of being stored as the user's currency, and `matching.offer_currency` only
+  falls back to the user's currency for stores that price in exactly one currency (`providers.country`).
+  `offers.currency_source` records the reading (optional column, see the migration).
+- **Resident-proxy mode** (`DEVICE_FETCH_IMAGES_FIRST`, on): while the phone is online it is the default source
+  for photos, specs, rating, stock and price of the top products - the per-store enrich wave skips its `images`
+  task, and `page_images` / Hermes only run for products the phone did not deliver (or when no phone is online).
+  Product jobs may use ANY store the product is offered at (best offer first), photos are merged full-size
+  (AliExpress `_50x50`, Amazon `._AC_UY218_` suffixes stripped) up to 12, and `apply_enrichment("specs", ...)`
+  MERGES specs so a later server task can never wipe what the phone collected.
+- **Interrupted jobs are retried**: a result whose error says `interrupted` / `timeout` / `background` /
+  `cancel` / `webview` / `network` (the app was backgrounded mid-load) goes back to `queued` with a fresh
+  `expires_at` while `attempts < DEVICE_FETCH_MAX_ATTEMPTS` (2), instead of failing at once; the same happens to
+  a job still `claimed` when the search's wait window ends (`device_fetch.requeue`, jobs never claimed are
+  `expired` as before). After the last attempt the store falls back to the server executors.
 - **Validation** of every result: job owner = JWT user, status `claimed`, not expired (a claim extends the expiry to
   at least now + 30 s), final URL on the job's host or the same store family (422 otherwise), item URLs on that family
   (others dropped), https images only, prices > 0 and < 200k EUR, at most `DEVICE_FETCH_MAX_ITEMS` (60) items, html
@@ -415,7 +449,10 @@ repo (DB: migration `20261218000000_device_fetch.sql`). Code: `app/core/device_f
   claim / answer (API) a job, results never feed another user's job; cookies set on the phone are locale / currency
   preferences only (never consent or login cookies). The phone never solves captchas (`blocked: true`).
 - **Settings**: `DEVICE_FETCH` (true), `DEVICE_FETCH_ONLINE_S` (45), `DEVICE_FETCH_WAIT_S` (20), `DEVICE_FETCH_POLL_S`
-  (0.5), `DEVICE_FETCH_JOB_TTL_S` (60; test jobs 3x), `DEVICE_FETCH_PRODUCT_TOP` (6), `DEVICE_FETCH_MAX_ITEMS` (60).
+  (0.5), `DEVICE_FETCH_JOB_TTL_S` (60; test jobs 3x), `DEVICE_FETCH_PRODUCT_TOP` (6), `DEVICE_FETCH_MAX_ITEMS` (60),
+  `DEVICE_FETCH_SEARCH_STORES` (0 = `MAX_PROVIDERS_PER_SEARCH`), `DEVICE_FETCH_MAX_CONCURRENT` (3, reported to the
+  app in the heartbeat), `DEVICE_FETCH_MAX_ATTEMPTS` (2), `DEVICE_FETCH_IMAGES_FIRST` (true),
+  `DEVICE_FETCH_USER_AGENT` ("").
 
 ## Production
 

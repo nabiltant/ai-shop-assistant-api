@@ -59,6 +59,8 @@ class DeviceResult(BaseModel):
     items: list[Any] = Field(default_factory=list, max_length=500)
     page_language: str | None = None
     page_currency: str | None = None
+    # 'page' | 'meta' | 'symbol' | 'unknown': where the extractor read the page currency (never the requested one)
+    page_currency_source: str | None = Field(default=None, max_length=16)
     duration_ms: float | None = None
     bytes: float | None = None
     error: str | None = None
@@ -99,7 +101,9 @@ async def heartbeat(body: Heartbeat | None = None, user: CurrentUser = Depends(c
     if active and profile.get("device_fetch_wifi_only", True) and body.network == "cellular":
         active = False  # the user asked for Wi-Fi only: never treat a cellular phone as available
     await db.update("profiles", {"device_seen_at": _now().isoformat() if active else None}, {"id": eq(user.id)})
-    return {"ok": True, "active": active, "extractor_version": extractor_version()}
+    s = get_settings()
+    return {"ok": True, "active": active, "extractor_version": extractor_version(),
+            "max_concurrent": s.device_fetch_max_concurrent, "job_timeout_s": s.device_fetch_job_ttl_s}
 
 
 @router.post("/jobs/{job_id}/claim")
@@ -130,31 +134,40 @@ async def result(job_id: str, body: DeviceResult, user: CurrentUser = Depends(cu
     if _expired(job):
         await device_fetch.expire([job_id])
         raise HTTPException(status.HTTP_409_CONFLICT, "job expired")
+    s = get_settings()
     data = body.model_dump()
     if data.get("html") and len(data["html"]) > device_fetch.MAX_HTML:
         data["html"] = None
     try:
-        values, items = device_fetch.validate_result(job, data, max_items=get_settings().device_fetch_max_items)
+        values, items = device_fetch.validate_result(job, data, max_items=s.device_fetch_max_items)
     except device_fetch.ResultError as e:
         await db.update("device_fetch_jobs", {"status": "failed", "error": e.detail,
                                               "finished_at": repo.now_iso()},
                         {"id": eq(job_id), "status": eq("claimed")})
         raise HTTPException(e.status, e.detail) from e
+    # the app was backgrounded / the WebView died mid-load: give the same phone another go instead of failing
+    retry = device_fetch.retry_values(job, values, s.device_fetch_job_ttl_s, s.device_fetch_max_attempts)
     if job.get("kind") != "test" and values["status"] == "done":
         # the search run (worker) picks this up once it sees the row turn `done`
         await device_fetch.put_result(job_id, {"items": items, "page_language": values["page_language"],
                                                "page_currency": values["page_currency"],
+                                               "page_currency_source": values.get("page_currency_source"),
                                                "final_url": data.get("final_url")})
-    rows = await db.update("device_fetch_jobs", values, {"id": eq(job_id), "status": eq("claimed")}, returning=True)
+    rows = await device_fetch.update_job(job_id, retry or values, {"id": eq(job_id), "status": eq("claimed")})
     if not rows:
         raise HTTPException(status.HTTP_409_CONFLICT, "job is no longer claimed")
-    return {"accepted": len(items) if values["status"] == "done" else 0}
+    return {"accepted": len(items) if values["status"] == "done" else 0, "requeued": bool(retry),
+            "page_currency": values["page_currency"], "requested_currency": job.get("currency")}
 
 
 @router.post("/test")
 async def test(body: TestRequest | None = None, user: CurrentUser = Depends(current_user)) -> dict:
     """One `test` job per store (the stores the user's searches would use, or `provider_ids`); the app's test
-    screen watches the rows (status, duration, items, page language / currency vs expected)."""
+    screen watches the rows (status, duration, items, page language / currency vs expected).
+
+    The response also carries, per store, what the job ASKED the store for (`requested_currency` /
+    `requested_language`) and whether that store is known to ignore it (`currency_honoured: false` for Google
+    Shopping in countries it prices in EUR), so the app can show "requested MAD, got EUR" without guessing."""
     body = body or TestRequest()
     profile = await repo.get_profile(user.id)
     providers = await repo.providers()
@@ -169,7 +182,18 @@ async def test(body: TestRequest | None = None, user: CurrentUser = Depends(curr
             seen.add(job["url"])
             jobs.append(job)
     rows = await device_fetch.create_jobs(user.id, None, jobs, get_settings().device_fetch_job_ttl_s * 3)
-    return {"job_ids": [r["id"] for r in rows]}
+    wanted_cur = str(profile.get("currency") or device_fetch.country_currency(profile.get("country")) or "").upper()
+    wanted_lang = device_fetch.user_language(profile)
+    report = [{
+        "job_id": r["id"], "provider_id": r.get("provider_id"), "url": r.get("url"), "host": r.get("allowed_host"),
+        "extractor": r.get("extractor"),
+        # what this job asks the store for (the job row's own values) ...
+        "requested_currency": r.get("currency"), "requested_language": r.get("language"),
+        # ... and what the user actually wants to see (differs when the store can't serve it)
+        "user_currency": wanted_cur or None, "user_language": wanted_lang,
+        "currency_honoured": (r.get("currency") or "").upper() == wanted_cur if wanted_cur else None,
+    } for r in rows]
+    return {"job_ids": [r["id"] for r in rows], "jobs": report}
 
 
 @router.get("/extractor.js")
