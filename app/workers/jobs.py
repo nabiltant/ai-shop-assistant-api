@@ -15,11 +15,12 @@ from app.core import agent, followup, fx, matching, ranking, smalltalk, writer
 from app.core import context as context_mod
 from app.core import intent as intent_mod
 from app.core import lang as lang_mod
+from app.core import product_lexicon as lex
 from app.core.executors.base import TaskSpec
 from app.core.orchestrator import execute, run_search
 from app.core.schedule_time import next_for_row
 from app.db import repo
-from app.db.postgrest import db, eq, in_, is_, lt
+from app.db.postgrest import db, eq, gte, in_, is_, lt
 from app.workers.notifier import notify_and_push
 
 log = logging.getLogger(__name__)
@@ -52,6 +53,10 @@ async def process_chat_turn(
             await repo.save_memory(user_id, memory)
         known = smalltalk.known_facts(memory, ctx.history)  # + facts from the conversation history
 
+        if lex.is_refresh_request(message) and ctx.search_intent:  # "Refresh results": a forced new research offer
+            await _write_refresh_offer(ctx, country, assistant_message_id)
+            return
+
         if get_settings().llm_enabled:
             try:
                 turn = await agent.run_turn(message, ctx, currency=currency, country=country, memory=known)
@@ -59,7 +64,7 @@ async def process_chat_turn(
                     new = smalltalk.merge_memory(memory, turn.memory)
                     if new != memory:
                         await repo.save_memory(user_id, new)
-                await _write_agent_turn(turn, ctx, profile, message, assistant_message_id)
+                await _write_agent_turn(turn, ctx, profile, message, assistant_message_id, conversation_id)
                 return
             except Exception as e:  # noqa: BLE001 - the rules always answer
                 log.warning("LLM agent failed, using rules: %s", e)
@@ -89,6 +94,12 @@ async def process_chat_turn(
             return
 
         base = ctx.base_intent
+        if intent.kind == "chat" and intent_mod.chat_topic(message) is None:
+            # not a product ("girls"), unclear ("ketchup"?) or a discovery request ("latest and best products")
+            an = lex.analyze(request, language, ctx.history)
+            if an.action in ("clarify", "discover"):
+                await _write_guidance(an, ctx, profile, language, assistant_message_id)
+                return
         if intent.kind in ("chat", "answer"):
             reply = smalltalk.respond(message, ctx.history, memory=known, facts=facts)
             if reply:
@@ -121,9 +132,13 @@ async def process_chat_turn(
                                                       content=followup.refine_text(intent, what),
                                                       history=ctx.history)
         else:
-            title = intent_mod.offer_title(intent.query)
-            content, metadata = writer.research_offer(intent, title, intent_mod.pretty(intent.query),
-                                                      history=ctx.history)
+            if await _reuse_research(conversation_id, intent, assistant_message_id):
+                return  # this product was already researched in this conversation
+            title, what, corrected = _offer_parts(intent, request, language, ctx.history)
+            content, metadata = writer.research_offer(intent, title, what, history=ctx.history)
+            if corrected:
+                content = _corrected_note(title, corrected) + content
+                metadata["offer"]["corrected_from"] = corrected
         await writer.set_message(assistant_message_id, status="complete", content=content, metadata=metadata)
     except Exception:
         log.exception("chat turn failed")
@@ -139,6 +154,119 @@ async def _maybe_onboard(profile: dict, currency: str) -> None:
         await onboard.request_onboarding(shopping_region(profile.get("country"), currency), profile.get("id"))
     except Exception:  # noqa: BLE001
         log.exception("country onboarding request failed")
+
+
+_REUSE_QUICK = ["Refresh results", "Cheaper options", "Compare top 2", "Which is best?"]
+
+
+def _offer_parts(intent, request: str, language: str, history: list[dict]) -> tuple[str, str, str | None]:
+    """(card title, in-sentence name, corrected_from) of a rule-based offer. The title is the clean product phrase
+    ("GTX 1060 Ti", "Dacia Logan"), never the user's sentence."""
+    title = intent_mod.offer_title(intent.query)
+    what = intent_mod.pretty(intent.query)
+    corrected = None
+    try:
+        ex = lex.extract_product(request, history, language)
+        if ex.verdict in ("yes", "uncertain") and ex.phrase and lex.same_product(ex.phrase, intent.query):
+            corrected = ex.corrected_from
+            if ex.title:
+                title = ex.title
+                if ex.kind in ("vehicle", "model", "brand"):
+                    what = ex.title
+    except Exception:  # noqa: BLE001 - cosmetic only
+        log.exception("offer title extraction failed")
+    return title, what, corrected
+
+
+def _corrected_note(title: str, typed: str) -> str:
+    return f"I assumed you meant **{title}** (you wrote “{typed}”). "
+
+
+def _ago(ts: str | None) -> str:
+    when = repo._parse_ts(ts)
+    if not when:
+        return "earlier"
+    minutes = int((datetime.now(UTC) - when).total_seconds() // 60)
+    if minutes < 1:
+        return "a moment ago"
+    if minutes < 60:
+        return "a few minutes ago" if minutes < 10 else f"{minutes} minutes ago"
+    hours = minutes // 60
+    return f"{hours} hour{'s' if hours > 1 else ''} ago"
+
+
+async def _already_researched(conversation_id: str, intent) -> dict | None:
+    """A completed search of this conversation (last 24 h, at least one result) for the same product with the same
+    budget / brands / must-haves, or None."""
+    since = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
+    rows = await db.select("searches", columns="id,query,intent,status,created_at,completed_at",
+                           filters={"conversation_id": eq(conversation_id), "status": eq("completed"),
+                                    "created_at": gte(since)}, order="created_at.desc", limit=10)
+
+    def norm(vals) -> set[str]:
+        return {str(v).lower() for v in vals or []}
+
+    for row in rows:
+        old = row.get("intent") or {}
+        if not lex.same_product(row.get("query") or old.get("query") or "", intent.query):
+            continue
+        if (old.get("budget_max") or None) != (intent.budget_max or None):
+            continue
+        if norm(old.get("must_have")) != norm(intent.must_have) or \
+                norm(old.get("exclude_brands")) != norm(intent.exclude_brands):
+            continue
+        if intent.brands and old.get("brands") and norm(old.get("brands")) != norm(intent.brands):
+            continue
+        if await db.select("search_results", columns="id", filters={"search_id": eq(row["id"])}, limit=1):
+            return row
+    return None
+
+
+async def _reuse_research(conversation_id: str | None, intent, assistant_message_id: str) -> bool:
+    """Same product already researched in this conversation: reply with those results (message.search_id) instead of
+    offering a new research. True when the message was written."""
+    if not conversation_id:
+        return False
+    try:
+        old = await _already_researched(conversation_id, intent)
+        if not old:
+            return False
+        title = lex.extract_product(old.get("query") or intent.query).title or intent_mod.offer_title(intent.query)
+        await writer.set_message(
+            assistant_message_id, status="complete", search_id=old["id"],
+            content=(f"You already looked at **{title}** {_ago(old.get('completed_at') or old.get('created_at'))}: "
+                     "here are those results again. Want me to refresh them?"),
+            metadata={"type": "search_answer", "reused": True, "quick_replies": list(_REUSE_QUICK)})
+        return True
+    except Exception:  # noqa: BLE001 - never block the chat on the dedupe
+        log.exception("research reuse check failed")
+        return False
+
+
+async def _write_refresh_offer(ctx: context_mod.ConversationContext, country: str | None,
+                               assistant_message_id: str) -> None:
+    """"Refresh results": a new research offer for the last searched product that bypasses the dedupe."""
+    intent = ctx.search_intent.model_copy(deep=True)
+    intent.kind, intent.country = "research", country
+    ex = lex.extract_product(intent.query)
+    title = ex.title if ex.verdict == "yes" and ex.title else intent_mod.offer_title(intent.query)
+    content = f"Sure, I'll look again for **{title}** with fresh prices. Shall I start the research?"
+    _, metadata = writer.research_offer(intent, title, title, content=content)
+    metadata["offer"]["force"] = True
+    await writer.set_message(assistant_message_id, status="complete", content=content, metadata=metadata)
+
+
+async def _write_guidance(an: lex.Analysis, ctx: context_mod.ConversationContext, profile: dict, language: str,
+                          assistant_message_id: str) -> None:
+    """Clarification for a non-product ("girls") / unclear word, or category suggestions for a discovery request."""
+    if an.action == "discover":
+        text, quick = lex.discovery_replies(language, lang_mod.country_name(profile.get("country")), ctx.history)
+        reason = "discovery"
+    else:
+        text, quick = lex.clarify_reply(an.extraction, language, ctx.history)
+        reason = "not_a_product" if an.extraction.verdict == "no" else "unclear"
+    await writer.set_message(assistant_message_id, status="complete", content=text,
+                             metadata={"type": "chat", "quick_replies": quick, "guidance": reason})
 
 
 async def _write_smalltalk(reply: smalltalk.Reply, ctx: context_mod.ConversationContext, currency: str,
@@ -159,7 +287,7 @@ async def _write_schedule(d, profile: dict, assistant_message_id: str, content: 
 
 
 async def _write_agent_turn(turn: agent.AgentTurn, ctx: context_mod.ConversationContext, profile: dict,
-                            message: str, assistant_message_id: str) -> None:
+                            message: str, assistant_message_id: str, conversation_id: str | None = None) -> None:
     """Same message shapes as the rule-based path; the text is the agent's own reply."""
     currency = profile.get("currency") or "EUR"
     reply = writer.scrub_stores(turn.reply)
@@ -169,8 +297,20 @@ async def _write_agent_turn(turn: agent.AgentTurn, ctx: context_mod.Conversation
         return
     if turn.kind == "research" and intent:
         intent.country = profile.get("country")
-        title = turn.title or intent_mod.offer_title(intent.query)
+        ex = lex.extract_product(intent.query)  # safety net after the model: people / abstract words, wrappers
+        if ex.verdict == "no":
+            an = lex.Analysis("clarify", ex)
+            await _write_guidance(an, ctx, profile, intent.language or "en", assistant_message_id)
+            return
+        if ex.verdict == "yes" and ex.phrase:
+            intent.query = ex.phrase
+        if not (intent.followup and intent.followup.type == "refine") and conversation_id and \
+                await _reuse_research(conversation_id, intent, assistant_message_id):
+            return
+        title = turn.title or (ex.title if ex.verdict == "yes" and ex.title else intent_mod.offer_title(intent.query))
         _, metadata = writer.research_offer(intent, title, intent_mod.pretty(intent.query), content=reply)
+        if turn.corrected_from:
+            metadata["offer"]["corrected_from"] = turn.corrected_from
         await writer.set_message(assistant_message_id, status="complete", content=reply, metadata=metadata)
         return
     if turn.kind == "answer" and intent and ctx.results:
@@ -407,9 +547,9 @@ async def repair_tick(ctx) -> int:
     return len(ids)
 
 
-async def onboard_country(ctx, *, country: str) -> dict:
+async def onboard_country(ctx, *, country: str, ignore_budget: bool = False) -> dict:
     """First search from a country: discover + probe + set up its local and global stores (low priority)."""
-    return await onboard.onboard_country(country)
+    return await onboard.onboard_country(country, ignore_budget=ignore_budget)
 
 
 async def markets_tick(ctx) -> dict:

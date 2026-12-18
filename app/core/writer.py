@@ -100,27 +100,72 @@ def _coverage(ranked: list[Ranked]) -> tuple[int, int]:
     return offers, stores
 
 
+def _plural(n: int, one: str, many: str | None = None) -> str:
+    return f"{n} {one if n == 1 else (many or one + 's')}"
+
+
+def no_match_text(query: str, tried: dict | None = None) -> str:
+    """Honest "nothing matched": what was tried (never a store name) and two concrete things to try next."""
+    tried = tried or {}
+    listings, stores = int(tried.get("listings") or 0), int(tried.get("stores") or 0)
+    looked = ""
+    if listings:
+        where = f" from {_plural(stores, 'trusted store')}" if stores else ""
+        looked = f" I checked {_plural(listings, 'listing')}{where} and none of them was really that product."
+    elif stores:
+        looked = f" I asked {_plural(stores, 'trusted store')} but they had nothing for it right now."
+    ideas = tried.get("suggestions") or []
+    tip = ""
+    if ideas:
+        tip = (" You could try " + " or ".join(f"“{x}”" for x in ideas[:2])
+               + " instead, or describe it with other words.")
+    else:
+        tip = " Try different words, or a broader category."
+    return (f"Nothing matched well for “{query}”: I'd rather show you nothing than the wrong product.{looked}{tip}")
+
+
+def no_match_quick_replies(query: str, country: str | None = None) -> list[str]:
+    """Two concrete searches (different words / broader category) as one-tap replies."""
+    from app.core import relevance
+
+    return [f"Find {x}" for x in relevance.suggest_queries(query, country)[:2]]
+
+
 def template_answer(query: str, ranked: list[Ranked], providers: dict[str, dict] | None = None,
-                    where: str | None = None, currency: str | None = None) -> str:
+                    where: str | None = None, currency: str | None = None, tried: dict | None = None) -> str:
     """The rule-based research answer. The count is always the REAL number of matches: nothing is padded, and
-    a thin result set is reported honestly (the relevance gate drops products that don't match the query)."""
+    a thin result set is reported honestly (the relevance gate drops products that don't match the query).
+    When only CLOSE matches exist for a named model, the text says so ("I couldn't find an exact ...")."""
     if not ranked:
-        return (f"Nothing matched well for “{query}” — I'd rather show you nothing than the wrong product. "
-                "Want me to widen the search, or try different words?")
+        return no_match_text(query, tried)
     labels = {"best_overall": "🏆 Best overall", "best_price": "💸 Lowest price",
               "fastest_delivery": "🚚 Fastest delivery", "top_rated": "⭐ Top rated"}
     offers, stores = _coverage(ranked)
     store_word = "trusted store" if stores == 1 else "trusted stores"
     for_you = f" for you in {where}" if where else ""
-    if len(ranked) < 3:
+    close = [r for r in ranked if getattr(r, "tier", 1) == 2]
+    exact = len(ranked) - len(close)
+    coverage = f"{_plural(len(ranked), 'product')}, {_plural(offers, 'offer')} from {stores} {store_word}"
+    if close and not exact:
+        from app.core import relevance
+
+        label = relevance.query_label(query)
+        lines = [f"I couldn't find an exact **{label}** (that exact model may not exist). Here are the closest "
+                 f"matches{for_you}: {coverage}."]
+    elif close:
+        lines = [f"Here are the best matches for “{query}”{for_you}: {coverage}. The first "
+                 f"{exact} {'is an exact match' if exact == 1 else 'are exact matches'}, the rest are the closest "
+                 "alternatives."]
+    elif len(ranked) < 3:
         match_word = "good match" if len(ranked) == 1 else "good matches"
-        lines = [f"I found {len(ranked)} {match_word} for “{query}”{for_you}, compared across {offers} offers "
-                 f"from {stores} {store_word}:"]
+        lines = [f"I found {len(ranked)} {match_word} for “{query}”{for_you}: {_plural(offers, 'offer')} from "
+                 f"{stores} {store_word}."]
     else:
-        lines = [f"Here are my top picks for “{query}”{for_you}, compared across {offers} offers from {stores} "
-                 f"{store_word}:"]
-    for item in ranked_payload(ranked, currency=currency)[:4]:
+        lines = [f"Here are my top picks for “{query}”{for_you}: {coverage}."]
+    for item, r in zip(ranked_payload(ranked, currency=currency)[:4], ranked[:4], strict=False):
         tag = labels.get(item["badge"] or "", f"#{item['rank']}")
+        if getattr(r, "tier", 1) == 2 and exact:
+            tag = "Close match"
         lines.append(f"• {tag}: **{item['title']}**: {item['why']}")
     lines.append("Tap a product to see all offers, photos and specs, or track the price and I'll tell you when it "
                  "drops.")
@@ -128,10 +173,13 @@ def template_answer(query: str, ranked: list[Ranked], providers: dict[str, dict]
 
 
 async def stream_answer(message_id: str, query: str, ranked: list[Ranked], providers: dict[str, dict], *,
-                        where: str | None = None, language: str | None = None, currency: str | None = None) -> str:
+                        where: str | None = None, language: str | None = None, currency: str | None = None,
+                        tried: dict | None = None) -> str:
     """`where` = the user's country name ("Morocco"), only ever mentioned generically; never a store."""
     s = get_settings()
-    if s.llm_enabled and ranked:
+    has_close = any(getattr(r, "tier", 1) == 2 for r in ranked)
+    # close matches are worded by the template: the "exact model not found" statement must never be skipped
+    if s.llm_enabled and ranked and not has_close:
         try:
             offers, stores = _coverage(ranked)
             data = json.dumps(ranked_payload(ranked, currency=currency), ensure_ascii=False)
@@ -139,16 +187,17 @@ async def stream_answer(message_id: str, query: str, ranked: list[Ranked], provi
                 {"role": "system", "content": ANSWER_SYSTEM},
                 {"role": "user", "content": f"Request: {query}\nUser's language: {language or 'same as the request'}"
                                             f"\nUser shops from: {where or 'unknown'}\n"
-                                            f"Compared {offers} offers from {stores} trusted stores.\n"
-                                            f"{len(ranked)} product(s) matched the request well enough to show"
-                                            f" (say the real number; never pretend there are more).\n"
+                                            f"{len(ranked)} product(s) with {offers} offers from {stores} trusted "
+                                            f"store(s) matched the request well enough to show"
+                                            f" (say the real numbers; never pretend there are more).\n"
                                             f"Ranked data (JSON):\n"
                                             f"{data}"},
             ]
             return await _pump(message_id, llm.stream(msgs), clean=lambda t: scrub_stores(t, providers))
         except Exception as e:  # noqa: BLE001
             log.warning("LLM answer failed, using template: %s", e)
-    return await _pump(message_id, _fake_stream(template_answer(query, ranked, where=where, currency=currency)))
+    return await _pump(message_id, _fake_stream(template_answer(query, ranked, where=where, currency=currency,
+                                                                 tried=tried)))
 
 
 # ------------------------------------------------------------------ chat replies

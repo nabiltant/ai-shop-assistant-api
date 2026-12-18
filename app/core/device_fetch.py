@@ -52,7 +52,7 @@ from typing import Any
 from urllib.parse import quote, quote_plus, urljoin, urlparse
 
 from app.config import get_settings
-from app.core import fx
+from app.core import fx, relevance
 from app.core.executors.page_images import _LD_JSON, _meta_images, normalize
 from app.core.links import _ALI_ID, _ASIN, amazon_domain
 from app.core.regions import EUROZONE, STORE_CURRENCY, cc, pick_providers, shopping_region
@@ -300,10 +300,48 @@ def _job(provider: dict, kind: str, url: str, host: str, extractor: str, country
     return job
 
 
+# Result page N of a search URL, per store family (the widening wave asks for page 2 of stores that returned many
+# raw items but few relevant ones). Best effort like the rest of the URL rules.
+_PAGE_PARAM = {"amazon": "page", "aliexpress": "page", "ebay": "_pgn", "walmart": "page", "bestbuy": "cp",
+               "mediamarkt": "page", "steam": "page", "generic": "page"}
+PAGE_SIZE_GOOGLE = 10
+
+
+def paged_url(fam: str | None, url: str, page: int) -> str:
+    """`url` for result page `page` (1 = unchanged). Families without a known paging parameter stay on page 1."""
+    if page <= 1 or not fam:
+        return url
+    if fam == "google":
+        return re.sub(r"[&?]start=\d+", "", url) + f"&start={(page - 1) * PAGE_SIZE_GOOGLE}"
+    param = _PAGE_PARAM.get(fam)
+    if not param:
+        return url
+    url = re.sub(rf"([&?]){param}=\d+&?", r"\1", url).rstrip("?&")
+    return f"{url}{'&' if '?' in url else '?'}{param}={page}"
+
+
+def supports_paging(provider: dict | None) -> bool:
+    fam = family_of(provider)
+    return bool(fam and (fam == "google" or fam in _PAGE_PARAM))
+
+
 def build_job(provider: dict, profile: dict, kind: str = "search", *, query: str | None = None,
-              url: str | None = None) -> dict | None:
+              url: str | None = None, page: int = 1) -> dict | None:
     """A device_fetch_jobs row (without user / search ids) for this store, localized for the user. None when the
-    store has no device support, isn't meant for the user's country, or the product URL can't be localized."""
+    store has no device support, isn't meant for the user's country, or the product URL can't be localized.
+    `page` > 1 = the next result page of a search job (stores without a paging rule return None for it)."""
+    if page > 1:
+        if kind == "product" or not supports_paging(provider):
+            return None
+        job = _build_job(provider, profile, kind, query=query, url=url)
+        if job:
+            job["url"] = paged_url(family_of(provider), job["url"], page)
+        return job
+    return _build_job(provider, profile, kind, query=query, url=url)
+
+
+def _build_job(provider: dict, profile: dict, kind: str = "search", *, query: str | None = None,
+               url: str | None = None) -> dict | None:
     fam = family_of(provider)
     if not fam:
         return None
@@ -710,6 +748,9 @@ def _currency_of(raw: dict, page_currency: str | None, page_source: str | None) 
     return None, "unknown"
 
 
+_MEDIA_URL = relevance.MEDIA_URL
+
+
 def clean_item(raw: Any, *, base: str, allowed_host: str, page_currency: str | None,
                page_currency_source: str | None = None) -> dict | None:
     """One item from the phone -> a DiscoverItem-compatible dict, or None when it must be dropped."""
@@ -720,6 +761,8 @@ def clean_item(raw: Any, *, base: str, allowed_host: str, page_currency: str | N
         return None
     url = _abs(raw.get("url"), base)
     if not url or not host_matches(_host(url), allowed_host):
+        return None
+    if _MEDIA_URL.search(url):  # movies / series / e-books / audio: this app sells physical products only
         return None
     currency, currency_source = _currency_of(raw, page_currency, page_currency_source)
     price = _num(raw.get("price"))

@@ -575,3 +575,51 @@ def test_test_endpoint_reports_what_each_store_was_asked_for(client, fake):
     assert by["ebay"]["requested_currency"] == "EUR" and by["ebay"]["currency_honoured"] is False
     assert by["google_shopping"]["requested_currency"] == "EUR"
     assert by["google_shopping"]["currency_honoured"] is False
+
+
+# ------------------------------------------------------------------------------------------------ widening
+async def test_widening_wave_asks_the_phone_for_page_two_and_more(fake, monkeypatch):
+    """First wave: every store gives 12 raw items, 1 relevant. The second wave loads page 2 through the phone
+    (and the unused store) until 10 relevant products exist; every job ends in a final state."""
+    from app.api import device as api
+    from app.core.orchestrator import run_search
+    from app.deps import CurrentUser
+
+    monkeypatch.setenv("WIDEN_BUDGET_S", "8")
+    monkeypatch.setenv("DEVICE_FETCH_WAIT_S", "4")
+    get_settings.cache_clear()
+    user, counter = CurrentUser(id=USER), [0]
+
+    def item(host: str, title: str) -> dict:
+        counter[0] += 1
+        return {"title": title, "url": f"https://www.{host}/dp/B0W{counter[0]:06d}", "price": 150 + counter[0],
+                "currency": "EUR", "image": f"https://img.example.com/{counter[0]}.jpg"}
+
+    async def phone(stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            for j in [j for j in fake.t("device_fetch_jobs") if j["status"] == "queued"]:
+                await api.claim(j["id"], user=user)
+                host, page2 = j["allowed_host"], "page=2" in j["url"] or "_pgn=2" in j["url"] or "start=10" in j["url"]
+                n = counter[0]
+                items = ([item(host, f"MSI GeForce GTX 1060 Ti X{n}{k} 6GB Graphics Card") for k in range(4)] if page2
+                         else [item(host, f"EVGA GeForce GTX 1060 Ti Y{n} 6GB")]
+                         + [item(host, f"GTX 1060 Sticker Decal QTY {k}") for k in range(11)])
+                await api.result(j["id"], api.DeviceResult(ok=True, final_url=j["url"], items=items,
+                                                           page_language="en", page_currency="EUR"), user=user)
+            await asyncio.sleep(0.01)
+
+    search = await _search(fake, "gtx 1060 ti")
+    stop = asyncio.Event()
+    task = asyncio.create_task(phone(stop))
+    try:
+        await run_search(search["id"])
+    finally:
+        stop.set()
+        await task
+    jobs = fake.t("device_fetch_jobs")
+    assert any("page=2" in j["url"] or "_pgn=2" in j["url"] for j in jobs)  # the next result pages were asked
+    assert all(j["status"] in ("done", "expired") for j in jobs)  # nothing left queued or claimed
+    rows = fake.t("search_results")
+    assert len(rows) == 10 and len({r["product_id"] for r in rows}) == 10
+    done = [v for t, v in fake.updates if t == "searches" and v.get("status") == "completed"]
+    assert len(done) == 1 and fake.t("searches")[0]["progress"] == 100

@@ -298,6 +298,7 @@ async def test_exploration_failure_counts_and_never_raises(fake, monkeypatch):
 async def test_search_uses_markets_and_records_results(fake, monkeypatch):
     """discover(): stores come from the market rows; every store's outcome lands back in its row."""
     monkeypatch.setenv("MAX_PROVIDERS_PER_SEARCH", "3")
+    monkeypatch.setenv("WIDEN_BUDGET_S", "0")  # this test is about the first wave's store choice
     get_settings.cache_clear()
     fake.t("providers").clear()
     fake.t("providers").extend(dict(p) for p in PROVIDERS)
@@ -461,12 +462,15 @@ async def test_onboard_country_stops_at_daily_token_budget(onboarding_env, monke
     fake, asked, learned = onboarding_env
     monkeypatch.setenv("ONBOARD_DAILY_TOKEN_BUDGET", "5000")
     get_settings.cache_clear()
-    await fake.insert("agent_setup_runs", {"step": "learn", "tokens_used": 5000})
+    recent = (datetime.now(UTC) - timedelta(hours=3)).isoformat()
+    await fake.insert("country_onboarding", {"country": "US", "status": "done", "tokens_used": 5000,
+                                              "finished_at": recent})
     await fake.insert("country_onboarding", {"country": "MA", "status": "pending"})
     res = await onboard.onboard_country("MA")
     assert asked == [] and learned == [] and res["status"] == "pending" and "budget" in res["error"]
+    assert "used 5000 of 5000" in res["error"]
     # budget reached in the middle of a run: discovery paid, the learn step stops
-    fake.t("agent_setup_runs").clear()
+    fake.t("country_onboarding")[:] = [r for r in fake.t("country_onboarding") if r["country"] == "MA"]
     monkeypatch.setenv("ONBOARD_DAILY_TOKEN_BUDGET", "900")
     get_settings.cache_clear()
     await onboard.onboard_country("MA")
@@ -531,3 +535,149 @@ async def test_admin_markets_endpoints(fake, hermes_http, monkeypatch):
         assert c.post("/v1/admin/markets/onboard", json={"country": "MA"}, headers=h).json()["queued"] is False
         assert c.post("/v1/admin/markets/onboard", json={"country": "MAR"}, headers=h).status_code == 422
         assert [o["country"] for o in c.get("/v1/admin/markets", headers=h).json()["onboarding"]] == ["MA"]
+
+
+# ------------------------------------------------------------------------------------------------ regressions
+async def test_old_setup_runs_do_not_block_onboarding(onboarding_env):
+    """Production bug: 'daily token budget exhausted' with nothing spent by onboarding today. Old provider setup
+    runs (earlier days, and runs today that are not onboarding) must not count against the onboarding budget."""
+    fake, asked, learned = onboarding_env
+    old = (datetime.now(UTC) - timedelta(days=3)).isoformat()
+    for _ in range(5):
+        await fake.insert("agent_setup_runs", {"step": "learn", "tokens_used": 500_000, "started_at": old})
+    await fake.insert("country_onboarding", {"country": "US", "status": "done", "tokens_used": None,
+                                              "finished_at": datetime.now(UTC).isoformat()})  # NULL counts as 0
+    await fake.insert("country_onboarding", {"country": "DE", "status": "done", "tokens_used": 900_000,
+                                              "finished_at": old})  # outside the 24h window
+    await fake.insert("country_onboarding", {"country": "MA", "status": "pending",
+                                              "error": "daily token budget exhausted; will retry"})
+    st = await onboard.budget_state()
+    assert st["used"] == 0 and st["remaining"] == st["budget"]
+    await onboard.onboard_country("MA")
+    assert len(asked) == 1 and learned  # it ran
+
+
+async def test_ignore_budget_runs_anyway(onboarding_env, monkeypatch):
+    fake, asked, _ = onboarding_env
+    monkeypatch.setenv("ONBOARD_DAILY_TOKEN_BUDGET", "10")
+    get_settings.cache_clear()
+    await fake.insert("country_onboarding", {"country": "US", "status": "done", "tokens_used": 50,
+                                              "finished_at": datetime.now(UTC).isoformat()})
+    await fake.insert("country_onboarding", {"country": "MA", "status": "pending"})
+    assert (await onboard.onboard_country("MA"))["status"] == "pending" and asked == []
+    await onboard.onboard_country("MA", ignore_budget=True)
+    assert len(asked) == 1
+
+
+async def test_hermes_empty_seeds_known_stores_and_backs_off(onboarding_env, monkeypatch):
+    fake, asked, _ = onboarding_env
+
+    async def ask(prompt, *, timeout, session=None, on_text=None):
+        asked.append(prompt)
+        return {"stores": []}, 100, "text"
+
+    monkeypatch.setattr(agent_setup, "_ask", ask)
+    await fake.insert("country_onboarding", {"country": "MA", "status": "pending"})
+    res = await onboard.onboard_country("MA")
+    by = {r["provider_id"]: r for r in fake.t("provider_markets")}
+    assert {"avito_ma", "jumia_ma", "electroplanet_ma"} <= set(by)
+    assert all(r["status"] in ("candidate", "testing", "active") for r in by.values())
+    ob = fake.t("country_onboarding")[0]
+    assert res["status"] == "failed" and ob["status"] == "failed" and "no stores" in ob["error"]
+    assert "(attempt 1)" in ob["error"] and ob["next_refresh_at"]
+    # next failures wait longer: 1 h, 6 h, 24 h (max)
+    assert [onboard.retry_delay(n) for n in (1, 2, 3, 9)] == [timedelta(hours=h) for h in (1, 6, 24, 24)]
+    await onboard.onboard_country("MA")
+    assert "(attempt 2)" in fake.t("country_onboarding")[0]["error"]
+    assert len(asked) == 2  # Hermes is asked again (no 'resumes later' shortcut)
+
+
+async def test_hermes_error_does_not_leave_country_pending_without_stores(onboarding_env, monkeypatch):
+    fake, _, _ = onboarding_env
+
+    async def boom(*a, **k):
+        raise RuntimeError("hermes down")
+
+    monkeypatch.setattr(agent_setup, "_ask", boom)
+    monkeypatch.setattr(markets, "probe_server", lambda *a, **k: _none())
+    await fake.insert("country_onboarding", {"country": "FR", "status": "pending"})
+    res = await onboard.onboard_country("FR")
+    assert res["status"] == "failed" and "hermes down" in res["error"]
+    assert {"leboncoin_fr", "fnac"} <= {r["provider_id"] for r in fake.t("provider_markets")}
+
+
+async def _none():
+    return markets.Probe(state="error", error="x")
+
+
+def test_known_stores_are_well_formed():
+    from app.agent import known_stores
+
+    for c, entries in known_stores.KNOWN.items():
+        out = onboard.parse_stores({"stores": [{"name": n, "domain": d, "kind": "local", "search_url": t}
+                                               for n, d, t, _ in entries]}, c, 99)
+        assert len(out) == len(entries) and all(o["template"] for o in out), c
+
+
+def test_scout_prompt_covers_local_classifieds_and_global():
+    from app.agent import prompts
+
+    p = prompts.market_scout_prompt("MA", "Morocco", ["amazon.com"], 25)
+    for word in ("CLASSIFIEDS", "Avito", "GLOBAL", "confidence", "{q}", "at most 25"):
+        assert word in p
+
+
+# ------------------------------------------------------------------------------------------------ per-path health
+def test_server_fail_with_working_device_keeps_market_active():
+    row = mk("aliexpress", "*", "degraded", "server", fail_count=5, consecutive_fails=3,
+             device_ok_count=0, device_fail_count=0, server_ok_count=0, server_fail_count=5)
+    u = apply_result(row, "ok", items=20, relevance_score=0.9, via="device")
+    assert u["status"] == "active" and u["via"] == "both" and u["device_ok_count"] == 1
+    row = {**row, **u}
+    u = apply_result(row, "fail", error="no products", via="server")
+    assert u["status"] == "active" and u.get("consecutive_fails", 0) == 0
+    assert u["server_fail_count"] == 6 and u["fail_count"] == row["fail_count"] + 1
+    for _ in range(10):  # the server path keeps failing: still healthy, the phone delivers
+        row = {**row, **apply_result(row, "fail", error="no products", via="server")}
+    assert row["status"] == "active"
+
+
+def test_all_paths_failing_degrades():
+    row = mk("x", "US", "active", "both", device_ok_count=2, device_fail_count=0, server_ok_count=2,
+             server_fail_count=0)
+    for _ in range(3):  # a failure of every path (no single path reported)
+        row = {**row, **apply_result(row, "fail", error="boom")}
+    assert row["status"] == "degraded" and row["device_fail_count"] == 3 and row["server_fail_count"] == 3
+    row = mk("y", "US", "active", "server", server_ok_count=5)  # server-only market: a server fail counts
+    for _ in range(3):
+        row = {**row, **apply_result(row, "fail", via="server")}
+    assert row["status"] == "degraded"
+
+
+def test_path_counters_optional_without_migration():
+    row = mk("z", "US", "degraded", "device", success_count=4)  # no *_count columns in the row
+    u = apply_result(row, "fail", via="server")  # via 'device' + successes: the phone path works
+    assert "server_fail_count" not in u and u.get("status", "degraded") != "blocked"
+    assert all(k not in u for k in ("device_ok_count", "server_ok_count"))
+
+
+async def test_admin_markets_shows_budget(fake, hermes_http, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("ADMIN_API_KEY", "k")
+    monkeypatch.setenv("INLINE_WORKER", "false")
+    monkeypatch.setenv("ONBOARD_DAILY_TOKEN_BUDGET", "1000")
+    get_settings.cache_clear()
+    fake.t("country_onboarding").append({"country": "MA", "status": "done", "tokens_used": 300,
+                                         "finished_at": datetime.now(UTC).isoformat(), "requested_at": None})
+    from app.main import app
+
+    h = {"X-Admin-Key": "k"}
+    with TestClient(app) as c:
+        b = c.get("/v1/admin/markets", params={"country": "MA"}, headers=h).json()["budget"]
+        assert b == {"used": 300, "budget": 1000, "remaining": 700, "window_hours": 24}
+        r = c.post("/v1/admin/markets/onboard", json={"country": "MA"}, headers=h)
+        assert r.json()["queued"] is False  # cooldown (done, next refresh far away)
+        r = c.post("/v1/admin/markets/onboard", json={"country": "MA", "force": True, "ignore_budget": True},
+                   headers=h)
+        assert r.json()["queued"] is True

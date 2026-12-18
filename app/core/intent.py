@@ -300,6 +300,11 @@ Return ONLY a JSON object:
                      "days_of_week": [0-6, 0=Sunday], "cron_expression": null}}
 kind=research when the message is about a product the user may want to buy, compare or price-check
   (a product name or category, a brand, a model number, a budget, "find / buy / best / compare ...").
+  Only PHYSICAL products qualify. "query" is the product phrase ONLY: no "I want", "only", "looking for", no
+  country / city ("in Morocco"), no budget; fix obvious typos ("Facia Logan" -> "Dacia Logan", "iphon" ->
+  "iphone"). People, places and abstract words ("girls", "women", "kids", "love", "news", "movies", "music",
+  "jobs", "weather", houses / apartments) are NOT products: kind=chat. Broad discovery without a product
+  ("latest and best products", "what should I buy") is kind=chat that asks which category.
 kind=schedule when the user asks for something recurring (every day / week / morning, remind me...).
 kind=chat for greetings, thanks, small talk, questions about the assistant, and general questions with no
   product in them. When unsure, use chat.
@@ -485,7 +490,7 @@ def pretty(query: str) -> str:
             out.append(w.upper())
         elif low in _LINE_SUFFIX and (prev in _LINES or prev in _BRAND_LOOKUP or re.search(r"\d", prev)
                                       or prev in _LINE_SUFFIX):
-            out.append(low.capitalize() if low not in ("se", "fe", "ti") else low.upper())
+            out.append(low.upper() if low in ("se", "fe") else low.capitalize())
         elif low in _LINES or low in _BRAND_LOOKUP:
             out.append(low.capitalize())
         else:
@@ -558,7 +563,30 @@ def is_sentence(text: str, sig: "Signals | None" = None) -> bool:
 
 def rule_based(message: str, default_currency: str = "EUR") -> Intent:
     """chat | research | schedule from the rules (the LLM-free path). `mode` is filled for research intents."""
-    return set_mode(_rule_based(message, default_currency))
+    return set_mode(_vet(_rule_based(message, default_currency), message))
+
+
+def _vet(intent: Intent, message: str) -> Intent:
+    """Smart product check on a rule-based research intent (app/core/product_lexicon.py): non-products ("girls")
+    and discovery requests ("latest and best products") become chat (the chat turn then asks / suggests), and the
+    query becomes the extracted product phrase ("I want only gtx 1060 ti GPU" -> "gtx 1060 ti gpu")."""
+    if intent.kind != "research" or intent.followup:
+        return intent
+    from app.core import product_lexicon as lex
+
+    try:
+        an = lex.analyze(message, intent.language or "en")
+    except Exception:  # noqa: BLE001 - the vetting must never break the chat
+        log.exception("product vetting failed")
+        return intent
+    if an.action in ("clarify", "discover"):
+        return Intent(kind="chat", query=message, currency=intent.currency, language=intent.language)
+    ex = an.extraction
+    if an.action == "research" and ex.phrase:
+        intent.query = ex.phrase
+        intent.category = ex.category or intent.category
+        intent.brands = list(dict.fromkeys([*intent.brands, *ex.brands]))
+    return intent
 
 
 def _rule_based(message: str, default_currency: str = "EUR") -> Intent:
@@ -617,6 +645,23 @@ def _rule_based(message: str, default_currency: str = "EUR") -> Intent:
     return chat()
 
 
+def _llm_safety_net(intent: Intent, message: str) -> Intent:
+    """The LLM's research query is checked like a rule-based one: people / abstract words are never researched and
+    country words / wrappers do not stay in the product phrase."""
+    from app.core import product_lexicon as lex
+
+    try:
+        ex = lex.extract_product(intent.query, language="en")
+    except Exception:  # noqa: BLE001
+        return intent
+    if ex.verdict == "no":
+        return Intent(kind="chat", query=message, currency=intent.currency, language=intent.language,
+                      country=intent.country)
+    if ex.verdict == "yes" and ex.phrase:
+        intent.query = ex.phrase
+    return intent
+
+
 async def parse(message: str, *, history: list[dict] | None = None, currency: str = "EUR",
                 country: str | None = None, context: "ConversationContext | None" = None,
                 use_llm: bool = True) -> Intent:
@@ -659,6 +704,8 @@ async def parse(message: str, *, history: list[dict] | None = None, currency: st
                     intent.query = message
             if intent.kind == "schedule" and intent.schedule is None:
                 intent.kind = "research"
+            if intent.kind == "research" and not intent.followup:
+                intent = _llm_safety_net(intent, message)
             return set_mode(intent)
         except Exception as e:  # noqa: BLE001 - always fall back, never fail the chat
             log.warning("LLM intent parsing failed, using rules: %s", e)

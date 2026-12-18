@@ -305,10 +305,21 @@
     return d ? parseInt(d, 10) : null;
   }
 
+  // This app sells PHYSICAL products: movies / series / e-books / audio pages are never results
+  // (mirrored by relevance.MEDIA_URL on the server, which re-checks every item).
+  var MEDIA_URL = /\/gp\/video\/|\/video\/detail|\/prime-?video|primevideo\.|\/amazon-video|ref=atv_|\/kindle-dbs\/|\/gp\/kindle|\/ebooks?\/|\/e-books?\/|\/audible|audible\.[a-z.]+\/|\/audiobooks?\/|netflix\.com|spotify\.com|\/movies?\/|\/tv-shows?\//i;
+  var MEDIA_BADGE = /prime video|kindle edition|kindle ebook|audible|audiobook|amazon music|buy episodes|rent or buy/i;
+  function isMediaCard(card) {
+    if (!card) return false;
+    var hit = qa('a[href]', card).some(function (a) { return MEDIA_URL.test(a.getAttribute('href') || ''); });
+    return hit || MEDIA_BADGE.test(clean(card.textContent).slice(0, 600));
+  }
+
   function finalize(items) {
     var seen = {}, out = [];
     (items || []).forEach(function (it) {
       if (!it || !it.url || !it.title || it.title.length < 2 || seen[it.url]) return;
+      if (MEDIA_URL.test(it.url)) return;
       seen[it.url] = 1;
       out.push(it);
     });
@@ -449,7 +460,7 @@
   async function amazonSearch() {
     var sel = 'div.s-result-item[data-asin]:not([data-asin=""])[data-component-type="s-search-result"], div[data-asin]:not([data-asin=""]).s-result-item';
     await waitFor(function () { return qa(sel).length > 0; });
-    var cards = qa(sel);
+    var cards = qa(sel).filter(function (c) { return !isMediaCard(c); });
     return cards.map(function (c) {
       var asin = c.getAttribute('data-asin');
       var h2 = q('h2', c);

@@ -228,6 +228,19 @@ def _is_new_product(text: str, sig: intent_mod.Signals, base: Intent) -> bool:
     return False
 
 
+def _is_same_product_again(text: str, sig: intent_mod.Signals, base: Intent) -> bool:
+    """The message just names the conversation's current product again (no budget / "cheaper" change)."""
+    if sig.budget is not None or _CHEAPER.search(text):
+        return False
+    from app.core import product_lexicon as lex
+
+    try:
+        ex = lex.extract_product(text)
+        return ex.verdict == "yes" and bool(ex.phrase) and lex.same_product(ex.phrase, base.query)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _brand_name(raw: str) -> str | None:
     raw = raw.strip(" ?.!,'\"")
     words = raw.split()
@@ -434,6 +447,8 @@ def detect(message: str, ctx: ConversationContext | None) -> Intent | None:
     if ctx.results and is_feedback(text, sig):  # criticism of the previous answer: never a product query
         return Intent(kind="answer", query=base.query, currency=base.currency,
                       followup=FollowUp(type="feedback", feature=text[:300]))
+    if _is_same_product_again(text, sig, base):
+        return None  # "gtx 1060 ti" again: not a refinement; the chat turn reuses the research already done
     if _is_new_product(text, sig, base):
         return None
     if ctx.results:

@@ -3,12 +3,15 @@
 Relevance first: every candidate goes through `app/core/relevance.py` and is DROPPED when it doesn't really
 match what the user asked for (accessories, magazines, other models, other brands). What survives is scored
 with relevance as the dominant term, so a weakly matching product can never outrank a strongly matching one,
-and at most `MAX_RESULTS` (10) products are ever returned for a search.
+and at most `MAX_RESULTS` (10) products are ever returned for a search. For a named model, EXACT matches
+(tier 1) always come before CLOSE ones (tier 2: same base model, other variant); broad searches spread the top 10
+over several stores instead of showing one store's listings only.
 """
 
 import logging
 import math
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 
 from app.config import get_settings
@@ -67,6 +70,7 @@ class Ranked:
     store_ids: set = field(default_factory=set)
     parts: dict = field(default_factory=dict)
     relevance: float = 1.0          # 0..1 match with the user's query (app/core/relevance.py)
+    tier: int = 1                   # 1 = exact match, 2 = close match (same base model, other variant)
     relevance_reason: str = ""      # why it matched / what was missing (logged, useful in tests)
 
     @property
@@ -142,11 +146,21 @@ def _rating_score(product: dict) -> float:
     return float(r) / 5 * 0.7 + confidence * 0.3
 
 
-def judge_products(products: list[dict], intent: Intent) -> dict[str, relevance.RelevanceVerdict]:
-    """Relevance verdict per product id (see app/core/relevance.judge)."""
+def judge_brands(intent: Intent) -> list[str]:
+    """Brands that decide relevance: the ones the user typed (an LLM-inferred "Nvidia" must not drop EVGA cards)."""
+    return relevance.effective_brands(intent.query, intent.brands, bool(getattr(intent, "followup", None)))
+
+
+def judge_products(products: list[dict], intent: Intent,
+                   offers_by_product: dict[str, list[dict]] | None = None) -> dict[str, relevance.RelevanceVerdict]:
+    """Relevance verdict per product id (see app/core/relevance.judge). Offer URLs are part of the judgement
+    (a `/gp/video/` page is a movie whatever its title says)."""
     mode = intent_mode(intent)
-    return {p["id"]: relevance.judge(p.get("title") or "", intent.query, mode=mode, brands=intent.brands,
-                                     must_have=intent.must_have, product_brand=p.get("brand"))
+    brands = judge_brands(intent)
+    return {p["id"]: relevance.judge(p.get("title") or "", intent.query, mode=mode, brands=brands,
+                                     must_have=intent.must_have, product_brand=p.get("brand"),
+                                     urls=[o.get("url") for o in (offers_by_product or {}).get(p["id"], [])
+                                           if o.get("url")])
             for p in products}
 
 
@@ -155,7 +169,7 @@ def intent_mode(intent: Intent) -> str:
     mode = getattr(intent, "mode", None)
     if mode in ("specific", "broad"):
         return mode
-    return relevance.query_mode(intent.query, intent.brands)
+    return relevance.query_mode(intent.query, judge_brands(intent))
 
 
 def _dedupe(rows: list[Ranked]) -> list[Ranked]:
@@ -168,7 +182,8 @@ def _dedupe(rows: list[Ranked]) -> list[Ranked]:
     seen: dict[str, Ranked] = {}
     for r in rows:
         keep = seen.get(key(r))
-        if keep is None or (r.relevance, r.offer_count, r.score) > (keep.relevance, keep.offer_count, keep.score):
+        if keep is None or (-r.tier, r.relevance, r.offer_count, r.score) > (-keep.tier, keep.relevance,
+                                                                             keep.offer_count, keep.score):
             seen[key(r)] = r
     return [r for r in rows if seen.get(key(r)) is r]
 
@@ -186,7 +201,7 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
         products = kept or products
 
     # Relevance gate: junk never reaches the ranking (nothing is padded back in - a short, honest list is better)
-    verdicts = judge_products(products, intent)
+    verdicts = judge_products(products, intent, offers_by_product)
     for p in products:
         v = verdicts[p["id"]]
         if not v.ok:
@@ -195,7 +210,7 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
         offers = offers_by_product.get(p["id"], [])
         rows.append(Ranked(product=p, best_offer=best_offer(offers), score=0, offer_count=len(offers),
                            store_ids={o.get("provider_id") for o in offers},
-                           relevance=v.score, relevance_reason=v.reason))
+                           relevance=v.score, relevance_reason=v.reason, tier=v.tier or 1))
     if not rows:
         return []
 
@@ -228,7 +243,10 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
     # Relevance band first, score second: a weak match can never outrank a strong one. In 'specific' mode the
     # product offered by the most stores comes first, so the user compares the SAME product's prices.
     specific = intent_mode(intent) == "specific"
-    rows.sort(key=lambda x: (_band(x.relevance), x.store_count if specific else 0, x.score), reverse=True)
+    rows.sort(key=lambda x: (x.tier == 1, _band(x.relevance), x.store_count if specific else 0, x.score),
+              reverse=True)
+    if not specific:
+        rows = _spread_over_stores(rows)
     _trust_top(rows)
     rows = rows[: result_cap()]
     for i, r in enumerate(rows, start=1):
@@ -237,6 +255,24 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
     for r in rows:
         r.reason = _reason(r, providers, currency)
     return rows
+
+
+def _store_of(r: Ranked) -> str:
+    return str((r.best_offer or {}).get("provider_id") or "")
+
+
+def _spread_over_stores(rows: list[Ranked], penalty: float = 6.0) -> list[Ranked]:
+    """Broad searches: within the same tier / relevance band, the next card prefers a store that has few cards
+    already (each card from a store costs `penalty` score points), so the top 10 is not one marketplace's page."""
+    if len({_store_of(r) for r in rows}) < 2:
+        return rows
+    left, out, used = list(rows), [], Counter()
+    while left:
+        best = max(left, key=lambda r: (r.tier == 1, _band(r.relevance), r.score - penalty * used[_store_of(r)]))
+        left.remove(best)
+        used[_store_of(best)] += 1
+        out.append(best)
+    return out
 
 
 def _band(rel: float) -> float:
@@ -251,7 +287,7 @@ def _trust_top(rows: list[Ranked]) -> None:
     if not is_unrated(top.product.get("rating"), top.product.get("review_count")):
         return
     for i, r in enumerate(rows[1:], start=1):
-        if _band(r.relevance) < _band(top.relevance):
+        if _band(r.relevance) < _band(top.relevance) or r.tier != top.tier:
             return
         if is_solid(r.product.get("rating"), r.product.get("review_count")):
             rows.insert(0, rows.pop(i))

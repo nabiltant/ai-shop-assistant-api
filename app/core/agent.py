@@ -38,7 +38,10 @@ Every turn, return ONLY one JSON object (no prose around it):
 {"kind": "chat" | "research" | "schedule" | "answer",
  "reply": "<your message to the user>",
  "language": "<ISO 639-1 code of the user's language>",
- "intent": {"query": "<short product search terms in ENGLISH, no budget words>",
+ "intent": {"product": true | false,
+            "query": "<ONLY the product phrase in ENGLISH: no budget words, no 'I want / only / looking for', no
+                      country or city>",
+            "corrected_from": "<the misspelled words as the user typed them, when you fixed a typo, else null>",
             "title": "<short product title for the card, in the user's language>",
             "category": "electronics|fashion|home|beauty|sports|toys|grocery|other|null",
             "budget_max": <number or null>, "currency": "<ISO code>",
@@ -52,6 +55,23 @@ Every turn, return ONLY one JSON object (no prose around it):
  "quick_replies": ["<2-4 very short suggestions the user might tap next, in their language>"],
  "memory": {"name": "<user's name if they just told you, else null>", "country": "<or null>",
             "likes": ["<things they just said they like/prefer>"]}}
+
+Is it a product? (decide this FIRST, on every message)
+- intent.product=true only for a PHYSICAL product (or product category / brand / model / vehicle) a person can buy.
+  The query is the product phrase ONLY, never the sentence: "I want only gtx 1060 ti GPU" -> "gtx 1060 ti gpu";
+  "Facia Logan in Morocco" -> "dacia logan" (typo fixed, country removed, corrected_from="Facia Logan");
+  "looking for a red dress under 50" -> "red dress". Keep category nouns that help ("gpu", "phone").
+- People, places and abstract words are NOT products: "girls", "boys", "women", "kids", "friends", "love",
+  "news", "weather", "movies", "music", "jobs", houses / apartments, countries / cities. They never make
+  kind=research: answer with kind=chat and ask what they want to buy ("Are you after a gift, clothes or toys for
+  a girl?"). Combined with a product noun they are fine ("girls shoes", "kids bike", "men's watch").
+- Broad discovery with no product ("latest and best products in Morocco", "what should I buy", "give me ideas")
+  is kind=chat: ask which category (phones, laptops, headphones, shoes, home, beauty) and offer them as
+  quick_replies. Never research the word "products".
+- Fix obvious typos silently in intent.query (facia->dacia, iphon->iphone, samsng->samsung, labtop->laptop) and
+  say in the reply what you assumed ("I assumed you meant **Dacia Logan**").
+- If the product was already researched in this conversation (see the research above), do not offer it again:
+  kind=answer, or refresh only when the user asks.
 
 Choosing kind:
 - research: the user wants a product you have NOT researched yet ("argan oil", "I want argan oil", "a gift for my
@@ -107,6 +127,7 @@ class AgentTurn:
     title: str | None = None
     quick_replies: list[str] = field(default_factory=list)
     memory: dict = field(default_factory=dict)  # facts learned from this message: name, country, likes
+    corrected_from: str | None = None  # the misspelled words when the model fixed a typo ("Facia Logan")
 
 
 def _context_message(ctx: ConversationContext, currency: str, country: str | None,
@@ -200,6 +221,8 @@ def parse_turn(data: dict, ctx: ConversationContext, currency: str, message: str
     turn = AgentTurn(kind=kind, reply=reply, language=language,
                      quick_replies=_clean_list(data.get("quick_replies"), 4, 40),
                      memory=_clean_memory(data.get("memory")))
+    if kind == "research" and raw.get("product") is False:
+        kind = turn.kind = "chat"  # the model itself says it is not a product (people / abstract / discovery)
     if kind == "research":
         intent = make_intent("research")
         if fu and fu.type == "refine" and base:
@@ -209,6 +232,9 @@ def parse_turn(data: dict, ctx: ConversationContext, currency: str, message: str
             turn.kind = "chat"
             return turn
         turn.intent = intent
+        cf = raw.get("corrected_from")
+        turn.corrected_from = cf.strip()[:60] if isinstance(cf, str) and cf.strip().lower() not in ("", "null",
+                                                                                                    "none") else None
         title = raw.get("title")
         turn.title = title.strip()[:60] if isinstance(title, str) and title.strip() else None
     elif kind == "answer":

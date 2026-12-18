@@ -11,7 +11,11 @@ Everything here is deterministic and language-tolerant:
   - the query's distinctive terms must be represented in the title (IDF-style weights: "argan" / "710" matter
     much more than "professional" / "wireless");
   - items that are accessories FOR the product, or not products at all (magazines, game mods, postcards),
-    are dropped unless the query asked for exactly that.
+    are dropped unless the query asked for exactly that;
+  - this app sells PHYSICAL products: movies / series / music / e-books / digital codes are dropped (by title AND
+    by URL), listings that are really junk (stickers, driver discs, "untested" lots, keyword-stuffed multi-model
+    titles) are dropped, and for a named model the verdict carries a TIER: 1 = exact, 2 = close (same base model,
+    different / missing suffix: "GTX 1060 6GB" for "GTX 1060 Ti"). Ranking shows exact first, then close ones.
 """
 
 import re
@@ -70,6 +74,14 @@ STOP_WORDS: set[str] = {
     "سعر", "شراء",
 }
 
+# Words that must never be "core terms" of a query ("only gtx 1060 ti gpu" is about the GTX 1060 Ti).
+STOP_WORDS |= {
+    "only", "just", "simply", "also", "latest", "newest", "newer", "recent", "exactly", "precisely", "actually",
+    "anything", "something", "pls", "plz",
+    "seulement", "uniquement", "juste", "seul", "seule", "dernier", "derniere", "nur", "bloss", "aktuell",
+    "neueste", "neuste", "solo", "solamente", "ultimo", "فقط",
+}
+
 # Colors / sizes / packaging: never a reason to keep or drop a product.
 COLOR_WORDS: set[str] = {
     "black", "white", "red", "blue", "green", "yellow", "pink", "purple", "grey", "gray", "silver", "gold",
@@ -112,6 +124,8 @@ SYNONYM_GROUPS: dict[str, tuple[str, ...]] = {
     "phone": ("phone", "phones", "smartphone", "smartphones", "telephone", "handy", "movil", "celular", "هاتف",
               "جوال"),
     "tablet": ("tablet", "tablette", "tableta", "لوحي"),
+    "gpu": ("gpu", "gpus", "graphics", "graphic", "videocard", "vga", "grafikkarte", "grafica", "graphique",
+            "graphiques"),
     "tv": ("tv", "television", "televiseur", "televisor", "fernseher", "تلفاز", "تلفزيون"),
     "monitor": ("monitor", "monitors", "screen", "ecran", "bildschirm", "pantalla", "شاشة"),
     "camera": ("camera", "cameras", "kamera", "appareil", "كاميرا"),
@@ -185,30 +199,151 @@ for _names in (
 # Conversational filler that stores should never see as keywords.
 _FILLER_PHRASES = (
     "for me", "near me", "around me", "in my country", "pour moi", "pres de moi", "fur mich", "in meiner nahe",
-    "para mi", "cerca de mi", "close to me", "delivered to me", "shipped to me",
+    "para mi", "cerca de mi", "close to me", "delivered to me", "shipped to me", "brand new",
 )
 _FILLER_WORDS = {"in", "at", "from", "near", "me", "my", "please", "pls", "here", "around", "nearby", "within",
                  "dans", "chez", "moi", "ici", "pres", "bei", "mir", "hier", "aqui", "cerca"}
+# Words that say nothing about the product: stores answered "only gtx 1060 ti gpu" with stickers and bundles.
+_QUERY_FILLER = {"only", "just", "simply", "plz", "some", "any", "the", "latest", "newest", "best", "exactly",
+                 "precisely", "seulement", "uniquement", "juste", "nur", "bloss", "solo", "solamente", "فقط"}
+_ARTICLES_BEFORE_PRODUCT = {"a", "an"}  # dropped unless last ("vitamin a")
+_NEW_KEEP = {"balance", "era", "york", "look", "holland", "castle", "order", "jersey", "zealand", "man", "girl"}
+# "i want ...", "looking for ...", "can you find me ..." at the start of the query
+_LEAD_PHRASE = re.compile(
+    r"^(?:(?:hey|hi|hello|salam|hola)\s+)?(?:i\s+(?:really\s+)?(?:want|need|am looking for|m looking for|d like|"
+    r"would like|am searching for|m searching for|ve been looking for)|(?:can|could) you (?:please )?(?:find|show|get|"
+    r"search for)(?: for)?(?: me)?|do you (?:have|sell)|(?:looking|look|search|searching) for|"
+    r"(?:find|show|give|get) me|je (?:cherche|veux|voudrais)|ich (?:suche|brauche)|busco|quiero|cherche|bghit|بغيت)\s+")
 
 
 def clean_search_text(query: str, country: str | None = None) -> str:
     """The keywords a store should really get: no country / region words, no conversational filler.
 
-    "pc gamer in morocco" -> "pc gamer"; "best laptop for me in Germany" -> "best laptop".
+    "pc gamer in morocco" -> "pc gamer"; "best laptop for me in Germany" -> "laptop";
+    "i want only gtx 1060 ti gpu" -> "gtx 1060 ti gpu".
     Nothing is ever emptied: if the cleanup would remove every word, the original query is kept.
     """
     text = " " + normalize(query) + " "
     for phrase in _FILLER_PHRASES:
         text = text.replace(" " + normalize(phrase) + " ", " ")
+    text = text.strip()
+    for _ in range(2):
+        text = _LEAD_PHRASE.sub("", text).strip()
+    toks = text.split()
     out: list[str] = []
-    for tok in text.split():
-        if tok in COUNTRY_WORDS or tok in _FILLER_WORDS:
+    for i, tok in enumerate(toks):
+        last = i == len(toks) - 1
+        if tok in COUNTRY_WORDS or tok in _FILLER_WORDS or tok in _QUERY_FILLER:
+            continue
+        if tok in _ARTICLES_BEFORE_PRODUCT and not last:
+            continue
+        if tok == "new" and (last or (toks[i + 1] not in _NEW_KEEP)):
             continue
         out.append(tok)
     if country and len(country) == 2:
         out = [t for t in out if t != country.lower()] or out
     cleaned = " ".join(out).strip()
     return cleaned or normalize(query) or query.strip()
+
+
+def typed_brands(query: str, brands: list[str] | None) -> list[str]:
+    """The brands the user really wrote in the query. The LLM happily infers "Nvidia" for "gtx 1060 ti": such a
+    brand must neither be sent to the stores nor decide relevance (an EVGA card is a GTX 1060 too)."""
+    qn = " " + normalize(query) + " "
+    return [b for b in (brands or []) if b and (" " + normalize(b) + " ") in qn]
+
+
+def effective_brands(query: str, brands: list[str] | None, followup: bool = False) -> list[str]:
+    """Brands that count for this search: the typed ones; a follow-up refinement ("only Sony") counts as typed."""
+    return list(brands or []) if followup else typed_brands(query, brands)
+
+
+def store_query(query: str, brands: list[str] | None = None, must_have: list[str] | None = None,
+                country: str | None = None, *, followup: bool = False) -> str:
+    """The exact text sent to the stores: the cleaned query, and nothing the user did not say.
+
+    - no filler / country words (clean_search_text);
+    - a category search ("wireless headphones" + brand Sony from a refinement) keeps its refinements: brands and
+      must-haves are appended as before;
+    - a search for a NAMED MODEL ("gtx 1060 ti") gets neither: an inferred "Nvidia" would only exclude the EVGA /
+      MSI listings, and the model number already names the product."""
+    q = clean_search_text(query, country).strip() or query.strip()
+    low = " " + normalize(q) + " "
+    typed = effective_brands(query, brands)
+    refine = followup or query_mode(q, typed) != "specific"
+    pool = list(brands or []) if refine else typed
+    bs = [b for b in pool[:2] if (" " + normalize(b) + " ") not in low]
+    extras: list[str] = []
+    if refine:
+        extras = [m for m in (must_have or [])[:3]
+                  if (" " + normalize(m) + " ") not in low and not m.lower().startswith("without ")]
+    return " ".join([*bs, q, *extras]).strip()
+
+
+_VARIANT_SUFFIX_RX = r"(?:ti|super|xt|xtx|gt|gte|se|le|oc|fe)"
+_GENERIC_CATEGORY_NOUNS = {"gpu", "gpus", "card", "cards", "graphics", "device", "devices", "product", "products",
+                           "item", "items"}
+
+
+def query_variants(text: str) -> list[str]:
+    """Alternative store searches for a query that found too little: the model token spelled glued / apart
+    ("1060 ti" <-> "1060ti"), and the query without a trailing category noun ("gtx 1060 ti gpu" -> "gtx 1060 ti").
+    The original is never returned; at most 2."""
+    base = normalize(text)
+    out: list[str] = []
+    glued = re.sub(rf"\b(\d{{2,5}}) ({_VARIANT_SUFFIX_RX})\b", r"\1\2", base)
+    unglued = re.sub(rf"\b(\d{{2,5}})({_VARIANT_SUFFIX_RX})\b", r"\1 \2", base)
+    toks = base.split()
+    if len(toks) >= 3 and (toks[-1] in _GENERIC_CATEGORY_NOUNS or toks[-1] in CATEGORY_WORDS):
+        out.append(" ".join(toks[:-1]))
+    for v in (glued, unglued):
+        if v != base:
+            out.append(v)
+    seen: list[str] = []
+    for v in out:
+        if v and v != base and v not in seen:
+            seen.append(v)
+    return seen[:2]
+
+
+_UPPER_LABEL = {"gtx", "rtx", "gpu", "cpu", "ssd", "hdd", "usb", "tv", "led", "oled", "rgb", "gt", "xt", "pc", "ram",
+                "hdmi", "amd", "wifi", "ps5", "ps4"}
+
+
+def query_label(query: str, country: str | None = None) -> str:
+    """The model name as the user would write it in a sentence: "gtx 1060 ti" -> "GTX 1060 Ti"."""
+    toks = clean_search_text(query, country).split()
+    while len(toks) > 2 and toks[-1] in _GENERIC_CATEGORY_NOUNS:
+        toks.pop()  # "gtx 1060 ti gpu" -> "GTX 1060 Ti"
+    words = []
+    for t in toks:
+        words.append(t.upper() if (t in _UPPER_LABEL or any(c.isdigit() for c in t)) else t.capitalize())
+    return " ".join(words)
+
+
+_GROUP_LABEL = {"gpu": "graphics card", "computer": "computer", "headphones": "headphones", "tv": "tv"}
+_HINT_LABEL = {"gtx": "graphics card", "rtx": "graphics card", "geforce": "graphics card",
+               "radeon": "graphics card", "iphone": "smartphone", "galaxy": "smartphone", "airpods": "earbuds"}
+
+
+def suggest_queries(query: str, country: str | None = None) -> list[str]:
+    """Up to 2 concrete searches to try after nothing matched: the same product without its variant suffix /
+    last word, and its broader category ("graphics card")."""
+    toks = clean_search_text(query, country).split()
+    out: list[str] = []
+    no_suffix = [t for t in toks if not re.fullmatch(_VARIANT_SUFFIX_RX, t)]
+    if no_suffix and no_suffix != toks:
+        out.append(" ".join(no_suffix))
+    elif len(toks) >= 3:
+        out.append(" ".join(toks[:-1]))
+    for t in toks:
+        group = WORD_GROUP.get(t)
+        label = _HINT_LABEL.get(t) or (_GROUP_LABEL.get(group, group) if group else None)
+        if label and not any(c.isdigit() for c in t):
+            if label not in out and label != " ".join(toks):
+                out.append(label)
+            break
+    return out[:2]
 
 
 # --------------------------------------------------------------------------- model tokens / query mode
@@ -254,7 +389,8 @@ def query_mode(query: str, brands: list[str] | None = None) -> str:
     Signals (all computed from the cleaned query):
       - a model token (alphanumeric 'xm5' / 'a2342' / 'rtx4070', a capacity '256gb' / '50ml', or a bare 2-5
         digit number that is not a year), AND
-      - either a known brand from the intent, or at least 3 content words (a full product name).
+      - either a known brand from the intent, or a product-line word + model ("gtx 1060"), or at least 2
+        content words (a full product name).
     Everything else - categories, "best X", "X for Y", opinion questions - stays 'broad'.
     """
     content = content_tokens(query)
@@ -264,6 +400,8 @@ def query_mode(query: str, brands: list[str] | None = None) -> str:
     words = [t for t in content if not is_model_token(t) and t not in GENERIC_WORDS]
     if brands:
         return "specific"
+    if len(words) == 1 and words[0] not in CATEGORY_WORDS and words[0] not in COLOR_WORDS:
+        return "specific"  # "gtx 1060", "iphone 15": a product line + its model number
     return "specific" if len(words) >= 2 else "broad"
 
 
@@ -275,6 +413,8 @@ ACCESSORY_NOUNS: set[str] = {
     "etui", "housse", "coque", "coques", "support", "protection", "rechange", "remplacement", "sangle",
     "hulle", "huelle", "schutzhulle", "schutzfolie", "halterung", "halter", "ersatz", "zubehor", "zubehoer",
     "funda", "carcasa", "soporte", "repuesto", "correa", "protectora", "غطاء", "حافظة", "حامل",
+    "sticker", "stickers", "decal", "decals", "heatsink", "shroud", "backplate", "riser", "extender", "latch",
+    "autocollant", "autocollants", "aufkleber", "pegatina", "pegatinas", "ventilateur", "lufter", "ventilador",
 }
 _FOR_WORDS = {"for", "fits", "fit", "compatible", "kompatibel", "pour", "fur", "fuer", "para", "per",
               "passend", "adapte", "convient"}
@@ -306,6 +446,160 @@ def is_accessory(title: str, query_words: set[str] | None = None) -> bool:
     return False
 
 
+# --------------------------------------------------------------------------- junk listings
+# Listings that are stickers / driver discs / extenders / "untested" lots... for a product instead of the product.
+# They carry the model number in their title (often many of them) so the term matching alone keeps them.
+JUNK_TOKENS_STRONG: set[str] = {
+    "sticker", "stickers", "decal", "decals", "autocollant", "autocollants", "aufkleber", "pegatina", "pegatinas",
+    "adesivo", "adesivi",
+}
+JUNK_PHRASES_STRONG: tuple[str, ...] = (
+    "driver disc", "driver disk", "drivers disc", "drivers disk", "driver cd", "drivers cd", "driver dvd",
+    "installation disc", "installation disk", "installation cd", "driver installation", "software disc",
+    "software cd", "treiber cd", "treiber dvd", "pilote cd", "cd pilote", "disque pilote", "pilotes cd",
+    "fan only", "heatsink only", "heat sink only", "cooler only", "box only", "empty box", "packaging only",
+    "boite vide", "leere box", "leerer karton", "thermal pad", "thermal pads", "thermal paste", "thermal grease",
+    "thermal compound", "pate thermique", "warmeleitpaste", "cooling fan replacement", "fan replacement",
+    "replacement fan", "backplate only", "shroud only", "cover only", "bracket only", "extender latch",
+    "latch bracket", "video card extender", "graphics card extender", "gpu extender", "support bracket",
+)
+# tokens that make a listing an add-on for a NAMED model (a cable / bracket is fine when the query asks for one)
+JUNK_TOKENS_SPECIFIC: set[str] = {
+    "cable", "cables", "kabel", "adapter", "adapters", "adaptor", "bracket", "brackets", "latch", "extender",
+    "riser", "backplate", "shroud", "label", "labels", "badge", "badges", "wrap", "skin", "skins", "halterung",
+    "halter",
+}
+_WITH_WORDS = {"with", "avec", "mit", "incl", "including", "inclus", "inkl", "plus", "con", "and", "und", "et",
+               "y", "includes", "included", "w"}
+DEFECT_PHRASES: tuple[str, ...] = (
+    "untested", "not tested", "for parts", "parts only", "parts or repair", "spares or repair", "spares repair",
+    "for repair", "needs repair", "not working", "non working", "does not work", "doesn t work", "doesnt work",
+    "as is", "sold as is", "defective", "faulty", "broken", "pour pieces", "hors service", "en panne", "defekt",
+    "bastler", "ersatzteilspender", "para piezas", "no funciona", "no probado", "nicht getestet", "non teste",
+)
+DEFECT_OPTOUT = {"untested", "parts", "repair", "broken", "defective", "faulty", "defekt", "spares", "bastler",
+                 "piezas", "pieces"}
+LOT_PHRASES: tuple[str, ...] = ("lot of", "lots of", "job lot", "wholesale lot", "lot de", "lote de", "konvolut",
+                                "posten")
+LOT_OPTOUT = {"lot", "lots", "set", "sets", "bundle", "bundles", "bulk", "pack", "packs", "kit", "kits",
+              "pieces", "pcs", "wholesale", "lote", "konvolut"}
+_SET_OF = re.compile(r"\b(?:set|pack|kit|lot) of \d+\b|\b\d+ ?(?:pcs|pieces|pack) (?:set|lot|bundle)\b")
+_MODEL_NUM = re.compile(r"^(\d{3,4})(?:ti|super|xt|xtx|gt|gs|se|le)?$")
+_NUM_UNITS = {"gb", "tb", "mb", "mhz", "ghz", "hz", "w", "v", "mm", "cm", "p", "k", "x", "ml", "mah", "rpm", "pcs",
+              "pc", "inch", "in", "watt", "kg", "g", "pin", "bit"}
+
+
+def stuffed_models(title: str) -> int:
+    """How many DISTINCT 3-4 digit model numbers a title lists ("GTX 1650 1060 1080 1080 ti 1070 1660 super" = 5):
+    seller keyword stuffing, never a single product. Numbers followed / preceded by a unit or 'x' do not count."""
+    toks = tokens(title)
+    found: set[str] = set()
+    for i, t in enumerate(toks):
+        m = _MODEL_NUM.match(t)
+        if not m:
+            continue
+        nxt = toks[i + 1] if i + 1 < len(toks) else ""
+        prv = toks[i - 1] if i else ""
+        if nxt in _NUM_UNITS or prv in ("x", "qty", "pack", "lot", "set", "of", "size", "no", "nr", "n", "model"):
+            continue
+        found.add(m.group(1))
+    return len(found)
+
+
+def _singular(w: str) -> str:
+    return w[:-1] if len(w) > 3 and w.endswith("s") else w
+
+
+def _asked(qwords: set[str], *words: str) -> bool:
+    qs = {_singular(w) for w in qwords}
+    return any(_singular(w) in qs for w in words)
+
+
+def junk_kind(title: str, qwords: set[str] | None = None, mode: str = "broad") -> str | None:
+    """Why this title is a junk listing (sticker, driver disc, extender, untested / lot, keyword stuffing), else
+    None. Every rule is skipped when the query itself asks for that kind of item."""
+    qw = qwords or set()
+    norm = normalize(title)
+    toks = norm.split()
+    padded = f" {norm} "
+    if any(t in JUNK_TOKENS_STRONG for t in toks) and not _asked(qw, *JUNK_TOKENS_STRONG):
+        return "junk:sticker"
+    for p in JUNK_PHRASES_STRONG:
+        if f" {p} " in padded and not _asked(qw, *p.split()[:1], *p.split()[-1:]):
+            return f"junk:{p}"
+    if not (qw & DEFECT_OPTOUT):
+        for p in DEFECT_PHRASES:
+            if f" {p} " in padded:
+                return "junk:defective / untested"
+    if not (qw & LOT_OPTOUT):
+        if any(f" {p} " in padded for p in LOT_PHRASES):
+            return "junk:lot"
+    if mode == "specific":
+        for i, t in enumerate(toks):
+            if t in JUNK_TOKENS_SPECIFIC and not _asked(qw, t) and not (set(toks[max(0, i - 2):i]) & _WITH_WORDS):
+                return f"junk:{t}"
+        if not (qw & LOT_OPTOUT) and (_SET_OF.search(norm) or "bundle" in toks):
+            return "junk:set / bundle"
+        if stuffed_models(title) >= 3 and stuffed_models(" ".join(qw)) < 3:
+            return "junk:keyword-stuffed"
+    return None
+
+
+# --------------------------------------------------------------------------- digital / media (physical products only)
+MEDIA_URL = re.compile(
+    r"(/gp/video/|/video/detail|/prime-?video|primevideo\.|/amazon-video|/gp/prime/video|ref=atv_|/kindle-dbs/|"
+    r"/gp/kindle|/ebooks?/|/e-books?/|/audible|audible\.[a-z.]+/|/gp/audible|/audiobooks?/|netflix\.com|spotify\.com|"
+    r"music\.apple\.com|/stream(?:ing)?/|play\.google\.com/store/(?:movies|books|music)|/movies?/|/tv-shows?/|"
+    r"/movies-tv)", re.IGNORECASE)
+MEDIA_OPTOUT = {"movie", "movies", "film", "films", "video", "videos", "series", "season", "episode", "episodes",
+                "dvd", "dvds", "bluray", "blu", "ray", "soundtrack", "album", "music", "cd", "vinyl", "ebook",
+                "ebooks", "kindle", "audiobook", "audiobooks", "audible", "book", "books", "livre", "livres",
+                "buch", "bucher", "libro", "libros", "streaming", "netflix", "prime", "spotify", "podcast"}
+_MEDIA_HARD: tuple[str, ...] = (
+    "prime video", "amazon video", "kindle edition", "kindle ebook", "kindle book", "ebook", "e book", "audiobook",
+    "audio book", "audible", "soundtrack", "original motion picture", "original score", "full movie", "tv series",
+    "tv show", "complete series", "complete season", "rent or buy", "buy episodes", "rent episodes", "episodes",
+    "episode", "digital copy", "digital hd", "movies anywhere", "vudu", "itunes", "audio cd", "mp3 download",
+    "music download", "amazon music", "spotify",
+)
+_MEDIA_SOFT: tuple[str, ...] = ("streaming", "watch now", "watch free", "blu ray", "bluray", "dvd", "4k uhd",
+                                "uhd blu", "movie", "movies")
+_MEDIA_HARDWARE = {
+    "player", "projector", "projecteur", "beamer", "camera", "camcorder", "recorder", "drive", "drives", "burner",
+    "reader", "lecteur", "speaker", "speakers", "headphones", "headset", "tv", "television", "monitor", "screen",
+    "stand", "holder", "tripod", "light", "lamp", "blank", "blanks", "vierge", "rohling", "cable", "adapter",
+    "case", "kit", "device", "stick", "box", "microphone", "mic", "webcam", "console", "controller", "tablet",
+    "laptop", "phone", "rw", "rom", "writer", "machine", "maker", "popcorn", "lens", "film", "protector",
+}
+_SEASON = re.compile(r"\b(?:season|saison|staffel|temporada)s? \d+\b|\bs\d{1,2} ?e\d{1,2}\b")
+
+
+def is_media_url(url: str | None, qwords: set[str] | None = None) -> bool:
+    """True for a movie / series / e-book / audio page (Amazon `/gp/video/detail/...`, Prime Video, Kindle...)."""
+    if not url or (qwords and (qwords & MEDIA_OPTOUT)):
+        return False
+    return bool(MEDIA_URL.search(str(url)))
+
+
+def media_kind(title: str | None, urls: list[str] | None = None, qwords: set[str] | None = None) -> str | None:
+    """'media' when the listing is a film / series / music / e-book / digital code, judged from its title AND
+    its URL(s). Not a physical product, so this app never shows it (unless the query asks for it)."""
+    qw = qwords or set()
+    if qw & MEDIA_OPTOUT:
+        return None
+    for u in urls or []:
+        if is_media_url(u):
+            return "media:url"
+    norm = normalize(title)
+    padded = f" {norm} "
+    toks = set(norm.split())
+    if any(f" {p} " in padded for p in _MEDIA_HARD) or _SEASON.search(norm):
+        return "media:title"
+    if not (toks & _MEDIA_HARDWARE) and any(f" {p} " in padded for p in _MEDIA_SOFT):
+        return "media:title"
+    return None
+
+
 # Obvious non-products for a shopping intent. Each rule drops a title unless the query asks for the same thing.
 # (name, title tokens, title phrases, query opt-out words)
 WRONG_CATEGORY_RULES: tuple[tuple[str, set[str], tuple[str, ...], set[str]], ...] = (
@@ -318,6 +612,13 @@ WRONG_CATEGORY_RULES: tuple[tuple[str, set[str], tuple[str, ...], set[str]], ...
      ("class mod", "cd key", "game key", "steam key", "activation key", "license key", "product key",
       "digital code", "digital download", "instant delivery"),
      {"account", "mod", "mods", "key", "boost", "code", "game", "jeu", "spiel", "juego", "gaming"}),
+    ("digital_code",
+     {"giftcard", "voucher", "robux", "vbucks", "topup", "recharge"},
+     ("gift card", "top up", "v bucks", "psn card", "xbox live", "game pass", "steam wallet", "itunes card",
+      "google play card", "nintendo eshop", "eshop card", "email delivery", "digital key", "carte cadeau",
+      "geschenkkarte", "tarjeta regalo"),
+     {"gift", "giftcard", "voucher", "robux", "vbucks", "topup", "recharge", "wallet", "psn", "xbox", "eshop",
+      "steam", "subscription", "code", "key", "cadeau", "geschenkkarte", "regalo"}),
     ("collectible",
      {"postcard", "postcards", "postkarte", "stamp", "stamps", "briefmarke", "poster", "print", "prints",
       "lithograph", "collectible", "collectable", "ephemera", "antique", "antik", "vintage", "memorabilia"},
@@ -345,7 +646,8 @@ def wrong_category(title: str, query_words: set[str] | None = None) -> str | Non
             return name
         if name == "collectible":
             m = _OLD_YEAR.search(norm)  # "BELGIUM French soldiers in Morocco BYRRH advertising PC 1930"
-            if m and int(m.group(1)) <= 1975:
+            if m and int(m.group(1)) <= 1975 and not re.search(
+                    rf"\b{m.group(1)} ?x ?\d|\d ?x ?{m.group(1)}\b|\b{m.group(1)} ?p\b", norm):  # 1920 x 1080
                 return name
     if not (qw & {"level", "lvl", "mod", "account", "boost", "game", "gaming", "jeu", "spiel", "juego"}):
         if re.search(r"\b(lvl|level)\s*\d{2,3}\b", norm):
@@ -422,9 +724,41 @@ def term_in_title(term: str, title_tokens: list[str], title_groups: set[str]) ->
     return _group_hit(term, title_tokens, title_groups)
 
 
+TIER_EXACT, TIER_CLOSE = 1, 2
+# variant words that make a model a DIFFERENT product ("1060" vs "1060 ti", "iphone 15" vs "iphone 15 pro")
+VARIANT_SUFFIXES = {"ti", "super", "xt", "xtx", "gt", "gte", "gs", "se", "le", "lite", "oc", "fe", "pro", "max",
+                    "plus", "ultra", "mini"}
+
+
+def query_variants_needed(query: str) -> list[tuple[str, str]]:
+    """[(number, suffix)] the query names: "gtx 1060 ti" -> [("1060", "ti")], "1060ti" -> the same."""
+    toks = tokens(clean_search_text(query))
+    out: list[tuple[str, str]] = []
+    for i, t in enumerate(toks):
+        m = re.fullmatch(r"(\d{2,5})([a-z]+)", t)
+        if m and m.group(2) in VARIANT_SUFFIXES:
+            out.append((m.group(1), m.group(2)))
+        elif t.isdigit() and i + 1 < len(toks) and toks[i + 1] in VARIANT_SUFFIXES:
+            out.append((t, toks[i + 1]))
+    return out
+
+
+def has_variant(title_tokens: list[str], number: str, suffix: str) -> bool:
+    """The title names this exact variant: "1060 ti" (adjacent) or "1060ti" (glued)."""
+    for i, t in enumerate(title_tokens):
+        if t == number + suffix:
+            return True
+        if t == number and i + 1 < len(title_tokens) and title_tokens[i + 1] == suffix:
+            return True
+    return False
+
+
 @dataclass
 class RelevanceVerdict:
-    """Why a candidate was kept or dropped. `score` is 0..1; `ok` compares it with the mode's threshold."""
+    """Why a candidate was kept or dropped. `score` is 0..1; `ok` compares it with the tier's threshold.
+
+    `tier`: 1 = exact match, 2 = CLOSE match (same base model, different / missing variant suffix; only for
+    queries about a named model), 0 = dropped."""
 
     score: float
     reason: str
@@ -434,14 +768,26 @@ class RelevanceVerdict:
     brand_mismatch: bool = False
     missing: list[str] = field(default_factory=list)
     matched: list[str] = field(default_factory=list)
+    tier: int = 0
+    junk: str | None = None
+    media: str | None = None
+
+    @property
+    def close(self) -> bool:
+        return self.tier == TIER_CLOSE
 
     @property
     def ok(self) -> bool:
+        if self.tier == 0:
+            return False
+        if self.tier == TIER_CLOSE:
+            return self.score >= MIN_SCORE_BROAD
         return self.score >= (MIN_SCORE_SPECIFIC if self.mode == "specific" else MIN_SCORE_BROAD)
 
 
 def judge(title: str, query: str, *, mode: str | None = None, brands: list[str] | None = None,
-          must_have: list[str] | None = None, product_brand: str | None = None) -> RelevanceVerdict:
+          must_have: list[str] | None = None, product_brand: str | None = None,
+          urls: list[str] | None = None) -> RelevanceVerdict:
     """Score one product title against the query. See the module docstring for the rules."""
     mode = mode or query_mode(query, brands)
     qwords = set(content_tokens(query)) | {normalize(m) for m in (must_have or [])}
@@ -449,16 +795,30 @@ def judge(title: str, query: str, *, mode: str | None = None, brands: list[str] 
     title_toks = tokens(title)
     title_groups = {WORD_GROUP[t] for t in title_toks if t in WORD_GROUP}
 
+    media = media_kind(title, urls, qwords)
+    if media:
+        return RelevanceVerdict(0.0, "not a physical product (movie / series / music / e-book / digital)", mode,
+                                wrong_category="media", media=media)
     if is_accessory(title, qwords):
         return RelevanceVerdict(0.0, "accessory for the product, not the product", mode, accessory=True)
     bad = wrong_category(title, qwords)
     if bad:
         return RelevanceVerdict(0.0, f"not a shoppable product ({bad})", mode, wrong_category=bad)
+    junk = junk_kind(title, qwords, mode)
+    if junk:
+        return RelevanceVerdict(0.0, f"junk listing ({junk[5:]})", mode, junk=junk)
 
     if not terms:
-        return RelevanceVerdict(1.0, "no distinctive query terms to check", mode)
+        return RelevanceVerdict(1.0, "no distinctive query terms to check", mode, tier=TIER_EXACT)
 
-    matched = [t for t, _ in terms if term_in_title(t, title_toks, title_groups)]
+    if mode == "specific" and any(is_model_token(t) for t, _ in terms):
+        # the model number names the product: a category noun ("gpu", "headphones") the title doesn't repeat
+        # ("GeForce GTX 1060 6GB" has no "gpu") must not pull a real match down
+        terms = sorted(((t, W_GENERIC if (t in CATEGORY_WORDS and not is_model_token(t) and w < W_RARE) else w)
+                        for t, w in terms), key=lambda x: -x[1])
+    wanted_variants = query_variants_needed(query)
+    matched = [t for t, _ in terms if term_in_title(t, title_toks, title_groups)
+               or any(t == sfx and has_variant(title_toks, n, sfx) for n, sfx in wanted_variants)]
     missing = [t for t, _ in terms if t not in matched]
     total = sum(w for _, w in terms)
     score = sum(w for t, w in terms if t in matched) / total if total else 1.0
@@ -471,6 +831,7 @@ def judge(title: str, query: str, *, mode: str | None = None, brands: list[str] 
             return RelevanceVerdict(min(score, 0.3), f"missing core term(s): {', '.join(core_missing)}", mode,
                                     missing=missing, matched=matched)
 
+    tier = TIER_EXACT
     if mode == "specific":
         needed = [t for t, _ in terms if is_model_token(t)]
         gone = [t for t in needed if t not in matched]
@@ -482,9 +843,19 @@ def judge(title: str, query: str, *, mode: str | None = None, brands: list[str] 
         if qbrands and pbrand and pbrand not in qbrands and not any(b in pbrand or pbrand in b for b in qbrands):
             return RelevanceVerdict(min(score, 0.3), f"different brand ({product_brand})", mode,
                                     brand_mismatch=True, missing=missing, matched=matched)
+        # exact vs close: the query's variant ("1060 TI") must be in the title as such, else the product is a
+        # neighbour of the one asked for ("GTX 1060 6GB"); a weaker overall match is close too
+        variant_gap = [f"{n} {sfx}" for n, sfx in wanted_variants if not has_variant(title_toks, n, sfx)]
+        if variant_gap or score < MIN_SCORE_SPECIFIC:
+            tier = TIER_CLOSE
+            if score < MIN_SCORE_BROAD:
+                return RelevanceVerdict(score, f"too far from the query (missing {', '.join(missing)})", mode,
+                                        missing=missing, matched=matched)
+            why = f"close: no {', '.join(variant_gap)}" if variant_gap else f"close: missing {', '.join(missing)}"
+            return RelevanceVerdict(round(score, 3), why, mode, missing=missing, matched=matched, tier=tier)
 
     reason = "matches every query term" if not missing else f"matches {', '.join(matched) or 'nothing'}"
-    return RelevanceVerdict(round(score, 3), reason, mode, missing=missing, matched=matched)
+    return RelevanceVerdict(round(score, 3), reason, mode, missing=missing, matched=matched, tier=tier)
 
 
 # --------------------------------------------------------------------------- dedupe
@@ -496,6 +867,10 @@ def title_signature(title: str, brand: str | None = None, model: str | None = No
     """Key for 'the same product listed twice': brand+model when known, else the significant title words."""
     if brand and model:
         return f"bm:{normalize(brand)}|{normalize(model).replace(' ', '')}"
-    toks = [t for t in tokens(title) if t not in _DEDUPE_NOISE and t not in COLOR_WORDS
-            and (len(t) > 1 or t.isdigit())]
-    return "t:" + " ".join(sorted(dict.fromkeys(toks))[:8])
+    toks = list(dict.fromkeys(t for t in tokens(title) if t not in _DEDUPE_NOISE and t not in COLOR_WORDS
+                              and (len(t) > 1 or t.isdigit())))
+    # model-like tokens (anything with a digit) first: they tell "GTX 1060 6GB" from "GTX 1060 3GB" even in a
+    # long title, where an alphabetical cut-off used to drop them and merge different products
+    nums = sorted(t for t in toks if any(c.isdigit() for c in t))[:6]
+    words = sorted(t for t in toks if t not in nums)
+    return "t:" + " ".join(sorted((nums + words)[:10]))

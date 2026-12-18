@@ -8,8 +8,10 @@
   markets_tick()               cron: re-check markets whose next_check_at passed, resume / refresh onboardings
 
 Hermes spend is capped: ONBOARD_MAX_STORES_PER_RUN learn/test runs per run and ONBOARD_DAILY_TOKEN_BUDGET tokens
-per UTC day (summed over agent_setup_runs); when either is reached the run stops gracefully, leaves the rest as
-`candidate` and resumes on a later run. Nothing here raises to a user.
+per rolling 24 h (only what country onboarding itself spent: `country_onboarding.tokens_used` of runs finished in
+the last 24 h + the current run; the original provider setup runs of earlier days never count); when either is
+reached the run stops gracefully, leaves the rest as `candidate` and resumes later.
+Nothing here raises to a user.
 """
 
 import asyncio
@@ -20,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlparse
 
-from app.agent import prompts
+from app.agent import known_stores, prompts
 from app.agent import setup as agent_setup
 from app.config import get_settings
 from app.core import device_fetch, markets
@@ -36,6 +38,8 @@ log = logging.getLogger(__name__)
 PENDING_STALE = timedelta(minutes=30)  # a queued job that never ran is claimed again after this
 RUNNING_STALE = timedelta(hours=2)
 FAILED_RETRY = timedelta(hours=6)
+BUDGET_WINDOW = timedelta(hours=24)
+ATTEMPT_RX = re.compile(r"\(attempt (\d+)\)")
 MAX_PROBES_PER_RUN = 40
 DOMAIN_RX = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$")
 
@@ -80,7 +84,7 @@ async def claim_onboarding(country: str, *, requested_by: str | None = None, for
     if status == "running":
         claimable = bool(started and now - started > RUNNING_STALE)
     elif status == "pending":
-        claimable = (nxt is not None and nxt <= now) or (
+        claimable = force or (nxt is not None and nxt <= now) or (
             nxt is None and bool(requested and now - requested > PENDING_STALE))
     else:  # done | failed
         claimable = force or (nxt is not None and nxt <= now)
@@ -96,7 +100,8 @@ async def claim_onboarding(country: str, *, requested_by: str | None = None, for
     return bool(rows)
 
 
-async def request_onboarding(country: str | None, user_id: str | None = None, *, force: bool = False) -> bool:
+async def request_onboarding(country: str | None, user_id: str | None = None, *, force: bool = False,
+                             ignore_budget: bool = False) -> bool:
     """Called on every search: queue `onboard_country` ONCE when the country has no (fresh) onboarding row.
     Cheap (one cached DB read per country every 10 minutes per process). Returns True when a job was queued."""
     s = get_settings()
@@ -113,16 +118,65 @@ async def request_onboarding(country: str | None, user_id: str | None = None, *,
         return False
     from app.workers.queue import enqueue
 
-    await enqueue("onboard_country", _job_id=f"onboard:{c}", _defer_by=5, country=c)  # after the search
+    extra = {"ignore_budget": True} if ignore_budget else {}
+    await enqueue("onboard_country", _job_id=f"onboard:{c}", _defer_by=5, country=c, **extra)  # after the search
     return True
 
 
 # --------------------------------------------------------------------------- helpers
+async def onboarding_tokens_24h() -> int:
+    """Hermes tokens spent by country onboarding in the last 24 h (rolling): the runs that finished in the window
+    (`country_onboarding.tokens_used`, accumulated while a country keeps resuming). Setup runs of earlier days /
+    the provider setup CLI are NOT counted, and NULLs count as 0."""
+    try:
+        rows = await db.select("country_onboarding", columns="tokens_used,finished_at",
+                               filters={"finished_at": gte(_iso(_now() - BUDGET_WINDOW))})
+    except Exception as e:  # noqa: BLE001
+        log.warning("onboarding budget lookup failed (%s): counting 0", e)
+        return 0
+    return sum(max(int(r.get("tokens_used") or 0), 0) for r in rows)
+
+
+async def run_tokens(since_iso: str) -> int:
+    """Tokens Hermes logged (agent_setup_runs) since an instant: what the current onboarding run has spent."""
+    rows = await db.select("agent_setup_runs", columns="tokens_used", filters={"started_at": gte(since_iso)})
+    return sum(max(int(r.get("tokens_used") or 0), 0) for r in rows)
+
+
+async def budget_state() -> dict:
+    """{used, budget, remaining, window_hours} of the rolling-24h onboarding token budget (admin + logs)."""
+    budget = get_settings().onboard_daily_token_budget
+    used = await onboarding_tokens_24h()
+    return {"used": used, "budget": budget, "remaining": max(budget - used, 0), "window_hours": 24}
+
+
 async def tokens_today() -> int:
-    """Hermes tokens spent today (UTC) by every setup / onboarding step."""
-    rows = await db.select("agent_setup_runs", columns="tokens_used",
-                           filters={"started_at": gte(_now().date().isoformat())})
-    return sum(int(r.get("tokens_used") or 0) for r in rows)
+    """Backward compatible name: onboarding tokens spent in the rolling 24 h window."""
+    return await onboarding_tokens_24h()
+
+
+def retry_delay(attempt: int) -> timedelta:
+    """Backoff after the Nth consecutive failed run: ONBOARD_RETRY_HOURS (default 1 h, 6 h, then 24 h)."""
+    try:
+        hours = [float(x) for x in get_settings().onboard_retry_hours.split(",") if x.strip()] or [1, 6, 24]
+    except ValueError:
+        hours = [1, 6, 24]
+    return timedelta(hours=min(hours[min(max(attempt, 1), len(hours)) - 1], 24))
+
+
+async def seed_fallback(country: str) -> int:
+    """Register the built-in well-known stores of a country as candidate markets (never active). Returns how
+    many were new. Used when Hermes fails / returns nothing so a country is never left without stores."""
+    if not get_settings().onboard_seed_fallback:
+        return 0
+    stores = known_stores.known_stores(country, get_settings().onboard_max_stores_listed)
+    if not stores:
+        return 0
+    try:
+        return await register_stores(country, stores)
+    except Exception as e:  # noqa: BLE001
+        log.warning("seed fallback for %s failed: %s", country, e)
+        return 0
 
 
 async def _set_onboarding(country: str, **values) -> None:
@@ -162,6 +216,9 @@ def parse_stores(data, country: str, max_n: int) -> list[dict]:
         dom = dom.split("/")[0].removeprefix("www.")
         if not DOMAIN_RX.match(dom) or dom in seen:
             continue
+        conf = st.get("confidence")
+        if isinstance(conf, (int, float)) and not isinstance(conf, bool) and conf < 0.3:
+            continue  # Hermes itself is not sure this store exists / sells physical goods
         seen.add(dom)
         tpl = str(st.get("search_url") or "").strip()
         probe = urlparse(tpl.replace("{q}", "x")) if "{q}" in tpl else None
@@ -295,18 +352,18 @@ async def _apply_probe(provider: dict, row: dict, v: Verdict) -> dict | None:
 
 
 # --------------------------------------------------------------------------- the job
-async def onboard_country(country: str) -> dict:
+async def onboard_country(country: str, ignore_budget: bool = False) -> dict:
     """Discover, register, probe and set up the stores of one country. Deduplicated per process; never raises."""
     country = cc(country)
     if country in _running:
         return {"country": country, "skipped": "already running"}
     _running.add(country)
     try:
-        return await _onboard(country)
+        return await _onboard(country, ignore_budget=ignore_budget)
     except Exception as e:  # noqa: BLE001 - background job: record, don't raise
         log.exception("onboarding %s failed", country)
         await _set_onboarding(country, status="failed", finished_at=_iso(), error=f"{type(e).__name__}: {e}"[:500],
-                              next_refresh_at=_iso(_now() + FAILED_RETRY))
+                              next_refresh_at=_iso(_now() + retry_delay(2)))
         return {"country": country, "status": "failed", "error": str(e)}
     finally:
         _running.discard(country)
@@ -318,28 +375,51 @@ async def _finish(country: str, status: str, *, error: str | None = None, retry:
     glob = await db.select("provider_markets", filters={"country": eq("*")}) if rows else []
     active = sum(1 for r in rows + glob if r.get("status") == "active")  # stores that serve this country
     refresh = retry if retry is not None else timedelta(days=get_settings().onboard_refresh_days)
+    prev = await db.select_one("country_onboarding", filters={"country": eq(country)}) or {}
+    fin = repo._parse_ts(prev.get("finished_at"))
+    carried = int(prev.get("tokens_used") or 0) if fin and _now() - fin < BUDGET_WINDOW else 0  # rolling window
     values = {"status": status, "finished_at": _iso(), "stores_found": len(rows), "stores_active": active,
-              "tokens_used": max(tokens, 0), "error": error, "next_refresh_at": _iso(_now() + refresh)}
+              "tokens_used": max(tokens, 0) + carried, "error": error, "next_refresh_at": _iso(_now() + refresh)}
     await _set_onboarding(country, **values)
     return {"country": country, **{k: values[k] for k in ("status", "stores_found", "stores_active", "error")}}
 
 
-async def _onboard(country: str) -> dict:
+async def _onboard(country: str, ignore_budget: bool = False) -> dict:
     s = get_settings()
-    t0 = await tokens_today()
+    run_start = _iso()
+    used0 = await onboarding_tokens_24h()
+    budget = s.onboard_daily_token_budget
     ob = await db.select_one("country_onboarding", filters={"country": eq(country)}) or {}
-    resume = "resumes later" in str(ob.get("error") or "")  # the previous run stopped early (cap / budget)
+    prev_err = str(ob.get("error") or "")
+    resume = "resumes later" in prev_err  # the previous run stopped early (cap / budget)
+    m = ATTEMPT_RX.search(prev_err) if ob.get("status") != "done" else None
+    attempt = (int(m.group(1)) if m else 0) + 1  # consecutive failed runs including this one
     await _set_onboarding(country, status="running", started_at=_iso(), error=None)
+
+    async def spent() -> int:
+        return used0 + await run_tokens(run_start)
+
+    async def fail(why: str, *, status: str = "failed") -> dict:
+        """Hermes unusable / nothing came back: seed the well-known stores, retry later with a backoff."""
+        seeded = await seed_fallback(country)
+        log.warning("onboarding %s: %s (attempt %d); seeded %d known stores; retry in %s", country, why, attempt,
+                    seeded, retry_delay(attempt))
+        return await _finish(country, status, error=f"{why} (attempt {attempt})"[:500],
+                             retry=retry_delay(attempt), tokens=await run_tokens(run_start))
+
     if s.hermes_mode != "http":
-        return await _finish(country, "failed", error="Hermes is not in http mode", retry=FAILED_RETRY)
-    if t0 >= s.onboard_daily_token_budget:
-        return await _finish(country, "pending", error="daily token budget exhausted; will retry",
-                             retry=timedelta(hours=1))
+        return await fail("Hermes is not in http mode")
+    if not ignore_budget and used0 >= budget:
+        log.warning("onboarding %s: token budget exhausted: used %d of %d in the last 24h", country, used0, budget)
+        await seed_fallback(country)
+        return await _finish(country, "pending", retry=timedelta(hours=1), error=(
+            f"daily token budget exhausted (used {used0} of {budget} in the last 24h); will retry"))
     inst = await agent_setup.latest_install()
     if not inst:
-        return await _finish(country, "failed", error="api-anything is not installed yet", retry=FAILED_RETRY)
+        return await fail("api-anything is not installed yet")
 
     # 1. discovery (skipped when the previous run stopped early and left stores to set up: resume, don't pay twice)
+    hermes_failed: str | None = None
     if not resume:
         known = sorted({str(p["domain"]).removeprefix("www.") for p in await db.select("providers",
                                                                                       columns="domain")})
@@ -349,13 +429,22 @@ async def _onboard(country: str) -> dict:
                 prompts.market_scout_prompt(country, country_name(country) or country, known,
                                             s.onboard_max_stores_listed),
                 timeout=s.setup_timeout_s, session=f"onboard-{country}")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             await agent_setup._log_end(run_id, "failed", error=f"onboard {country}: {e}", t0=t_run)
-            raise
-        stores = parse_stores(data, country, s.onboard_max_stores_listed)
-        await agent_setup._log_end(run_id, "completed", output={"onboard": country, "stores": len(stores)},
-                                   tokens=tokens, t0=t_run)
-        await register_stores(country, stores)
+            hermes_failed = f"{type(e).__name__}: {e}"[:300]
+        else:
+            stores = parse_stores(data, country, s.onboard_max_stores_listed)
+            await agent_setup._log_end(run_id, "completed", output={"onboard": country, "stores": len(stores)},
+                                       tokens=tokens, t0=t_run)
+            if stores:
+                await register_stores(country, stores)
+            else:
+                hermes_failed = "Hermes returned no stores"
+        if hermes_failed:
+            seeded = await seed_fallback(country)
+            log.warning("onboarding %s: %s; seeded %d known stores", country, hermes_failed, seeded)
+            if not await markets.country_rows(country):
+                return await fail(hermes_failed)
 
     # 2. probe cheaply (phone / server HTTP, 0 tokens); only stores that return products get Hermes setup.
     #    Work = markets not set up yet: never probed or due again (candidate), or probed fine and waiting (testing).
@@ -389,7 +478,7 @@ async def _onboard(country: str) -> dict:
             async with lock:
                 if learned >= s.onboard_max_stores_per_run:
                     return
-                if await tokens_today() >= s.onboard_daily_token_budget:
+                if not ignore_budget and await spent() >= budget:
                     stop_budget = True
                     return
                 learned += 1
@@ -404,8 +493,13 @@ async def _onboard(country: str) -> dict:
 
     left = [r for r in await markets.country_rows(country) if r.get('status') == 'testing'
             and (provs.get(r['provider_id']) or {}).get('setup_status') == 'pending']
-    tokens = await tokens_today() - t0
+    tokens = await run_tokens(run_start)
+    if hermes_failed:  # seed stores were probed, but Hermes has to be asked again later (backoff)
+        return await _finish(country, "failed", error=f"{hermes_failed} (attempt {attempt})"[:500],
+                             retry=retry_delay(attempt), tokens=tokens)
     if stop_budget:
+        log.warning("onboarding %s: token budget reached: used %d of %d in the last 24h", country, await spent(),
+                    budget)
         return await _finish(country, "pending", error="daily token budget reached; resumes later",
                              retry=timedelta(hours=1), tokens=tokens)
     if left or len(candidates) > len(work) or learned >= s.onboard_max_stores_per_run:

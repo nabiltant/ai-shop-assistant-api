@@ -256,6 +256,27 @@ def backoff_s(consecutive_fails: int) -> int:
     return int(min(BACKOFF_BASE_S * 2 ** max(0, consecutive_fails - 1), BACKOFF_MAX_S))
 
 
+def _paths(row: dict, via: str | None) -> tuple[str, ...]:
+    """The path(s) a result belongs to: the reported `via`; unknown -> the paths the market already uses
+    (a failure with no `via` means every available path failed)."""
+    if via in ("device", "server"):
+        return (via,)
+    if via == "both":
+        return ("device", "server")
+    cur = row.get("via")
+    return ("device", "server") if cur == "both" else (cur,) if cur in ("device", "server") else ("server",)
+
+
+def _other_path_works(row: dict, failed: str) -> bool:
+    """True when the OTHER path (device vs server) is known to deliver for this market. Uses the per-path
+    counters when the columns exist (20261221000000_markets_paths.sql), else `via` + the success count."""
+    other = "server" if failed == "device" else "device"
+    if f"{other}_ok_count" in row:
+        ok, bad = int(row.get(f"{other}_ok_count") or 0), int(row.get(f"{other}_fail_count") or 0)
+        return ok > 0 and ok >= bad and (row.get("via") or "none") in (other, "both")
+    return (row.get("via") or "none") in (other, "both") and int(row.get("success_count") or 0) > 0
+
+
 def apply_result(row: dict, outcome: str, *, items: int = 0, relevance_score: float | None = None,
                  error: str | None = None, via: str | None = None, now: datetime | None = None) -> dict:
     """Column updates for one result (pure). `outcome`: "ok" (relevant products came back), "fail" (nothing
@@ -269,11 +290,15 @@ def apply_result(row: dict, outcome: str, *, items: int = 0, relevance_score: fl
               "avg_relevance": _ema(row.get("avg_relevance"), relevance_score),
               "next_check_at": _iso(now + timedelta(seconds=RECHECK_PROBATION_S)), "updated_at": _iso(now)}
         return u
+    paths = _paths(row, via)
     if outcome == "ok":
         succ = int(row.get("success_count") or 0) + 1
         u |= {"success_count": succ, "consecutive_fails": 0, "last_ok_at": _iso(now), "last_error": None,
               "avg_items": _ema(row.get("avg_items"), float(items)),
               "avg_relevance": _ema(row.get("avg_relevance"), relevance_score)}
+        for p in paths:
+            if f"{p}_ok_count" in row:
+                u[f"{p}_ok_count"] = int(row.get(f"{p}_ok_count") or 0) + 1
         rel = u["avg_relevance"]
         if status == CANDIDATE:
             status = TESTING
@@ -290,9 +315,22 @@ def apply_result(row: dict, outcome: str, *, items: int = 0, relevance_score: fl
             u["via"] = via if cur == "none" else "both"
         wait = RECHECK_ACTIVE_S if status == ACTIVE else RECHECK_PROBATION_S
     else:
-        cf = int(row.get("consecutive_fails") or 0) + 1
-        u |= {"fail_count": int(row.get("fail_count") or 0) + 1, "consecutive_fails": cf,
+        u |= {"fail_count": int(row.get("fail_count") or 0) + 1,
               "last_fail_at": _iso(now), "last_error": (error or "no relevant products")[:500]}
+        for p in paths:
+            if f"{p}_fail_count" in row:
+                u[f"{p}_fail_count"] = int(row.get(f"{p}_fail_count") or 0) + 1
+        if via in ("device", "server") and _other_path_works(row, via):
+            # one path failed but the other one is known to work (AliExpress: the server gets nothing, the phone
+            # loads it fine): the market is healthy. Only the per-path counter / last_error move.
+            u["next_check_at"] = _iso(now + timedelta(seconds=RECHECK_ACTIVE_S))
+            u["updated_at"] = _iso(now)
+            u["status"] = status
+            if status in (DEGRADED, BLOCKED, DEAD):
+                u["status"], u["consecutive_fails"] = ACTIVE, 0
+            return u
+        cf = int(row.get("consecutive_fails") or 0) + 1
+        u["consecutive_fails"] = cf
         if status == ACTIVE and cf >= DEGRADE_AFTER:
             status = DEGRADED
         elif status == DEGRADED and cf >= BLOCK_AFTER:

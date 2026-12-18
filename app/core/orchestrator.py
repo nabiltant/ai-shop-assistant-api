@@ -8,12 +8,13 @@ import asyncio
 import logging
 import time
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from pydantic import ValidationError
 
 from app.config import get_settings
-from app.core import device_fetch, fx, matching, ranking, writer
+from app.core import device_fetch, fx, matching, ranking, relevance, writer
 from app.core import intent as intent_mod
 from app.core import markets as markets_mod
 from app.core.executors import api_anything, cache, hermes, page_images
@@ -102,6 +103,17 @@ async def execute(spec: TaskSpec) -> dict | None:
 
 
 # --------------------------------------------------------------------------- search run
+@dataclass
+class WaveItem:
+    """One request of the widening wave: kind = "page" (next result page of a store), "store" (a store the first
+    wave did not use) or "variant" (the same store asked with a different spelling of the query)."""
+
+    kind: str
+    provider: dict
+    query: str
+    page: int = 1
+
+
 class SearchRun:
     def __init__(self, search: dict, profile: dict, providers: list[dict], assistant_message_id: str | None,
                  market_rows: list[dict] | None = None):
@@ -134,6 +146,20 @@ class SearchRun:
         self.market_rows: list[dict] | None = None
         self.selection: markets_mod.Selection | None = None
         self._store_stats: dict[str, dict] = {}  # provider_id -> {"items": n, "ok": relevant n} of this search
+        # raw / relevant item counts per store (all stores, also when the markets table is not used): they tell the
+        # widening wave which stores returned many items but few relevant ones, and feed "what was tried"
+        self._store_counts: dict[str, dict] = {}
+        self._raw_total = 0
+        self._terms: str | None = None  # the exact keywords the stores were asked (relevance.store_query)
+        self._used_ids: set[str] = set()  # stores of the first wave
+        self._fetched: set[tuple[str, int]] = set()  # (store, page) already asked by the widening wave
+        self._widen_tasks: set[asyncio.Task] = set()
+        self._widened = False
+        self._widen_info: dict = {}
+        self._answered_ids: set[str] | None = None
+        self._max_pct = 0
+        self._qwords = set(relevance.content_tokens(self.intent.query)) | {
+            relevance.normalize(m) for m in self.intent.must_have}
         if market_rows:
             self._set_markets(market_rows)
 
@@ -245,7 +271,8 @@ class SearchRun:
     async def _progress(self) -> None:
         d_total, e_total = max(self._d_planned, 1), max(self._e_planned, 1)
         pct = 5 + int(45 * self._d_done / d_total) + (int(45 * self._e_done / e_total) if self._e_planned else 0)
-        await self._set_search(progress=min(pct, 99))
+        self._max_pct = max(self._max_pct, min(pct, 99))  # never goes backwards when a later wave adds tasks
+        await self._set_search(progress=self._max_pct)
 
     # ---- enrichment: started per product the moment a store returns it
     def _start_enrich(self, product: dict, offer: dict, provider: dict) -> None:
@@ -302,10 +329,18 @@ class SearchRun:
             await self._progress()
 
     # ---- market health
-    def _relevant(self, title: str | None, brand: str | None = None) -> bool:
+    def _relevant(self, title: str | None, brand: str | None = None, url: str | None = None) -> bool:
+        """The same gate the ranking applies (typed brands only, URL included), so what is stored is what shows."""
         i = self.intent
-        return markets_mod.relevance.judge(title or "", i.query, mode=ranking.intent_mode(i), brands=i.brands,
-                                           must_have=i.must_have, product_brand=brand).ok
+        return relevance.judge(title or "", i.query, mode=ranking.intent_mode(i), brands=ranking.judge_brands(i),
+                               must_have=i.must_have, product_brand=brand,
+                               urls=[url] if url else None).ok
+
+    def store_terms(self) -> str:
+        """What the stores are asked: the cleaned query only (no filler / country words, no inferred brand)."""
+        i = self.intent
+        return relevance.store_query(i.query, i.brands, i.must_have, getattr(i, "country", None),
+                                     followup=bool(getattr(i, "followup", None)))
 
     async def _record_market(self, spec: TaskSpec, via: str) -> None:
         """Feed this search's result of one store back into its market row (counters, status, backoff)."""
@@ -368,6 +403,19 @@ class SearchRun:
         store_seen: list[str] = []
 
         async def on_item(item) -> None:
+            pid = spec.provider["id"]
+            # the same gate the ranking uses: junk (stickers, "untested" lots, movies...) is counted, never stored
+            relevant = self._relevant(item.title, item.brand, item.url)
+            counts = self._store_counts.setdefault(pid, {"items": 0, "ok": 0})
+            counts["items"] += 1
+            counts["ok"] += int(relevant)
+            self._raw_total += 1
+            if self.selection and pid in self.selection.rows:  # market health bookkeeping
+                st = self._store_stats.setdefault(pid, {"items": 0, "ok": 0})
+                st["items"] += 1
+                st["ok"] += int(relevant)
+            if not relevant:
+                return
             try:
                 product, offer = await matching.upsert_item(item, spec.provider, self.currency)
             except Exception as e:  # noqa: BLE001
@@ -375,10 +423,6 @@ class SearchRun:
                 return
             if product["id"] not in self.product_ids:
                 self.product_ids.append(product["id"])
-            if self.selection and spec.provider["id"] in self.selection.rows:  # market health bookkeeping
-                st = self._store_stats.setdefault(spec.provider["id"], {"items": 0, "ok": 0})
-                st["items"] += 1
-                st["ok"] += int(self._relevant(item.title, item.brand))
             if product["id"] not in store_seen:
                 store_seen.append(product["id"])
                 # the store's best matches come first: start their details right away
@@ -389,7 +433,8 @@ class SearchRun:
         return on_item
 
     async def discover(self) -> None:
-        terms = intent_mod.search_terms(self.intent)  # product + brand / must-have refinements
+        terms = self.store_terms()  # the user's words only: no filler, no country, no inferred brand
+        self._terms = terms
         device_plan: dict[str, dict] = {}
         if self.device:
             provs, device_plan = device_fetch.plan_search(
@@ -399,6 +444,7 @@ class SearchRun:
         else:
             provs = self.pick_providers()
         await self._set_search(providers=[p["id"] for p in provs])
+        self._used_ids = {p["id"] for p in provs}
         specs = [self._spec("discover", p, query=terms) for p in provs]
         await self._create_task_rows(specs)
         self._d_planned = len(specs)
@@ -462,6 +508,139 @@ class SearchRun:
         if pending and done:
             grace = min(self.settings.discover_grace_s, max(0.0, wait_s - (time.monotonic() - t0)))
             await asyncio.wait(pending, timeout=grace)
+
+    # ---- progressive widening: a second wave keeps filling the SAME search until 10 relevant products exist
+    def _more_providers(self) -> list[dict]:
+        """Stores of the user's market list the first wave did not use, best first (same local / global rules)."""
+        limit = max(len(self.providers), 1)
+        if self.market_rows:
+            cand = markets_mod.select_markets(self.providers, self.market_rows, self.profile.get("country"),
+                                              self.currency, self.device, limit).providers
+        else:
+            cand = pick_providers(self.providers, self.profile.get("country"), self.currency, limit)
+        out = [p for p in cand if p["id"] not in self._used_ids]
+        if self.device:  # server-blocked stores only when the phone can load them
+            return [p for p in out if not device_fetch.server_blocked(p) or device_fetch.supported(p)]
+        return [p for p in out if not device_fetch.server_blocked(p)]
+
+    def widen_plan(self, terms: str) -> list[WaveItem]:
+        """What the second wave asks, in priority order: (a) the next result page of stores that returned many raw
+        items but few relevant ones, (b) more stores of the market list, (c) one query-variant retry."""
+        s = self.settings
+        plan: list[WaveItem] = []
+        many = [pid for pid, st in self._store_counts.items()
+                if st["items"] >= s.widen_min_raw_items and st["ok"] <= max(2, int(0.34 * st["items"]))
+                and pid in self.providers_by_id and (pid, 2) not in self._fetched]
+        pageable = [pid for pid in sorted(many, key=lambda x: -self._store_counts[x]["items"])
+                    if not (self.device and device_fetch.supported(self.providers_by_id[pid])
+                            and not device_fetch.supports_paging(self.providers_by_id[pid]))]  # phone: page 1 only
+        for pid in pageable[: s.widen_page_stores]:
+            plan.append(WaveItem("page", self.providers_by_id[pid], terms, 2))
+        for prov in self._more_providers()[: s.widen_extra_stores]:
+            plan.append(WaveItem("store", prov, terms))
+        variants = relevance.query_variants(terms)
+        if variants:
+            ranked_ids = sorted((pid for pid in self._used_ids if pid in self.providers_by_id),
+                                key=lambda x: (-(self._store_counts.get(x) or {}).get("ok", 0),
+                                               -(self._store_counts.get(x) or {}).get("items", 0)))
+            for pid in ranked_ids[: s.widen_variant_stores]:
+                plan.append(WaveItem("variant", self.providers_by_id[pid], variants[0]))
+        return plan
+
+    def _start_widen(self, relevant: int) -> asyncio.Task | None:
+        if (self.settings.widen_budget_s <= 0 or not self._terms or relevant >= ranking.result_cap()):
+            return None
+        return self._track(asyncio.create_task(self.widen()), self._widen_tasks)
+
+    async def widen(self) -> int:
+        """Run the second wave (bounded by `widen_budget_s`). Everything it finds is written into the same search
+        by the normal `on_item` path; it stops as soon as `result_cap()` relevant products exist."""
+        s = self.settings
+        t0 = time.monotonic()
+        try:
+            plan = self.widen_plan(self._terms or "")
+            if not plan:
+                return 0
+            self._widened = True
+            self._widen_info = {"pages": sum(w.kind == "page" for w in plan),
+                                "stores": sum(w.kind == "store" for w in plan),
+                                "variants": sum(w.kind == "variant" for w in plan)}
+            for w in plan:
+                if w.page > 1:
+                    self._fetched.add((w.provider["id"], w.page))
+            return await self._run_wave(plan, t0 + s.widen_budget_s, ranking.result_cap())
+        except Exception:  # noqa: BLE001 - widening is a bonus: it never fails the search
+            log.exception("widening failed")
+            return 0
+        finally:
+            self._widen_info["elapsed_s"] = round(time.monotonic() - t0, 2)
+
+    async def _run_wave(self, items: list[WaveItem], end_at: float, cap: int) -> int:
+        s = self.settings
+        jobs: dict[int, str] = {}
+        waiter: device_fetch.JobWaiter | None = None
+        runner: asyncio.Task | None = None
+        if self.device:
+            built = [(i, device_fetch.build_job(w.provider, self.profile, "search", query=w.query, page=w.page))
+                     for i, w in enumerate(items) if device_fetch.supported(w.provider)]
+            built = [(i, j) for i, j in built if j]
+            if built:
+                try:
+                    rows = await device_fetch.create_jobs(self.user_id, self.search_id, [j for _, j in built],
+                                                          s.device_fetch_job_ttl_s)
+                    jobs = {i: r["id"] for (i, _), r in zip(built, rows, strict=True)}
+                except Exception:  # noqa: BLE001 - no device jobs: the server executors take over
+                    log.exception("creating widening device jobs failed")
+        if jobs:
+            waiter = device_fetch.JobWaiter(list(jobs.values()), min(s.device_fetch_wait_s,
+                                                                      max(1.0, end_at - time.monotonic())),
+                                            s.device_fetch_poll_s)
+            runner = asyncio.create_task(waiter.run())
+        tasks = [asyncio.create_task(self._wave_one(w, jobs.get(i), waiter)) for i, w in enumerate(items)
+                 if not (self.device and i not in jobs and device_fetch.server_blocked(w.provider))]
+        pending = set(tasks)
+        ranked: list[ranking.Ranked] = []
+        try:
+            while pending:
+                left = end_at - time.monotonic()
+                if left <= 0:
+                    break
+                done, pending = await asyncio.wait(pending, timeout=min(1.0, left),
+                                                   return_when=asyncio.FIRST_COMPLETED)
+                if done:
+                    ranked = await self.write_results()
+                    if len(ranked) >= cap:  # 10 relevant products exist: stop asking
+                        break
+        finally:
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            if runner:
+                if not runner.done():
+                    runner.cancel()
+                await asyncio.gather(runner, return_exceptions=True)
+                try:
+                    await device_fetch.expire(list(jobs.values()))  # only queued / claimed jobs are touched
+                except Exception:  # noqa: BLE001
+                    log.exception("expiring widening jobs failed")
+        return len(ranked)
+
+    async def _wave_one(self, w: WaveItem, job_id: str | None, waiter: "device_fetch.JobWaiter | None") -> None:
+        spec = self._spec("discover", w.provider, query=w.query)
+        spec.context["page"] = w.page
+        on_item = self._on_item(spec)
+        spec.context["on_item"] = on_item
+        try:
+            if job_id and waiter and await self._device_discover(spec, job_id, waiter, on_item):
+                return
+            if job_id and device_fetch.server_blocked(w.provider):
+                return
+            data = await execute(spec)
+            if data:
+                for item in DiscoverResult.model_validate(data).items:
+                    await on_item(item)
+        except Exception:  # noqa: BLE001
+            log.exception("widening task failed (%s %s)", w.kind, w.provider.get("id"))
 
     async def _device_discover(self, spec: TaskSpec, job_id: str, waiter: "device_fetch.JobWaiter",
                                on_item) -> bool:
@@ -654,16 +833,34 @@ class SearchRun:
         await self.write_results()
         return True
 
+    def _tried(self, ranked: list[ranking.Ranked]) -> dict:
+        """What the search tried (never a store name): used by the "nothing matched" text and the metadata."""
+        country = getattr(self.intent, "country", None)
+        return {"query": self._terms or self.search["query"], "listings": self._raw_total,
+                "stores": len([p for p, c in self._store_counts.items() if c["items"]]) or len(self._used_ids),
+                "suggestions": [] if ranked else relevance.suggest_queries(self.search["query"], country)}
+
     async def _answer(self, ranked: list[ranking.Ranked]) -> None:
         if not self.message_id:
             return
+        tried = self._tried(ranked)
+        self._answered_ids = {r.product["id"] for r in ranked}
         await writer.stream_answer(self.message_id, self.search["query"], ranked, self.providers_by_id,
-                                   where=self.where, language=self.intent.language, currency=self.currency)
+                                   where=self.where, language=self.intent.language, currency=self.currency,
+                                   tried=tried)
+        close = sum(1 for r in ranked if r.tier == 2)
         await writer.set_message(self.message_id, metadata={
             "type": "search_answer",
-            "quick_replies": writer.SEARCH_QUICK_REPLIES if ranked else [],
+            "quick_replies": writer.SEARCH_QUICK_REPLIES if ranked else writer.no_match_quick_replies(
+                self.search["query"], getattr(self.intent, "country", None)),
             # additive fields (older apps ignore them): how many cards there really are and how they were picked
             "result_count": len(ranked),
+            "offer_count": sum(r.offer_count for r in ranked),
+            "store_count": len(set().union(*(r.store_ids for r in ranked))) if ranked else 0,
+            "exact_count": len(ranked) - close,
+            "close_count": close,
+            "widened": self._widened,
+            "tried": tried,
             "mode": self.intent.mode,
         })
 
@@ -695,15 +892,31 @@ class SearchRun:
             await writer.set_message(self.message_id, content=f"Comparing {n} offer{'s' if n != 1 else ''}…")
 
         # Answer as soon as the discover wave is in; details keep arriving live on the cards.
-        await self._answer(await self.write_results())
+        ranked = await self.write_results()
+        # fewer than 10 relevant products: a background wave (next pages, more stores, a query variant) keeps
+        # writing into this same search for up to `widen_budget_s`
+        widen_task = self._start_widen(len(ranked))
+        if widen_task and not ranked:
+            # nothing relevant yet: never announce "nothing matched" before the wider search had its chance
+            if self.message_id:
+                await writer.set_message(self.message_id, content="Nothing great yet, looking a bit wider…")
+            await asyncio.wait({widen_task}, timeout=self.settings.widen_budget_s + 5)
+            ranked = await self.write_results()
+        await self._answer(ranked)
 
-        pending = {t for t in (*self._enrich_tasks, *self._discover_tasks) if not t.done()}
+        pending = {t for t in (*self._enrich_tasks, *self._discover_tasks, *self._widen_tasks) if not t.done()}
         if pending:
             await self._set_search(status="partial")
             await asyncio.wait(pending, timeout=self.settings.hermes_timeout_s + 10)
         if self._bg:
             await asyncio.wait(set(self._bg), timeout=2)
-        await self.write_results()
+        for t in list(self._widen_tasks):
+            t.cancel()
+        if self._widen_tasks:
+            await asyncio.gather(*self._widen_tasks, return_exceptions=True)
+        final = await self.write_results()
+        if {r.product["id"] for r in final} != self._answered_ids:
+            await self._answer(final)  # stragglers / the wider search changed the cards: counters and text follow
 
         tokens = await _tokens_used(self.search_id)
         await self._set_search(status="completed", progress=100, completed_at=repo.now_iso())

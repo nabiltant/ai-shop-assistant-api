@@ -66,6 +66,8 @@ async def stats() -> dict:
 
 class OnboardRequest(BaseModel):
     country: str
+    force: bool = False  # bypass the cooldown / a stuck pending row (the token budget still applies)
+    ignore_budget: bool = False  # also bypass the rolling-24h Hermes token budget
 
 
 @router.get("/markets")
@@ -86,17 +88,19 @@ async def list_markets(country: str | None = Query(default=None, min_length=2, m
     counts: dict[str, int] = {}
     for r in rows:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
-    return {"available": True, "country": cc(country) or None, "counts": counts, "markets": rows, "onboarding": ob}
+    return {"available": True, "country": cc(country) or None, "counts": counts, "markets": rows, "onboarding": ob,
+            "budget": await onboard.budget_state()}
 
 
 @router.post("/markets/onboard", status_code=status.HTTP_202_ACCEPTED)
 async def onboard_country(body: OnboardRequest) -> dict:
-    """Force a discovery run for one country (also re-runs when it already finished)."""
+    """Queue a discovery run for one country. `force` bypasses the cooldown (a finished / failed / pending row
+    is claimed again); `ignore_budget` also skips the rolling-24h token budget (see GET /markets `budget`)."""
     c = cc(body.country)
     if len(c) != 2 or not c.isalpha():
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "country must be an ISO-2 code")
     if not markets.available():
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "provider_markets tables are not available")
-    queued = await onboard.request_onboarding(c, force=True)
+    queued = await onboard.request_onboarding(c, force=body.force, ignore_budget=body.ignore_budget)
     return {"queued": queued, "country": c,
-            "note": None if queued else "already pending or running (nothing queued)"}
+            "note": None if queued else "cooldown active or already pending / running (use force: true)"}

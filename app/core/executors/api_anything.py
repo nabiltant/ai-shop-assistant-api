@@ -226,6 +226,8 @@ async def run(spec: TaskSpec, *, timeout: float) -> ExecResult:
         raise Unavailable("no active operation")
 
     op_name, _, arg_name = op["operation"].partition(":")
+    if spec.task_type == "discover" and int(spec.context.get("page") or 1) > 1:
+        raise Unavailable("api-anything ops have no paging: the agent loads the next result page")
     if spec.task_type == "discover":
         args = {arg_name or "query": spec.query}
     else:

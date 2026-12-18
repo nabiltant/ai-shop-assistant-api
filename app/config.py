@@ -76,6 +76,15 @@ class Settings(BaseSettings):
     search_deadline_s: float = 15.0
     discover_grace_s: float = 10.0  # after the first store answers, wait this long for the others
     enrich_per_store: int = 2  # details (photos/specs/reviews/price) start for each store's first N products
+    # Progressive widening: after the first answer, a background second wave keeps filling the SAME search
+    # (result pages 2 of stores that returned many raw items but few relevant ones, more stores of the country's
+    # market list, one query-variant retry) until 10 relevant products exist or this budget (seconds after the
+    # first answer) ends. 0 = off.
+    widen_budget_s: float = 15.0
+    widen_extra_stores: int = 4  # stores beyond max_providers_per_search the wave may add
+    widen_page_stores: int = 4  # stores whose next result page is fetched
+    widen_min_raw_items: int = 6  # a store "returned many" when it gave at least this many raw items
+    widen_variant_stores: int = 2  # stores that retry with a query variant
     # split: one parallel agent task per field (fastest, more tokens) | combined: one task per product page
     enrich_mode: Literal["split", "combined"] = "split"
     global_concurrency: int = 64
@@ -117,7 +126,9 @@ class Settings(BaseSettings):
     markets_explore: bool = True  # one candidate store per search is probed (never shown) to learn its health
     onboard_countries: bool = True  # first search from a country queues a background onboarding run
     onboard_max_stores_per_run: int = 12  # Hermes learn/test runs per onboarding run (the rest resumes later)
-    onboard_daily_token_budget: int = 400_000  # Hermes tokens per UTC day across setup / onboarding runs
+    onboard_daily_token_budget: int = 400_000  # Hermes tokens spent by country onboarding per rolling 24 h
+    onboard_seed_fallback: bool = True  # Hermes failed / returned nothing: add the built-in known stores as candidates
+    onboard_retry_hours: str = "1,6,24"  # retry delay after the 1st, 2nd, 3rd+ failed onboarding run
     onboard_concurrency: int = 2  # stores set up in parallel during onboarding (1-2)
     onboard_refresh_days: int = 30  # discovery is re-run for a country this often
     onboard_max_stores_listed: int = 25  # stores Hermes is asked to list per country

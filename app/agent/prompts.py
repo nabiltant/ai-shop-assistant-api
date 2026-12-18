@@ -198,24 +198,31 @@ def research_prompt(task_type: str, provider: dict, target: str, schema: dict, f
 def market_scout_prompt(country: str, country_name: str, known_domains: list[str], max_stores: int) -> str:
     """Country onboarding, step 1: LIST the stores (no per-store testing: probing is done by our own code first,
     so Hermes tokens are only spent on stores that really return products)."""
-    return f"""We are opening the shopping assistant for users in {country_name} ({country}). List the online stores
-a shopper there actually uses, so we can add them. Be fast: use what you know, and a quick web search only when
-unsure. Do NOT test the stores one by one and do NOT run api-anything here.
+    known = ", ".join(known_domains[:120]) or "none"
+    return f"""We are opening a PHYSICAL-PRODUCT shopping assistant for users in {country_name} ({country}). List the
+online stores a shopper there really uses, so we can search them. Be fast: use what you know, a quick web search
+only when unsure. Do NOT test stores one by one and do NOT run api-anything here.
 
-Cover both kinds:
-- "local": stores of {country_name} itself (national marketplaces, big retailers, electronics, fashion,
-  grocery / beauty, home, classifieds where relevant) and regional stores that clearly serve {country_name}.
-- "global": international stores that SHIP to {country_name} (for example amazon.com, ebay.com, aliexpress.com,
-  bestbuy.com when they ship there). Only the store's real country domain, never a domain of another country
-  as if it were local.
+Cover three groups (balanced, most useful first):
+1. LOCAL e-commerce marketplaces and big retailers of {country_name}: electronics, supermarkets / home / DIY /
+   furniture, fashion, beauty, kids. kind = "local".
+2. LOCAL CLASSIFIEDS, because shoppers search for used items and cars (e.g. Avito in Morocco, Leboncoin in
+   France, Kleinanzeigen in Germany, OLX where it operates, Marktplaats, Subito, Dubizzle ...). kind = "local",
+   category "classifieds".
+3. GLOBAL stores that really ship to {country_name} (e.g. amazon.com, ebay.com, aliexpress.com, bestbuy.com...).
+   kind = "global"; set ships_to_country to true / false / null (null = unknown). Use the store's real
+   international domain, never another country's domain presented as local.
 
-Already configured (skip these): {", ".join(known_domains) or "none"}
-List at most {max_stores} stores, most useful first. For each store give a SEARCH URL pattern that works in a
-normal browser, with {{q}} where the search words go (e.g. https://www.example.com/search?q={{q}}).
+Exclude: stock-photo / image sites, trading or crypto platforms, coupon-only sites, price-comparison sites that
+sell nothing, and anything that is not a shop for physical products (no movies, music, apps, services).
+Already configured (skip these): {known}
+List at most {max_stores} stores in total. For each give a SEARCH URL pattern that works in a normal browser,
+with {{q}} where the search words go (e.g. https://www.example.com/search?q={{q}}). Keep the answer compact.
 
 Result JSON:
 {{"stores": [
   {{"name": "<store name>", "domain": "<registrable domain, e.g. jumia.ma>", "kind": "local" or "global",
     "ships_to_country": true, "search_url": "https://<domain>/...{{q}}...", "language": "<ISO-2 language>",
-    "currency": "<ISO-3 currency>", "categories": ["electronics", "fashion"]}}
+    "currency": "<ISO-3 currency>", "categories": ["electronics", "classifieds"],
+    "confidence": 0.0 to 1.0 (how sure you are the store exists, sells physical goods and this URL pattern works)}}
 ]}}"""

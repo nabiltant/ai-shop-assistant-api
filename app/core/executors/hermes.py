@@ -127,7 +127,11 @@ class LineStreamer:
 
 
 def _target(spec: TaskSpec) -> str:
-    return f"search query: {spec.query!r}" if spec.task_type == "discover" else f"product url: {spec.url}"
+    if spec.task_type != "discover":
+        return f"product url: {spec.url}"
+    page = int(spec.context.get("page") or 1)
+    # widening wave: the NEXT result page of the same search (page 1 was already read)
+    return f"search query: {spec.query!r}" + (f" (result page {page}, not page 1)" if page > 1 else "")
 
 
 async def run(spec: TaskSpec, *, timeout: float | None = None) -> ExecResult:
