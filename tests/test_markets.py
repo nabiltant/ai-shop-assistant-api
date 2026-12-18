@@ -1,0 +1,533 @@
+"""Self-learning store markets: data-driven selection, health transitions, exploration, country onboarding.
+Hermes and the network are never called: `_ask`, the probes and the queue are mocked."""
+
+import random
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from app.agent import onboard
+from app.agent import setup as agent_setup
+from app.config import get_settings
+from app.core import device_fetch, markets, regions
+from app.core.markets import apply_result, select_markets
+from app.db import postgrest, repo
+from app.db.postgrest import DBError
+from tests.fake_db import FakeDB
+
+USER = "00000000-0000-0000-0000-0000000000aa"
+
+
+def prov(pid, country, priority=50, **kw):
+    return {"id": pid, "name": pid, "domain": f"{pid}.example", "country": country, "priority": priority,
+            "is_enabled": True, **kw}
+
+
+PROVIDERS = [
+    prov("amazon_de", "DE", 10), prov("amazon_com", "US", 10), prov("ebay", None, 30),
+    prov("aliexpress", None, 60, setup_status="blocked"), prov("google_shopping", None, 5),
+    prov("walmart", "US", 25, setup_status="blocked"), prov("bestbuy", "US", 20),
+    prov("mediamarkt_de", "DE", 20), prov("otto_de", "DE", 40),
+]
+
+
+def mk(pid, country, status="active", via="server", priority=None, **kw):
+    p = next((x for x in PROVIDERS if x["id"] == pid), None)
+    return {"provider_id": pid, "country": country, "kind": "global" if country == "*" else "local",
+            "priority": priority if priority is not None else (p["priority"] if p else 100), "status": status,
+            "via": via, "ships_to_country": None, "success_count": 0, "fail_count": 0, "consecutive_fails": 0,
+            "last_checked_at": None, "next_check_at": None, "avg_relevance": None, "avg_items": None,
+            "search_url_template": None, **kw}
+
+
+ROWS = [
+    mk("amazon_de", "DE"), mk("mediamarkt_de", "DE"), mk("otto_de", "DE"),
+    mk("amazon_com", "US"), mk("bestbuy", "US"), mk("walmart", "US", "blocked", "device"),
+    mk("ebay", "*"), mk("google_shopping", "*"), mk("aliexpress", "*", "blocked", "device"),
+]
+
+
+def ids(sel):
+    return [p["id"] for p in sel.providers]
+
+
+def sel(country, currency, device=False, limit=5, rows=ROWS, providers=PROVIDERS):
+    return select_markets(providers, rows, country, currency, device, limit, rng=random.Random(1))
+
+
+# ------------------------------------------------------------------------------------------------ selection
+@pytest.mark.parametrize("device", [False, True])
+def test_us_user_gets_us_and_global_never_other_countries(device):
+    s = sel("US", "USD", device=device, limit=8)
+    got = ids(s)
+    assert s.source == "markets"
+    assert got[0] in ("amazon_com", "bestbuy")  # local first
+    assert {"amazon_com", "bestbuy", "ebay"} <= set(got)
+    assert not {"amazon_de", "mediamarkt_de", "otto_de"} & set(got)
+    assert ("walmart" in got) is device  # blocked for the server, loadable by the phone
+    assert ("aliexpress" in got) is device
+
+
+def test_local_and_global_get_a_slot_each():
+    s = sel("US", "USD", limit=2)
+    assert ids(s) == ["bestbuy", "ebay"] or ids(s) == ["amazon_com", "google_shopping"] or (
+        len(s.providers) == 2 and any(p["country"] for p in s.providers) and any(
+            not p["country"] for p in s.providers))
+
+
+def test_morocco_without_local_markets_uses_nearest_region_and_global():
+    got = ids(sel("MA", "MAD", limit=6))
+    assert "amazon_com" not in got and "bestbuy" not in got  # far US stores never
+    assert "amazon_de" in got  # the Amazon store loaded as amazon.fr (links / device jobs localize it)
+    assert {"ebay", "google_shopping"} <= set(got)
+    assert got.index("amazon_de") < got.index("ebay")  # nearest-region store before the global ones
+
+
+def test_morocco_with_local_market_keeps_one_nearby_store():
+    providers = [*PROVIDERS, prov("jumia_ma", "MA"), prov("avito_ma", "MA")]
+    rows = [*ROWS, mk("jumia_ma", "MA", priority=50), mk("avito_ma", "MA", priority=60)]
+    got = ids(sel("MA", "MAD", limit=5, rows=rows, providers=providers))
+    assert got[:2] == ["jumia_ma", "avito_ma"]
+    assert "amazon_de" in got and "ebay" in got and "amazon_com" not in got
+
+
+def test_missing_rows_fall_back_to_regions():
+    for rows in (None, []):
+        s = sel("MA", "MAD", rows=rows)
+        assert s.source == "regions" and ids(s) == [p["id"] for p in regions.pick_providers(PROVIDERS, "MA", "MAD", 5)]
+    only_foreign = [mk("amazon_de", "DE")]  # the user's country has no rows at all
+    assert sel("US", "USD", rows=only_foreign).source == "regions"
+
+
+def test_ships_false_and_dead_are_skipped_degraded_only_fills():
+    rows = [mk("amazon_com", "US", ships_to_country=False), mk("bestbuy", "US"), mk("ebay", "*"),
+            mk("google_shopping", "*"), mk("walmart", "US", "dead", "device"),
+            mk("otto_de", "US", "degraded")]
+    got = ids(sel("US", "USD", device=False, rows=rows))
+    assert "amazon_com" not in got and "walmart" not in got
+    assert got[:3] == ["bestbuy", "google_shopping", "ebay"] and "otto_de" not in got  # 3 main stores: no filler
+    only_one = [mk("bestbuy", "US"), mk("otto_de", "US", "degraded"), mk("amazon_de", "US", "degraded")]
+    assert set(ids(sel("US", "USD", rows=only_one))) == {"bestbuy", "otto_de", "amazon_de"}
+
+
+def test_blocked_with_device_path_needs_the_device_online():
+    rows = [mk("bestbuy", "US"), mk("ebay", "*"), mk("aliexpress", "*", "blocked", "both")]
+    assert "aliexpress" not in ids(sel("US", "USD", device=False, rows=rows))
+    assert "aliexpress" in ids(sel("US", "USD", device=True, rows=rows))
+    server_only = [mk("bestbuy", "US"), mk("ebay", "*"), mk("aliexpress", "*", "blocked", "server")]
+    assert "aliexpress" not in ids(sel("US", "USD", device=True, rows=server_only))
+
+
+def test_exploration_picks_one_least_recently_checked_due_candidate():
+    now = datetime.now(UTC)
+    providers = [*PROVIDERS, prov("shop_a", "US"), prov("shop_b", "US"), prov("shop_c", "US"), prov("shop_d", "US")]
+    tpl = "https://shop.example/s?q={q}"
+    rows = [*ROWS,
+            mk("shop_a", "US", "candidate", "none", last_checked_at=(now - timedelta(hours=1)).isoformat(),
+               search_url_template=tpl),
+            mk("shop_b", "US", "testing", "none", last_checked_at=(now - timedelta(hours=5)).isoformat(),
+               search_url_template=tpl),
+            mk("shop_c", "US", "candidate", "none", next_check_at=(now + timedelta(hours=1)).isoformat(),
+               search_url_template=tpl),  # not due
+            mk("shop_d", "US", "candidate", "none")]  # no template, no device: cannot be probed
+    s = sel("US", "USD", rows=rows, providers=providers)
+    assert s.explore["id"] == "shop_b" and s.explore_row["status"] == "testing"
+    assert "shop_b" not in ids(s)  # never part of the real result list
+    never_checked = [mk("shop_a", "US", "candidate", "none", search_url_template=tpl),
+                     mk("shop_b", "US", "candidate", "none", last_checked_at=now.isoformat(),
+                        search_url_template=tpl)]
+    assert sel("US", "USD", rows=[*ROWS, *never_checked], providers=providers).explore["id"] == "shop_a"
+
+
+def test_generic_device_job_for_onboarded_store():
+    p = prov("jumia_ma", "MA", search_url_template="https://www.jumia.ma/catalog/?q={q}", domain="jumia.ma")
+    job = device_fetch.build_job(p, {"country": "MA", "currency": "MAD", "locale": "fr"}, "search", query="phone x")
+    assert job["extractor"] == "generic" and job["allowed_host"] == "jumia.ma"
+    assert job["url"] == "https://www.jumia.ma/catalog/?q=phone+x"
+    assert device_fetch.supported(p) and not device_fetch.supported(prov("x", "MA"))
+
+
+# ------------------------------------------------------------------------------------------------ transitions
+def step(row, outcome, **kw):
+    return {**row, **apply_result(row, outcome, **kw)}
+
+
+def test_promotion_candidate_to_active():
+    row = mk("shop", "US", "candidate", "none")
+    row = step(row, "ok", items=8, relevance_score=0.9, via="device")
+    assert row["status"] == "testing" and row["via"] == "device" and row["success_count"] == 1
+    row = step(row, "ok", items=8, relevance_score=0.9, via="server")
+    assert row["status"] == "testing" and row["via"] == "both"
+    row = step(row, "ok", items=8, relevance_score=0.9)
+    assert row["status"] == "active" and row["success_count"] == 3 and row["consecutive_fails"] == 0
+
+
+def test_low_relevance_blocks_promotion():
+    row = mk("shop", "US", "testing", "server", success_count=2, avg_relevance=0.3)
+    assert step(row, "ok", items=5, relevance_score=0.3)["status"] == "testing"
+
+
+def test_neutral_changes_no_status_or_counters():
+    row = mk("shop", "US", "active", consecutive_fails=2)
+    new = step(row, "neutral", items=5, relevance_score=0.0)
+    assert new["status"] == "active" and new["consecutive_fails"] == 2 and new["fail_count"] == 0
+
+
+def test_demotion_backoff_and_recovery():
+    now = datetime(2026, 12, 18, tzinfo=UTC)
+    row = mk("shop", "US", "active")
+    waits = []
+    for i in range(1, 7):
+        row = step(row, "fail", error="timeout", now=now)
+        waits.append(repo._parse_ts(row["next_check_at"]) - now)
+        assert row["consecutive_fails"] == i
+        assert row["status"] == ("active" if i < 3 else "degraded" if i < 6 else "blocked")
+    assert waits[0] == timedelta(minutes=15) and waits[1] == timedelta(minutes=30)
+    assert waits[5] == timedelta(minutes=15 * 32)
+    for _ in range(14):  # keep failing: capped at 7 days, then dead after 20
+        row = step(row, "fail", now=now)
+    assert row["status"] == "dead" and repo._parse_ts(row["next_check_at"]) - now == timedelta(days=7)
+    row = step(row, "ok", items=4, relevance_score=0.8, now=now)  # recovery: probation, then active
+    assert row["status"] == "degraded" and row["consecutive_fails"] == 0
+    assert step(row, "ok", items=4, relevance_score=0.8, now=now)["status"] == "active"
+
+
+def test_candidates_that_keep_failing_get_blocked():
+    row = mk("shop", "US", "candidate", "none")
+    for _ in range(4):
+        row = step(row, "fail")
+    assert row["status"] == "blocked"
+
+
+# ------------------------------------------------------------------------------------------------ database
+@pytest.fixture
+def fake(monkeypatch):
+    monkeypatch.setenv("HERMES_MODE", "mock")
+    monkeypatch.setenv("API_ANYTHING_URL", "")
+    monkeypatch.setenv("LLM_BASE_URL", "")
+    monkeypatch.setenv("REDIS_URL", "")
+    get_settings.cache_clear()
+    monkeypatch.setattr(repo, "_providers_cache", None)
+    f = FakeDB()
+    for name in ("select", "select_one", "insert", "update", "delete", "rpc"):
+        monkeypatch.setattr(postgrest.db, name, getattr(f, name))
+    f.t("providers").extend(dict(p) for p in PROVIDERS)
+    yield f
+    get_settings.cache_clear()
+
+
+async def test_tables_missing_fall_back_once(fake, monkeypatch, caplog):
+    calls = []
+
+    async def boom(table, **kw):
+        calls.append(table)
+        raise DBError(404, '{"code":"PGRST205","message":"Could not find the table provider_markets"}', "select")
+
+    monkeypatch.setattr(postgrest.db, "select", boom)
+    assert await markets.load("US") is None and await markets.load("US") is None
+    assert calls == ["provider_markets"]  # asked once, then left alone
+    assert caplog.text.count("provider_markets unavailable") == 1
+    assert await markets.record_market_result("ebay", "*", "ok") is None
+    assert await onboard.request_onboarding("US") is False
+
+
+async def test_record_market_result_persists(fake):
+    fake.t("provider_markets").append({"id": "m1", **mk("shop", "US", "candidate", "none")})
+    row = await markets.record_market_result("shop", "US", "ok", items=6, relevance=0.8, via="server")
+    assert row["status"] == "testing"
+    stored = fake.t("provider_markets")[0]
+    assert stored["status"] == "testing" and stored["via"] == "server" and stored["success_count"] == 1
+    assert stored["next_check_at"] and stored["avg_relevance"] == 0.8
+    assert await markets.record_market_result("nope", "US", "ok") is None
+
+
+async def test_load_returns_country_and_global_rows(fake):
+    fake.t("provider_markets").extend(dict(r) for r in ROWS)
+    got = await markets.load("US")
+    assert {r["country"] for r in got} == {"US", "*"}
+    assert await markets.load("MA") and {r["country"] for r in await markets.load("MA")} == {"*"}
+
+
+# ------------------------------------------------------------------------------------------------ exploration
+def _search_run(fake, country="US", currency="USD"):
+    from app.core.orchestrator import SearchRun
+
+    search = {"id": "s1", "user_id": USER, "query": "wireless headphones",
+              "intent": {"query": "wireless headphones"}}
+    return SearchRun(search, {"id": USER, "country": country, "currency": currency}, fake.t("providers"), None)
+
+
+@pytest.mark.parametrize(("status", "shown"), [("candidate", False), ("testing", False), ("active", True)])
+async def test_exploration_results_shown_only_for_active_and_relevant(fake, monkeypatch, status, shown):
+    p = prov("newshop", "US", domain="newshop.example")
+    fake.t("providers").append(p)
+    fake.t("provider_markets").append({"id": "m1", **mk("newshop", "US", status, "none")})
+    run = _search_run(fake)
+
+    async def fetch(provider, query):
+        return ([{"title": "Wireless headphones Pro", "url": "https://newshop.example/p/1", "price": 49.0,
+                  "currency": "USD"},
+                 {"title": "Garden hose 10m", "url": "https://newshop.example/p/2", "price": 9.0,
+                  "currency": "USD"}], "server", None)
+
+    monkeypatch.setattr(run, "_explore_fetch", fetch)
+    await run._explore(p, fake.t("provider_markets")[0], "wireless headphones")
+    titles = [x["title"] for x in fake.t("products")]
+    assert bool(titles) is shown
+    if shown:
+        assert titles == ["Wireless headphones Pro"]  # the irrelevant one never appears
+    stats = fake.t("provider_markets")[0]
+    assert stats["success_count"] == 1 and stats["avg_relevance"] == 0.5 and stats["avg_items"] == 2.0
+    assert stats["via"] == "server"
+
+
+async def test_exploration_failure_counts_and_never_raises(fake, monkeypatch):
+    p = prov("newshop", "US", domain="newshop.example")
+    fake.t("provider_markets").append({"id": "m1", **mk("newshop", "US", "candidate", "none")})
+    run = _search_run(fake)
+
+    async def fetch(provider, query):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(run, "_explore_fetch", fetch)
+    await run._explore(p, fake.t("provider_markets")[0], "wireless headphones")
+    row = fake.t("provider_markets")[0]
+    assert row["fail_count"] == 1 and row["consecutive_fails"] == 1 and fake.t("products") == []
+
+
+async def test_search_uses_markets_and_records_results(fake, monkeypatch):
+    """discover(): stores come from the market rows; every store's outcome lands back in its row."""
+    monkeypatch.setenv("MAX_PROVIDERS_PER_SEARCH", "3")
+    get_settings.cache_clear()
+    fake.t("providers").clear()
+    fake.t("providers").extend(dict(p) for p in PROVIDERS)
+    fake.t("provider_markets").extend({"id": f"m{i}", **r} for i, r in enumerate(ROWS))
+    fake.t("profiles").append({"id": USER, "country": "US", "currency": "USD", "timezone": "UTC", "plan": "free"})
+    seen = []
+    from app.core import orchestrator
+
+    async def fake_execute(spec):
+        if spec.task_type != "discover":
+            return None
+        seen.append(spec.provider["id"])
+        if spec.provider["id"] == "google_shopping":
+            return None  # this store returns nothing
+        return {"items": [{"title": "Wireless headphones X", "url": f"https://{spec.provider['id']}.example/p",
+                           "price": 20.0, "currency": "USD"}]}
+
+    monkeypatch.setattr(orchestrator, "execute", fake_execute)
+    search = (await fake.insert("searches", {"user_id": USER, "query": "wireless headphones",
+                                             "intent": {"query": "wireless headphones"}}))[0]
+    await orchestrator.run_search(search["id"])
+    assert "amazon_de" not in seen and "mediamarkt_de" not in seen and len(seen) == 3
+    by = {r["provider_id"]: r for r in fake.t("provider_markets")}
+    assert by["google_shopping"]["fail_count"] == 1 and by["google_shopping"]["status"] == "active"
+    ok_ids = [i for i in seen if i != "google_shopping"]
+    assert all(by[i]["success_count"] == 1 for i in ok_ids)
+
+
+# ------------------------------------------------------------------------------------------------ onboarding
+@pytest.fixture
+def hermes_http(monkeypatch, fake):
+    monkeypatch.setenv("HERMES_MODE", "http")
+    monkeypatch.setenv("ONBOARD_MAX_STORES_PER_RUN", "2")
+    get_settings.cache_clear()
+    queued = []
+
+    async def enqueue(job, **kw):
+        queued.append((job, kw))
+
+    monkeypatch.setattr("app.workers.queue.enqueue", enqueue)
+    return queued
+
+
+async def test_onboarding_enqueues_once_per_country(fake, hermes_http):
+    queued = hermes_http
+    assert await onboard.request_onboarding("MA", USER) is True
+    onboard._asked.clear()  # another process / worker asks too: the DB row is the lock
+    assert await onboard.request_onboarding("ma", USER) is False
+    assert await onboard.request_onboarding("MA", USER) is False  # (and the in-process cache)
+    assert [j for j, _ in queued] == ["onboard_country"] and queued[0][1]["_job_id"] == "onboard:MA"
+    assert fake.t("country_onboarding")[0]["status"] == "pending"
+    # done and fresh: nothing. Refresh date passed: once again.
+    row = fake.t("country_onboarding")[0]
+    row.update(status="done", next_refresh_at=(datetime.now(UTC) + timedelta(days=10)).isoformat())
+    onboard._asked.clear()
+    assert await onboard.request_onboarding("MA") is False
+    row["next_refresh_at"] = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
+    onboard._asked.clear()
+    assert await onboard.request_onboarding("MA") is True and len(queued) == 2
+    onboard._asked.clear()
+    assert await onboard.request_onboarding("MA") is False  # pending now
+    # a pending job that never ran (worker died) is picked up again after 30 minutes
+    row["requested_at"] = (datetime.now(UTC) - timedelta(minutes=45)).isoformat()
+    onboard._asked.clear()
+    assert await onboard.request_onboarding("MA") is True and len(queued) == 3
+
+
+async def test_onboarding_not_requested_without_http_hermes_or_for_bad_country(fake, monkeypatch):
+    assert await onboard.request_onboarding("MA") is False  # mock mode: nothing to discover with
+    monkeypatch.setenv("HERMES_MODE", "http")
+    get_settings.cache_clear()
+    assert await onboard.request_onboarding(None) is False and await onboard.request_onboarding("MAR") is False
+
+
+def test_parse_stores_validates_everything():
+    data = {"stores": [
+        {"name": "Jumia", "domain": "https://www.jumia.ma/", "kind": "local", "ships_to_country": True,
+         "search_url": "https://www.jumia.ma/catalog/?q={q}", "categories": ["electronics", 3]},
+        {"name": "Evil", "domain": "evil.example", "kind": "global", "search_url": "https://other.test/?q={q}"},
+        {"name": "Local", "domain": "localhost"}, {"name": "IP", "domain": "10.0.0.1"},
+        {"name": "Dup", "domain": "jumia.ma"}, "garbage", {"domain": "bad domain.com"},
+    ]}
+    out = onboard.parse_stores(data, "MA", 10)
+    assert [s["domain"] for s in out] == ["jumia.ma", "evil.example"]
+    assert out[0]["template"] == "https://www.jumia.ma/catalog/?q={q}" and out[0]["ships"] is True
+    assert out[1]["template"] is None and out[1]["kind"] == "global"
+    assert onboard.parse_stores(None, "MA", 5) == [] and len(onboard.parse_stores(data, "MA", 1)) == 1
+
+
+STORES = {"stores": [
+    {"name": "Jumia", "domain": "jumia.ma", "kind": "local", "ships_to_country": True,
+     "search_url": "https://www.jumia.ma/catalog/?q={q}"},
+    {"name": "Avito", "domain": "avito.ma", "kind": "local", "ships_to_country": True,
+     "search_url": "https://www.avito.ma/?q={q}"},
+    {"name": "Electroplanet", "domain": "electroplanet.ma", "kind": "local",
+     "search_url": "https://www.electroplanet.ma/s?q={q}"},
+    {"name": "Deadshop", "domain": "deadshop.ma", "kind": "local", "search_url": "https://deadshop.ma/s?q={q}"},
+    {"name": "eBay", "domain": "ebay.com", "kind": "global", "ships_to_country": True,
+     "search_url": "https://www.ebay.com/sch/i.html?_nkw={q}"},
+]}
+
+
+@pytest.fixture
+def onboarding_env(fake, hermes_http, monkeypatch):
+    fake.t("providers").append(prov("ebay", None, 30, domain="ebay.com"))  # providers is already seeded
+    fake.t("providers")[:] = [p for p in fake.t("providers") if p["id"] != "ebay"] + [
+        prov("ebay", None, 30, domain="ebay.com")]
+    asked, learned = [], []
+
+    async def ask(prompt, *, timeout, session=None, on_text=None):
+        asked.append(prompt)
+        return STORES, 1000, "text"
+
+    async def install():
+        return {"cli_command": "api-anything"}
+
+    async def setup_provider(provider, inst, *, query=None, emit=None):
+        learned.append(provider["id"])
+        return "active"
+
+    async def probe_server(provider, query, country, timeout_s=8.0):
+        if provider["id"] == "deadshop_ma":
+            return markets.Probe(state="blocked", error="bot check")
+        return markets.Probe(items=[{"title": "Smartphone Samsung Galaxy phone", "url": "https://x.example/1"}],
+                             state="ok")
+
+    monkeypatch.setattr(agent_setup, "_ask", ask)
+    monkeypatch.setattr(agent_setup, "latest_install", install)
+    monkeypatch.setattr(agent_setup, "setup_provider", setup_provider)
+    monkeypatch.setattr(markets, "probe_server", probe_server)
+    return fake, asked, learned
+
+
+async def test_onboard_country_discovers_probes_and_respects_stores_per_run(onboarding_env):
+    fake, asked, learned = onboarding_env
+    await fake.insert("country_onboarding", {"country": "MA", "status": "pending"})
+    res = await onboard.onboard_country("MA")
+    assert len(asked) == 1 and "Morocco" in asked[0]
+    prov_ids = {p["id"] for p in fake.t("providers")}
+    assert {"jumia_ma", "avito_ma", "electroplanet_ma", "deadshop_ma"} <= prov_ids
+    jumia = next(p for p in fake.t("providers") if p["id"] == "jumia_ma")
+    assert jumia["is_enabled"] and jumia["needs_proxy"] and jumia["setup_status"] == "pending"
+    by = {r["provider_id"]: r for r in fake.t("provider_markets")}
+    assert by["jumia_ma"]["country"] == "MA" and by["jumia_ma"]["search_url_template"].startswith("https://www.jumia")
+    assert "ebay" not in by or by["ebay"]["country"] == "*"
+    assert len(learned) == 2  # ONBOARD_MAX_STORES_PER_RUN=2: Hermes only for two stores
+    assert sorted(by[i]["status"] for i in learned) == ["active", "active"]
+    assert by["deadshop_ma"]["status"] == "candidate" and by["deadshop_ma"]["fail_count"] == 1  # blocked: no Hermes
+    assert "deadshop_ma" not in learned
+    assert res["status"] == "pending"  # more stores left: resumes later
+    ob = fake.t("country_onboarding")[0]
+    assert ob["status"] == "pending" and ob["stores_found"] >= 4 and ob["next_refresh_at"]
+    # resume: no second discovery (candidates are left), the remaining store gets set up
+    await onboard.onboard_country("MA")
+    assert len(asked) == 1 and len(learned) == 3
+    by = {r["provider_id"]: r for r in fake.t("provider_markets")}
+    assert sum(1 for r in by.values() if r["status"] == "active" and r["country"] == "MA") == 3
+
+
+async def test_onboard_country_stops_at_daily_token_budget(onboarding_env, monkeypatch):
+    fake, asked, learned = onboarding_env
+    monkeypatch.setenv("ONBOARD_DAILY_TOKEN_BUDGET", "5000")
+    get_settings.cache_clear()
+    await fake.insert("agent_setup_runs", {"step": "learn", "tokens_used": 5000})
+    await fake.insert("country_onboarding", {"country": "MA", "status": "pending"})
+    res = await onboard.onboard_country("MA")
+    assert asked == [] and learned == [] and res["status"] == "pending" and "budget" in res["error"]
+    # budget reached in the middle of a run: discovery paid, the learn step stops
+    fake.t("agent_setup_runs").clear()
+    monkeypatch.setenv("ONBOARD_DAILY_TOKEN_BUDGET", "900")
+    get_settings.cache_clear()
+    await onboard.onboard_country("MA")
+    assert len(asked) == 1 and learned == []
+    assert fake.t("country_onboarding")[0]["status"] == "pending"
+    assert any(r["status"] == "candidate" for r in fake.t("provider_markets"))
+
+
+async def test_onboard_country_never_raises(onboarding_env, monkeypatch):
+    fake, asked, _ = onboarding_env
+
+    async def boom(*a, **k):
+        raise RuntimeError("hermes down")
+
+    monkeypatch.setattr(agent_setup, "_ask", boom)
+    await fake.insert("country_onboarding", {"country": "MA", "status": "pending"})
+    res = await onboard.onboard_country("MA")
+    assert res["status"] == "failed"
+    ob = fake.t("country_onboarding")[0]
+    assert ob["status"] == "failed" and "hermes down" in ob["error"] and ob["next_refresh_at"]
+
+
+async def test_markets_tick_rechecks_due_markets(fake, monkeypatch):
+    fake.t("providers").append(prov("newshop", "US", domain="newshop.example"))
+    past = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
+    fake.t("provider_markets").extend([
+        {"id": "m1", **mk("newshop", "US", "testing", "none", next_check_at=past,
+                          search_url_template="https://newshop.example/s?q={q}")},
+        {"id": "m2", **mk("bestbuy", "US", "active", "none", next_check_at=past)},  # no path: just pushed back
+    ])
+
+    async def probe_server(provider, query, country, timeout_s=8.0):
+        return markets.Probe(items=[{"title": "Phone case and phone", "url": "https://newshop.example/p"}], state="ok")
+
+    monkeypatch.setattr(markets, "probe_server", probe_server)
+    out = await onboard.markets_tick()
+    assert out["checked"] == 2 and out["ok"] == 1
+    by = {r["provider_id"]: r for r in fake.t("provider_markets")}
+    assert by["newshop"]["success_count"] == 1 and by["newshop"]["via"] == "server"
+    assert by["bestbuy"]["next_check_at"] > past and by["bestbuy"]["success_count"] == 0
+
+
+# ------------------------------------------------------------------------------------------------ admin
+async def test_admin_markets_endpoints(fake, hermes_http, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("ADMIN_API_KEY", "k")
+    monkeypatch.setenv("INLINE_WORKER", "false")
+    get_settings.cache_clear()
+    fake.t("provider_markets").extend(dict(r) for r in ROWS)
+    from app.main import app
+
+    h = {"X-Admin-Key": "k"}
+    with TestClient(app) as c:
+        assert c.get("/v1/admin/markets").status_code == 403
+        r = c.get("/v1/admin/markets", params={"country": "US"}, headers=h)
+        assert r.status_code == 200 and r.json()["available"] is True
+        assert {m["country"] for m in r.json()["markets"]} == {"US", "*"}
+        assert r.json()["counts"]["active"] >= 3
+        r = c.post("/v1/admin/markets/onboard", json={"country": "ma"}, headers=h)
+        assert r.status_code == 202 and r.json() == {"queued": True, "country": "MA", "note": None}
+        assert c.post("/v1/admin/markets/onboard", json={"country": "MA"}, headers=h).json()["queued"] is False
+        assert c.post("/v1/admin/markets/onboard", json={"country": "MAR"}, headers=h).status_code == 422
+        assert [o["country"] for o in c.get("/v1/admin/markets", headers=h).json()["onboarding"]] == ["MA"]

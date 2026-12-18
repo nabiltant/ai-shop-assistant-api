@@ -1,8 +1,11 @@
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 
+from app.agent import onboard
 from app.agent import setup as agent_setup
-from app.db.postgrest import db
+from app.core import markets
+from app.core.regions import cc
+from app.db.postgrest import db, eq, in_
 from app.deps import require_admin
 from app.workers.queue import enqueue
 
@@ -59,3 +62,41 @@ async def stats() -> dict:
         "avg_ms": int(sum(r["duration_ms"] for r in done) / len(done)) if done else None,
         "tokens": sum(r["tokens_used"] or 0 for r in rows),
     }
+
+
+class OnboardRequest(BaseModel):
+    country: str
+
+
+@router.get("/markets")
+async def list_markets(country: str | None = Query(default=None, min_length=2, max_length=2)) -> dict:
+    """Store markets (status / via / counters per store and country) and the country onboarding rows.
+    `?country=MA` shows the markets that serve Morocco (its own + global ones)."""
+    if not markets.available():
+        return {"available": False, "markets": [], "onboarding": [],
+                "note": "provider_markets missing: apply 20261220000000_provider_markets.sql"}
+    try:
+        filters = {"country": in_([cc(country), "*"])} if country else {}
+        rows = await db.select("provider_markets", filters=filters, order="priority.asc")
+        ob = await db.select("country_onboarding", filters={"country": eq(cc(country))} if country else {},
+                             order="requested_at.desc")
+    except Exception as e:  # noqa: BLE001
+        markets._mark_down(e)
+        return {"available": False, "markets": [], "onboarding": [], "note": str(e)[:300]}
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    return {"available": True, "country": cc(country) or None, "counts": counts, "markets": rows, "onboarding": ob}
+
+
+@router.post("/markets/onboard", status_code=status.HTTP_202_ACCEPTED)
+async def onboard_country(body: OnboardRequest) -> dict:
+    """Force a discovery run for one country (also re-runs when it already finished)."""
+    c = cc(body.country)
+    if len(c) != 2 or not c.isalpha():
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "country must be an ISO-2 code")
+    if not markets.available():
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "provider_markets tables are not available")
+    queued = await onboard.request_onboarding(c, force=True)
+    return {"queued": queued, "country": c,
+            "note": None if queued else "already pending or running (nothing queued)"}

@@ -133,7 +133,7 @@ FAMILY_HOST = {  # host pattern per family (final URL / item URL checks)
 SEARCH_EXTRACTOR = {"amazon": "amazon_search", "aliexpress": "aliexpress_search", "ebay": "ebay_search",
                     "google": "google_shopping", "walmart": "walmart_search", "bestbuy": "bestbuy_search",
                     "mediamarkt": "mediamarkt_search", "otto": "otto_search", "nike": "generic",
-                    "steam": "steam_search", "craigslist": "generic"}
+                    "steam": "steam_search", "craigslist": "generic", "generic": "generic"}
 
 
 def family_of(provider: dict | None) -> str | None:
@@ -142,7 +142,8 @@ def family_of(provider: dict | None) -> str | None:
     if fam:
         return fam
     dom = str(p.get("domain") or "").lower().removeprefix("www.")
-    return family_of_host(dom)
+    # stores found by the country onboarding have no dedicated extractor: the generic one reads their search page
+    return family_of_host(dom) or ("generic" if p.get("search_url_template") else None)
 
 
 def family_of_host(host: str | None) -> str | None:
@@ -372,6 +373,14 @@ def build_job(provider: dict, profile: dict, kind: str = "search", *, query: str
         scur = STEAM_CURRENCY.get(c) or ("EUR" if c in EUROZONE else "USD")
         return _job(provider, kind, f"https://store.steampowered.com/search/?term={quote_plus(q)}&cc={c.lower()}"
                     f"&l={STEAM_LANG.get(lang, 'english')}", "store.steampowered.com", ext, c, scur, lang)
+    if fam == "generic":
+        from app.core.markets import search_url  # local import: markets imports this module
+
+        url = search_url(provider.get("search_url_template"), q)
+        host = (urlparse(url).hostname or "").lower().removeprefix("www.") if url else ""
+        if not url or not host:
+            return None
+        return _job(provider, kind, url, host, ext, country, cur, lang)
     if fam == "craigslist":
         if country not in ("US", "CA"):
             return None
@@ -387,7 +396,13 @@ def _product_job(fam: str, provider: dict, profile: dict, url: str | None) -> di
         u = urlparse(url.strip())
     except ValueError:
         return None
-    if u.scheme not in ("http", "https") or not u.hostname or family_of_host(u.hostname) != fam:
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return None
+    if fam == "generic":
+        dom = str(provider.get("domain") or "").lower().removeprefix("www.")
+        if not dom or not host_matches(u.hostname, dom):
+            return None
+    elif family_of_host(u.hostname) != fam:
         return None
     country = user_country(profile)
     lang = user_language(profile)
@@ -417,14 +432,15 @@ def _product_job(fam: str, provider: dict, profile: dict, url: str | None) -> di
 
 # ----------------------------------------------------------------------------------------------- planning
 def plan_search(providers: list[dict], profile: dict, currency: str, limit: int,
-                query: str) -> tuple[list[dict], dict[str, dict]]:
+                query: str, picker=None) -> tuple[list[dict], dict[str, dict]]:
     """Stores for a search while the phone is online: regions.pick_providers with server-blocked stores allowed when
     the phone can load them. Returns (stores, {provider_id: job}); stores without a job use the server executors
     (server-blocked ones without a job are dropped). Stores whose page is the same as an earlier one (amazon_de and
     amazon_com both -> amazon.fr for a Moroccan user) are loaded once."""
     pool = [{**p, "setup_status": None} if supported(p) and server_blocked(p) else p for p in providers]
     by_id = {p["id"]: p for p in providers}
-    chosen = [by_id[p["id"]] for p in pick_providers(pool, profile.get("country"), currency, limit)]
+    pick = picker or pick_providers  # picker(pool, country, currency, limit): the data-driven markets selection
+    chosen = [by_id[p["id"]] for p in pick(pool, profile.get("country"), currency, limit)]
     # stores that can't serve this country's currency go last (Google Shopping answers a Moroccan shopper in EUR)
     low = {"google_shopping"} if cc(profile.get("country")) in GOOGLE_FOREIGN_CURRENCY else set()
     chosen.sort(key=lambda p: p["id"] in low)

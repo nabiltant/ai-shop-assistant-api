@@ -193,3 +193,29 @@ def research_prompt(task_type: str, provider: dict, target: str, schema: dict, f
         f"{fast_path}\n\n"
         f"Result JSON schema:\n{json.dumps(schema, separators=(',', ':'))}"
     )
+
+
+def market_scout_prompt(country: str, country_name: str, known_domains: list[str], max_stores: int) -> str:
+    """Country onboarding, step 1: LIST the stores (no per-store testing: probing is done by our own code first,
+    so Hermes tokens are only spent on stores that really return products)."""
+    return f"""We are opening the shopping assistant for users in {country_name} ({country}). List the online stores
+a shopper there actually uses, so we can add them. Be fast: use what you know, and a quick web search only when
+unsure. Do NOT test the stores one by one and do NOT run api-anything here.
+
+Cover both kinds:
+- "local": stores of {country_name} itself (national marketplaces, big retailers, electronics, fashion,
+  grocery / beauty, home, classifieds where relevant) and regional stores that clearly serve {country_name}.
+- "global": international stores that SHIP to {country_name} (for example amazon.com, ebay.com, aliexpress.com,
+  bestbuy.com when they ship there). Only the store's real country domain, never a domain of another country
+  as if it were local.
+
+Already configured (skip these): {", ".join(known_domains) or "none"}
+List at most {max_stores} stores, most useful first. For each store give a SEARCH URL pattern that works in a
+normal browser, with {{q}} where the search words go (e.g. https://www.example.com/search?q={{q}}).
+
+Result JSON:
+{{"stores": [
+  {{"name": "<store name>", "domain": "<registrable domain, e.g. jumia.ma>", "kind": "local" or "global",
+    "ships_to_country": true, "search_url": "https://<domain>/...{{q}}...", "language": "<ISO-2 language>",
+    "currency": "<ISO-3 currency>", "categories": ["electronics", "fashion"]}}
+]}}"""

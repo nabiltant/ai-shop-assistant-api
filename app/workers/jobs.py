@@ -5,8 +5,10 @@ Every job has the arq signature `async def job(ctx, **kwargs)`.
 
 import asyncio
 import logging
+import time
 from datetime import UTC, datetime, timedelta
 
+from app.agent import onboard
 from app.agent import setup as agent_setup
 from app.config import get_settings
 from app.core import agent, followup, fx, matching, ranking, smalltalk, writer
@@ -39,6 +41,7 @@ async def process_chat_turn(
         profile = await repo.get_profile(user_id)
         currency = profile.get("currency") or "EUR"
         country = profile.get("country")
+        await _maybe_onboard(profile, currency)
         ctx = await context_mod.load(conversation_id, current=message, history_limit=24, currency=currency)
 
         # user memory: what the user tells us (name, country, likes) is remembered across conversations
@@ -126,6 +129,16 @@ async def process_chat_turn(
         log.exception("chat turn failed")
         await writer.set_message(assistant_message_id, status="error",
                                  content="Sorry, I couldn't process that. Please try again.")
+
+
+async def _maybe_onboard(profile: dict, currency: str) -> None:
+    """The user's country has no store discovery yet: queue it (background, once, never blocks the chat)."""
+    try:
+        from app.core.regions import shopping_region
+
+        await onboard.request_onboarding(shopping_region(profile.get("country"), currency), profile.get("id"))
+    except Exception:  # noqa: BLE001
+        log.exception("country onboarding request failed")
 
 
 async def _write_smalltalk(reply: smalltalk.Reply, ctx: context_mod.ConversationContext, currency: str,
@@ -378,8 +391,13 @@ async def learn_provider(ctx, *, provider_id: str) -> str:
     return await agent_setup.setup_provider(provider, inst, emit=log.info)
 
 
+_last_repair = 0.0
+
+
 async def repair_tick(ctx) -> int:
     """Hourly: re-learn stores whose operations broke (site changed). Blocked stores wait for a proxy."""
+    global _last_repair
+    _last_repair = time.monotonic()
     if not await agent_setup.latest_install():
         return 0
     broken = await db.select("provider_operations", columns="provider_id", filters={"status": eq("broken")})
@@ -387,6 +405,23 @@ async def repair_tick(ctx) -> int:
     for pid in ids:
         await learn_provider(ctx, provider_id=pid)
     return len(ids)
+
+
+async def onboard_country(ctx, *, country: str) -> dict:
+    """First search from a country: discover + probe + set up its local and global stores (low priority)."""
+    return await onboard.onboard_country(country)
+
+
+async def markets_tick(ctx) -> dict:
+    """Every 15 min: re-check markets whose next_check_at passed, resume / refresh country onboardings and (about
+    hourly, next to its own cron) re-learn broken api-anything operations."""
+    out = await onboard.markets_tick()
+    if time.monotonic() - _last_repair > 50 * 60:
+        try:
+            out["repaired"] = await repair_tick(ctx)
+        except Exception:  # noqa: BLE001
+            log.exception("repair from markets_tick failed")
+    return out
 
 
 JOBS = {
@@ -400,4 +435,6 @@ JOBS = {
     "agent_setup": agent_setup_job,
     "learn_provider": learn_provider,
     "repair_tick": repair_tick,
+    "onboard_country": onboard_country,
+    "markets_tick": markets_tick,
 }

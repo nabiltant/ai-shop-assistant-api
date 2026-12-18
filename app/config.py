@@ -112,6 +112,17 @@ class Settings(BaseSettings):
     # optional UA for the WebView (empty: the app keeps its own real phone UA - a wrong one changes the layout)
     device_fetch_user_agent: str = ""
 
+    # Self-learning store markets (app/core/markets.py, app/agent/onboard.py, README "Self-learning store markets")
+    markets_enabled: bool = True  # false = always use the static regions table
+    markets_explore: bool = True  # one candidate store per search is probed (never shown) to learn its health
+    onboard_countries: bool = True  # first search from a country queues a background onboarding run
+    onboard_max_stores_per_run: int = 12  # Hermes learn/test runs per onboarding run (the rest resumes later)
+    onboard_daily_token_budget: int = 400_000  # Hermes tokens per UTC day across setup / onboarding runs
+    onboard_concurrency: int = 2  # stores set up in parallel during onboarding (1-2)
+    onboard_refresh_days: int = 30  # discovery is re-run for a country this often
+    onboard_max_stores_listed: int = 25  # stores Hermes is asked to list per country
+    markets_tick_batch: int = 6  # due markets re-checked per markets_tick run
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def _split_origins(cls, v: object) -> object:

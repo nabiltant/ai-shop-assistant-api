@@ -9,6 +9,8 @@ UNIQUE = {
     "search_results": ("search_id", "product_id"),
     "user_daily_usage": ("user_id", "day"),
     "provider_operations": ("provider_id", "task_type", "operation"),
+    "provider_markets": ("provider_id", "country"),
+    "country_onboarding": ("country",),
 }
 DEFAULTS = {
     "products": lambda: {"images": [], "specs": {}, "pros": [], "cons": [], "rating": None, "review_count": None,
@@ -19,6 +21,7 @@ DEFAULTS = {
                          "normalized_query": None, "completed_at": None},
     "messages": lambda: {"status": "complete", "content": "", "metadata": {}, "search_id": None},
     "agent_tasks": lambda: {"status": "queued", "tokens_used": 0, "executor": None, "duration_ms": None},
+    "agent_setup_runs": lambda: {"started_at": _now(), "tokens_used": 0},
     "user_daily_usage": lambda: {"searches": 0, "schedule_runs": 0, "tokens_used": 0},
 }
 

@@ -1,0 +1,429 @@
+"""Self-learning store markets: which stores serve which country, and how healthy each one is.
+
+`provider_markets` has one row per (store, country) - country is an ISO-2 code or "*" (served to every country).
+`select_markets` turns those rows into the stores of one search; `record_market_result` feeds every real or
+probed result back (counters, status transitions, exponential backoff). Everything here tolerates the tables
+being missing (migration 20261220000000_provider_markets.sql not applied): the first PostgREST error is logged
+once, the tables are not asked again for a while and callers fall back to app/core/regions.py.
+
+Status machine (thresholds are module constants):
+  candidate --1 ok--> testing --PROMOTE_SUCCESSES ok and avg_relevance >= PROMOTE_MIN_RELEVANCE--> active
+  active --DEGRADE_AFTER fails in a row--> degraded --BLOCK_AFTER fails in a row--> blocked --DEAD_AFTER--> dead
+  candidate / testing --EXPLORE_BLOCK_AFTER fails in a row--> blocked
+  degraded --1 ok--> active        blocked / dead --1 ok--> degraded (probation)
+A failed check waits BACKOFF_BASE_S * 2^(fails-1) (max BACKOFF_MAX_S = 7 days) before the next one.
+"""
+
+import logging
+import random
+import time
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from itertools import zip_longest
+from urllib.parse import quote_plus, urlparse
+
+import httpx
+
+from app.config import get_settings
+from app.core import device_fetch, relevance
+from app.core.executors import page_images
+from app.core.http import client
+from app.core.proxy import proxy_url
+from app.core.regions import GLOBAL, cc, pick_providers, shopping_region
+from app.db import repo
+from app.db.postgrest import db, eq, in_, lt
+
+log = logging.getLogger(__name__)
+
+ACTIVE, DEGRADED, BLOCKED, DEAD, CANDIDATE, TESTING = "active", "degraded", "blocked", "dead", "candidate", "testing"
+
+PROMOTE_SUCCESSES = 3
+PROMOTE_MIN_RELEVANCE = 0.6
+DEGRADE_AFTER = 3
+BLOCK_AFTER = 6
+EXPLORE_BLOCK_AFTER = 4
+DEAD_AFTER = 20
+BACKOFF_BASE_S = 15 * 60
+BACKOFF_MAX_S = 7 * 24 * 3600
+RECHECK_ACTIVE_S = 12 * 3600  # healthy stores are re-probed by the cron this often (real searches count too)
+RECHECK_PROBATION_S = 10 * 60  # candidate / testing stores: the next exploration slot may take them again
+MIN_SELECTED = 3  # degraded / unproven stores only fill up to this many stores
+EMA = 0.3  # weight of the newest sample in avg_items / avg_relevance
+MODE_ORDER = {"local": 0, "near": 1, "global": 2, "filler": 3}
+
+_down_until = 0.0  # tables missing / unreachable: don't ask again before this (monotonic)
+_warned = False
+_cache: dict[str, tuple[float, list[dict]]] = {}
+CACHE_S = 30.0
+
+
+def reset() -> None:
+    """Forget cached rows and the 'tables missing' flag (tests, after the migration was applied)."""
+    global _down_until, _warned
+    _down_until, _warned = 0.0, False
+    _cache.clear()
+
+
+def enabled() -> bool:
+    return get_settings().markets_enabled
+
+
+def available() -> bool:
+    return enabled() and time.monotonic() >= _down_until
+
+
+def _mark_down(e: Exception) -> None:
+    """The first PostgREST error is logged, then the tables are left alone for 5 minutes."""
+    global _down_until, _warned
+    _down_until = time.monotonic() + 300
+    if not _warned:
+        _warned = True
+        log.warning("provider_markets unavailable (apply 20261220000000_provider_markets.sql?): %s; "
+                    "falling back to the regions table", e)
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _iso(dt: datetime) -> str:
+    return dt.isoformat()
+
+
+# --------------------------------------------------------------------------- loading
+async def load(country: str | None) -> list[dict] | None:
+    """Market rows of this country plus the global ('*') ones. None when the table is unavailable."""
+    if not available():
+        return None
+    key = cc(country) or ""
+    hit = _cache.get(key)
+    if hit and time.monotonic() - hit[0] < CACHE_S:
+        return hit[1]
+    try:
+        rows = await db.select("provider_markets", filters={"country": in_([k for k in (key, GLOBAL) if k])})
+    except Exception as e:  # noqa: BLE001 - missing table / RLS / network: the regions table takes over
+        _mark_down(e)
+        return None
+    _cache[key] = (time.monotonic(), rows)
+    return rows
+
+
+def overlay(providers: list[dict], rows: list[dict] | None, country: str | None) -> list[dict]:
+    """Providers with the market's `search_url_template` (the user's country row first, then '*') so stores
+    that have no dedicated extractor can still be loaded by the phone's generic extractor."""
+    if not rows:
+        return providers
+    best: dict[str, dict] = {}
+    for r in rows:
+        if r.get("search_url_template") and (r["provider_id"] not in best or cc(r.get("country")) == cc(country)):
+            best[r["provider_id"]] = r
+    return [{**p, "search_url_template": best[p["id"]]["search_url_template"]} if p["id"] in best else p
+            for p in providers]
+
+
+# --------------------------------------------------------------------------- selection
+@dataclass
+class Selection:
+    providers: list[dict]
+    explore: dict | None = None  # one candidate / testing store to probe in parallel (results never shown)
+    rows: dict[str, dict] = field(default_factory=dict)  # provider_id -> market row that put it in the list
+    explore_row: dict | None = None
+    source: str = "regions"  # "markets" | "regions"
+
+
+def _viable(row: dict, p: dict, device: bool) -> str | None:
+    """'main' (usable now), 'filler' (only to reach MIN_SELECTED) or None (never for this search)."""
+    if row.get("ships_to_country") is False or not p.get("is_enabled", True):
+        return None
+    status, via = row.get("status"), row.get("via") or "none"
+    device_ok = device and via in ("device", "both")
+    server_ok = not device_fetch.server_blocked(p) or via in ("server", "both")
+    reachable = server_ok or (device and device_fetch.supported(p))
+    if status in (BLOCKED, DEAD):
+        return "main" if device_ok else None  # blocked for the server, the user's phone still loads it
+    if status == ACTIVE:
+        return "main" if reachable or device_ok else None
+    if status == DEGRADED:
+        return "filler" if reachable or device_ok else None
+    if status == TESTING and p.get("setup_status") in ("active", "partial") and reachable:
+        return "filler"  # search works (seeded from a partial setup), the market just isn't proven yet
+    return None
+
+
+def _order(row: dict, p: dict) -> tuple:
+    return (row.get("priority") if row.get("priority") is not None else 100, p.get("priority") or 100, p["id"])
+
+
+def pick_explore(providers_by_id: dict[str, dict], rows: list[dict], chosen: set[str], region: str,
+                 device: bool, now: datetime, rng: random.Random) -> tuple[dict, dict] | None:
+    """The one candidate / testing market to probe on this search: due for a check, loadable somehow, and the
+    least recently checked first (ties random), so every candidate of the country gets its turn."""
+    pool = []
+    for r in rows:
+        p = providers_by_id.get(r["provider_id"])
+        if not p or r["provider_id"] in chosen or r.get("status") not in (CANDIDATE, TESTING):
+            continue
+        if cc(r.get("country")) not in (region, "") and r.get("country") != GLOBAL:
+            continue
+        if r.get("ships_to_country") is False:
+            continue
+        due = repo._parse_ts(r.get("next_check_at"))
+        if due and due > now:
+            continue
+        loadable = (r.get("search_url_template") or p.get("search_url_template")
+                    or (device and device_fetch.supported(p)) or p.get("setup_status") in ("active", "partial"))
+        if loadable:
+            pool.append((str(r.get("last_checked_at") or ""), rng.random(), p, r))
+    if not pool:
+        return None
+    pool.sort(key=lambda x: (x[0], x[1]))
+    return pool[0][2], pool[0][3]
+
+
+def select_markets(providers: list[dict], rows: list[dict] | None, country: str | None, currency: str | None,
+                   device_available: bool, limit: int, *, now: datetime | None = None,
+                   rng: random.Random | None = None) -> Selection:
+    """The stores of one search, from the market rows of the user's country (see the README for the rules):
+
+    1. local ACTIVE markets (country == the user's) and global ('*') ACTIVE markets, interleaved so both kinds
+       get a slot (local first), blocked / dead ones only when the user's phone can load them;
+    2. a country without local markets gets its nearest-region stores from regions.py instead (a Moroccan user:
+       amazon.fr via the DE / FR Amazon store + the global stores); with local markets one nearby store is kept;
+    3. degraded stores only fill up to MIN_SELECTED stores;
+    4. at most one candidate / testing market is returned in `.explore` for the exploration slot.
+    Nothing usable in the table -> the legacy regions.pick_providers list (source == "regions")."""
+    legacy = pick_providers(providers, country, currency, limit)
+    if not rows:
+        return Selection(legacy)
+    region = shopping_region(country, currency) or ""
+    by_id = {p["id"]: p for p in providers}
+    mine = [r for r in rows if r["provider_id"] in by_id and (cc(r.get("country")) == region and region
+                                                               or r.get("country") == GLOBAL)]
+    local_rows: dict[str, dict] = {}
+    global_rows: dict[str, dict] = {}
+    for r in mine:
+        (global_rows if r.get("country") == GLOBAL else local_rows)[r["provider_id"]] = r
+    for pid in list(global_rows):
+        if pid in local_rows:  # a store listed for the country AND globally counts as local
+            del global_rows[pid]
+
+    def grade(rs: dict[str, dict], want: str) -> list[tuple[dict, dict]]:
+        out = [(by_id[pid], r) for pid, r in rs.items() if _viable(r, by_id[pid], device_available) == want]
+        return sorted(out, key=lambda x: _order(x[1], x[0]))
+
+    local_main, global_main = grade(local_rows, "main"), grade(global_rows, "main")
+    filler = grade(local_rows, "filler") + grade(global_rows, "filler")
+
+    # nearest-region stores: all of them when the country has no local market, one when it has
+    used = {p["id"] for p, _ in local_main + global_main}
+    near_all = [p for p in legacy if cc(p.get("country")) and cc(p.get("country")) != region
+                and p["id"] not in used and not (p["id"] in local_rows or p["id"] in global_rows)]
+    near = [(p, None) for p in (near_all if not local_main else near_all[:1])]
+
+    streams = [local_main, global_main, near]
+    chosen: list[tuple[dict, dict | None, str]] = []
+    for group in zip_longest(*streams):
+        for kind, item in zip(("local", "global", "near"), group, strict=True):
+            if item is not None and not any(c[0]["id"] == item[0]["id"] for c in chosen):
+                chosen.append((item[0], item[1], kind))
+    chosen = chosen[:limit]
+    for p, r in filler:
+        if len(chosen) >= min(limit, MIN_SELECTED):
+            break
+        if not any(c[0]["id"] == p["id"] for c in chosen):
+            chosen.append((p, r, "filler"))
+    if not chosen:
+        return Selection(legacy)
+    chosen.sort(key=lambda c: MODE_ORDER[c[2]])  # stable: priority order inside a kind
+
+    sel = Selection([c[0] for c in chosen], rows={c[0]["id"]: c[1] for c in chosen if c[1]}, source="markets")
+    if get_settings().markets_explore:
+        picked = pick_explore(by_id, mine, {p["id"] for p in sel.providers}, region, device_available,
+                              now or _now(), rng or random.Random())
+        if picked:
+            sel.explore, sel.explore_row = picked
+    return sel
+
+
+# --------------------------------------------------------------------------- results
+def _ema(prev: float | None, new: float | None) -> float | None:
+    if new is None:
+        return prev
+    return new if prev is None else round(float(prev) * (1 - EMA) + new * EMA, 4)
+
+
+def backoff_s(consecutive_fails: int) -> int:
+    return int(min(BACKOFF_BASE_S * 2 ** max(0, consecutive_fails - 1), BACKOFF_MAX_S))
+
+
+def apply_result(row: dict, outcome: str, *, items: int = 0, relevance_score: float | None = None,
+                 error: str | None = None, via: str | None = None, now: datetime | None = None) -> dict:
+    """Column updates for one result (pure). `outcome`: "ok" (relevant products came back), "fail" (nothing
+    usable) or "neutral" (products came back but none fit this query: only the averages / check time move)."""
+    now = now or _now()
+    status = row.get("status") or CANDIDATE
+    u: dict = {"last_checked_at": _iso(now)}
+    if outcome == "neutral":
+        # products came back but none matched this particular query: no verdict on the store, only the sample
+        u |= {"avg_items": _ema(row.get("avg_items"), float(items)),
+              "avg_relevance": _ema(row.get("avg_relevance"), relevance_score),
+              "next_check_at": _iso(now + timedelta(seconds=RECHECK_PROBATION_S)), "updated_at": _iso(now)}
+        return u
+    if outcome == "ok":
+        succ = int(row.get("success_count") or 0) + 1
+        u |= {"success_count": succ, "consecutive_fails": 0, "last_ok_at": _iso(now), "last_error": None,
+              "avg_items": _ema(row.get("avg_items"), float(items)),
+              "avg_relevance": _ema(row.get("avg_relevance"), relevance_score)}
+        rel = u["avg_relevance"]
+        if status == CANDIDATE:
+            status = TESTING
+        if status == TESTING and succ >= PROMOTE_SUCCESSES and (rel or 0) >= PROMOTE_MIN_RELEVANCE:
+            status = ACTIVE
+        elif status == DEGRADED:
+            status = ACTIVE
+        elif status in (BLOCKED, DEAD):
+            status = DEGRADED
+        cur = row.get("via") or "none"
+        if via == "both":
+            u["via"] = "both"
+        elif via in ("device", "server") and cur != via:
+            u["via"] = via if cur == "none" else "both"
+        wait = RECHECK_ACTIVE_S if status == ACTIVE else RECHECK_PROBATION_S
+    else:
+        cf = int(row.get("consecutive_fails") or 0) + 1
+        u |= {"fail_count": int(row.get("fail_count") or 0) + 1, "consecutive_fails": cf,
+              "last_fail_at": _iso(now), "last_error": (error or "no relevant products")[:500]}
+        if status == ACTIVE and cf >= DEGRADE_AFTER:
+            status = DEGRADED
+        elif status == DEGRADED and cf >= BLOCK_AFTER:
+            status = BLOCKED
+        elif status in (CANDIDATE, TESTING) and cf >= EXPLORE_BLOCK_AFTER:
+            status = BLOCKED
+        elif status == BLOCKED and cf >= DEAD_AFTER:
+            status = DEAD
+        wait = backoff_s(cf)
+    u["status"] = status
+    u["next_check_at"] = _iso(now + timedelta(seconds=wait))
+    u["updated_at"] = _iso(now)
+    return u
+
+
+async def record_market_result(provider_id: str, country: str, outcome: str, items: int = 0,
+                               relevance: float | None = None, error: str | None = None,
+                               via: str | None = None) -> dict | None:
+    """Update the market row of (store, country) after a search / probe. Returns the new row (None when there is
+    no such row or the tables are unavailable). Never raises: health bookkeeping must not break a search.
+    Read-modify-write without a lock: two results landing in the same millisecond may lose one count, which only
+    delays a transition by a search."""
+    if not available():
+        return None
+    try:
+        row = await db.select_one("provider_markets", filters={"provider_id": eq(provider_id),
+                                                               "country": eq(country)})
+        if not row:
+            return None
+        values = apply_result(row, outcome, items=items, relevance_score=relevance, error=error, via=via)
+        await db.update("provider_markets", values, {"provider_id": eq(provider_id), "country": eq(country)})
+        _cache.clear()
+        if values["status"] != row.get("status"):
+            log.info("market %s/%s: %s -> %s", provider_id, country, row.get("status"), values["status"])
+        return {**row, **values}
+    except Exception as e:  # noqa: BLE001
+        _mark_down(e)
+        return None
+
+
+def relevance_stats(titles: list[str], query: str, *, mode: str | None = None, brands: list[str] | None = None,
+                    must_have: list[str] | None = None) -> tuple[int, float | None]:
+    """(how many titles pass the relevance gate, pass rate 0..1 or None without titles)."""
+    if not titles:
+        return 0, None
+    ok = sum(1 for t in titles if relevance.judge(t or "", query, mode=mode, brands=brands, must_have=must_have).ok)
+    return ok, round(ok / len(titles), 3)
+
+
+# --------------------------------------------------------------------------- probing
+CANNED = {"fr": "téléphone portable", "de": "Handy", "es": "teléfono móvil", "it": "telefono cellulare",
+          "pt": "telemóvel", "nl": "telefoon"}
+
+
+def canned_query(country: str | None) -> str:
+    """A query every store sells something for, in the country's language."""
+    return CANNED.get(device_fetch.COUNTRY_LANG.get(cc(country), "en"), "phone")
+
+
+@dataclass
+class Probe:
+    items: list[dict] = field(default_factory=list)
+    state: str = "empty"  # ok | empty | blocked | error
+    error: str | None = None
+
+    @property
+    def titles(self) -> list[str]:
+        return [str(i.get("title") or "") for i in self.items]
+
+
+def search_url(template: str | None, query: str) -> str | None:
+    """The template with {q} filled in; only https/http URLs with a host."""
+    if not template or "{q}" not in template:
+        return None
+    url = template.replace("{q}", quote_plus(query.strip()[:120]))
+    u = urlparse(url)
+    return url if u.scheme in ("http", "https") and u.hostname else None
+
+
+async def probe_server(provider: dict, query: str, country: str | None, timeout_s: float = 8.0) -> Probe:
+    """Cheap server-side check: GET the store's search page (country proxy when configured) and read the
+    products it declares (JSON-LD / og: meta). 0 tokens. Never raises; never tries to get around a block."""
+    url = search_url(provider.get("search_url_template"), query)
+    if not url:
+        return Probe(state="error", error="no search url template")
+    proxy = proxy_url(country, f"probe:{provider['id']}")
+    try:
+        kw = {"headers": page_images.HEADERS, "follow_redirects": True,
+              "timeout": httpx.Timeout(timeout_s, connect=4.0)}
+        if proxy:
+            async with httpx.AsyncClient(proxy=proxy, **kw) as c:
+                r = await c.get(url)
+        else:
+            r = await client("market_probe", **kw).get(url)
+    except httpx.HTTPError as e:
+        return Probe(state="error", error=type(e).__name__)
+    page, final = r.text[: page_images.MAX_BYTES], str(r.url)
+    if r.status_code in (401, 403, 429) or page_images.bot_check(page, final):
+        return Probe(state="blocked", error=f"HTTP {r.status_code}" if r.status_code >= 400 else "bot check")
+    if r.status_code >= 400:
+        return Probe(state="error", error=f"HTTP {r.status_code}")
+    host = (urlparse(final).hostname or "").lower()
+    items = []
+    for raw in device_fetch.parse_html(page, final):
+        it = device_fetch.clean_item(raw, base=final, allowed_host=host, page_currency=None,
+                                     page_currency_source=None)
+        if it:
+            items.append(it)
+    return Probe(items=items, state="ok" if items else "empty")
+
+
+# --------------------------------------------------------------------------- scheduling
+async def due_markets(limit: int) -> list[dict]:
+    """Markets whose next_check_at passed (oldest first); [] when the table is unavailable."""
+    if not available():
+        return []
+    try:
+        rows = await db.select("provider_markets", filters={"next_check_at": lt(_iso(_now()))},
+                               order="next_check_at.asc", limit=limit)
+    except Exception as e:  # noqa: BLE001
+        _mark_down(e)
+        return []
+    return rows
+
+
+async def country_rows(country: str) -> list[dict]:
+    """Every market row of one country (uncached, for onboarding / admin); [] when unavailable."""
+    if not available():
+        return []
+    try:
+        return await db.select("provider_markets", filters={"country": eq(cc(country))}, order="priority.asc")
+    except Exception as e:  # noqa: BLE001
+        _mark_down(e)
+        return []

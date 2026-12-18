@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from app.config import get_settings
 from app.core import device_fetch, fx, matching, ranking, writer
 from app.core import intent as intent_mod
+from app.core import markets as markets_mod
 from app.core.executors import api_anything, cache, hermes, page_images
 from app.core.executors.base import Blocked, TaskSpec, Unavailable
 from app.core.lang import country_name
@@ -102,7 +103,8 @@ async def execute(spec: TaskSpec) -> dict | None:
 
 # --------------------------------------------------------------------------- search run
 class SearchRun:
-    def __init__(self, search: dict, profile: dict, providers: list[dict], assistant_message_id: str | None):
+    def __init__(self, search: dict, profile: dict, providers: list[dict], assistant_message_id: str | None,
+                 market_rows: list[dict] | None = None):
         self.search = search
         self.search_id: str = search["id"]
         self.user_id: str = search["user_id"]
@@ -128,6 +130,28 @@ class SearchRun:
         self._bg: set[asyncio.Task] = set()
         self.settings = get_settings()
         self.device = device_fetch.device_available(profile)  # smart browsing: the user's phone loads the pages
+        # data-driven stores (app/core/markets.py); None until run() loaded them (or the table is missing)
+        self.market_rows: list[dict] | None = None
+        self.selection: markets_mod.Selection | None = None
+        self._store_stats: dict[str, dict] = {}  # provider_id -> {"items": n, "ok": relevant n} of this search
+        if market_rows:
+            self._set_markets(market_rows)
+
+    def _set_markets(self, rows: list[dict] | None) -> None:
+        self.market_rows = rows or None
+        if self.market_rows:
+            self.providers = markets_mod.overlay(self.providers, self.market_rows, self.country)
+            self.providers_by_id = {p["id"]: p for p in self.providers}
+
+    async def _load_markets(self) -> None:
+        if self.market_rows is None and markets_mod.enabled():
+            self._set_markets(await markets_mod.load(self.country))
+        try:  # first search from a new country: the research agent discovers its stores in the background
+            from app.agent import onboard
+
+            await onboard.request_onboarding(self.country, self.user_id)
+        except Exception:  # noqa: BLE001 - never blocks a search
+            log.exception("country onboarding request failed")
 
     # ---- helpers
     async def _set_search(self, **values) -> None:
@@ -153,9 +177,17 @@ class SearchRun:
         for sp, row in zip(specs, rows, strict=True):
             sp.agent_task_id = row["id"]
 
+    def _pick(self, providers: list[dict], country: str | None, currency: str, limit: int) -> list[dict]:
+        """Stores for this search: the market rows of the user's country when there are any, else regions.py."""
+        if not self.market_rows:
+            return pick_providers(providers, country, currency, limit)
+        sel = markets_mod.select_markets(providers, self.market_rows, country, currency, self.device, limit)
+        self.selection = sel
+        return sel.providers
+
     def pick_providers(self) -> list[dict]:
-        return pick_providers(self.providers, self.profile.get("country"), self.currency,
-                              self.settings.max_providers_per_search)
+        return self._pick(self.providers, self.profile.get("country"), self.currency,
+                          self.settings.max_providers_per_search)
 
     # ---- ranking / results
     async def write_results(self) -> list[ranking.Ranked]:
@@ -269,6 +301,67 @@ class SearchRun:
             self._e_done += 1
             await self._progress()
 
+    # ---- market health
+    def _relevant(self, title: str | None, brand: str | None = None) -> bool:
+        i = self.intent
+        return markets_mod.relevance.judge(title or "", i.query, mode=ranking.intent_mode(i), brands=i.brands,
+                                           must_have=i.must_have, product_brand=brand).ok
+
+    async def _record_market(self, spec: TaskSpec, via: str) -> None:
+        """Feed this search's result of one store back into its market row (counters, status, backoff)."""
+        row = self.selection.rows.get(spec.provider["id"]) if self.selection else None
+        if not row:
+            return
+        st = self._store_stats.get(spec.provider["id"]) or {"items": 0, "ok": 0}
+        n, ok = st["items"], st["ok"]
+        outcome = "ok" if ok else ("fail" if not n else "neutral")  # irrelevant products: no verdict on the store
+        await markets_mod.record_market_result(
+            spec.provider["id"], row["country"], outcome, items=n, relevance=(ok / n if n else None),
+            error=None if n else "no products", via=via)
+
+    async def _explore(self, provider: dict, row: dict, query: str) -> None:
+        """Exploration slot: probe ONE candidate / testing store of the user's country in parallel with the real
+        search. Its products are shown only when the market is already 'active' AND they pass the relevance gate;
+        otherwise they only feed the market's health stats (and promote it after PROMOTE_SUCCESSES good results)."""
+        items, via, error = [], None, None
+        try:
+            items, via, error = await self._explore_fetch(provider, query)
+            clean = DiscoverResult.model_validate({"items": items}).items
+        except Exception as e:  # noqa: BLE001 - exploration never touches the search
+            log.info("exploration of %s failed: %s", provider["id"], type(e).__name__)
+            clean, error = [], error or type(e).__name__
+        good = [i for i in clean if self._relevant(i.title, i.brand)]
+        if row.get("status") == markets_mod.ACTIVE and good:
+            spec = self._spec("discover", provider, query=query)
+            on_item = self._on_item(spec)
+            for it in good:
+                await on_item(it)
+        outcome = "ok" if good else ("neutral" if clean else "fail")
+        await markets_mod.record_market_result(
+            provider["id"], row["country"], outcome, items=len(clean),
+            relevance=(len(good) / len(clean) if clean else None), error=error or "no products", via=via)
+
+    async def _explore_fetch(self, provider: dict, query: str) -> tuple[list[dict], str | None, str | None]:
+        s = self.settings
+        if self.device and device_fetch.supported(provider):
+            job = device_fetch.build_job(provider, self.profile, "search", query=query)
+            if job:
+                rows = await device_fetch.create_jobs(self.user_id, self.search_id, [job], s.device_fetch_job_ttl_s)
+                waiter = device_fetch.JobWaiter([rows[0]["id"]], s.device_fetch_wait_s, s.device_fetch_poll_s)
+                runner = asyncio.create_task(waiter.run())
+                try:
+                    done = await waiter.wait(rows[0]["id"])
+                    payload = await device_fetch.take_result(rows[0]["id"]) if done and done.get("status") == "done" \
+                        else None
+                finally:
+                    await runner
+                return (payload or {}).get("items") or [], "device", (done or {}).get("error") or "timeout"
+        if s.api_anything_enabled and provider.get("setup_status") in ("active", "partial"):
+            data = await api_anything.run(self._spec("discover", provider, query=query), timeout=s.discover_timeout_s)
+            return (data.data or {}).get("items") or [], "server", None
+        probe = await markets_mod.probe_server(provider, query, self.country, s.discover_timeout_s)
+        return probe.items, "server", probe.error
+
     # ---- discover: every store in parallel, every product written the moment it arrives
     def _on_item(self, spec: TaskSpec):
         per_store = self.settings.enrich_per_store
@@ -282,6 +375,10 @@ class SearchRun:
                 return
             if product["id"] not in self.product_ids:
                 self.product_ids.append(product["id"])
+            if self.selection and spec.provider["id"] in self.selection.rows:  # market health bookkeeping
+                st = self._store_stats.setdefault(spec.provider["id"], {"items": 0, "ok": 0})
+                st["items"] += 1
+                st["ok"] += int(self._relevant(item.title, item.brand))
             if product["id"] not in store_seen:
                 store_seen.append(product["id"])
                 # the store's best matches come first: start their details right away
@@ -297,7 +394,8 @@ class SearchRun:
         if self.device:
             provs, device_plan = device_fetch.plan_search(
                 self.providers, self.profile, self.currency,
-                self.settings.device_fetch_search_stores or self.settings.max_providers_per_search, terms)
+                self.settings.device_fetch_search_stores or self.settings.max_providers_per_search, terms,
+                picker=self._pick)
         else:
             provs = self.pick_providers()
         await self._set_search(providers=[p["id"] for p in provs])
@@ -327,9 +425,11 @@ class SearchRun:
         async def one(spec: TaskSpec) -> None:
             on_item = self._on_item(spec)
             spec.context["on_item"] = on_item  # streaming executors call it per product
+            via = "server"
             try:
                 job_id = jobs.get(spec.provider["id"])
                 if job_id and waiter and await self._device_discover(spec, job_id, waiter, on_item):
+                    via = "device"
                     return
                 if job_id and device_fetch.server_blocked(spec.provider):
                     return  # the server can't reach this store; the phone didn't deliver
@@ -340,6 +440,7 @@ class SearchRun:
             except Exception:
                 log.exception("discover task failed")
             finally:
+                await self._record_market(spec, via)
                 self._d_done += 1
                 await self._progress()
 
@@ -349,6 +450,11 @@ class SearchRun:
         if jobs:  # the phone needs a few seconds per page: never answer before it had its chance
             wait_s = max(wait_s, self.settings.device_fetch_wait_s + 2)
         tasks = [self._track(asyncio.create_task(one(sp)), self._discover_tasks) for sp in specs]
+        sel = self.selection
+        if sel and sel.explore and sel.explore_row and self.settings.markets_explore:
+            # not part of `tasks`: the exploration probe never extends the wait window below
+            prov = self.providers_by_id.get(sel.explore["id"], sel.explore)
+            self._track(asyncio.create_task(self._explore(prov, sel.explore_row, terms)), self._bg)
         # Quorum: wait for the first store (up to wait_s), then give the others a short grace period.
         # Stragglers keep running and keep streaming products into the app; they just don't hold up the answer.
         t0 = time.monotonic()
@@ -565,6 +671,7 @@ class SearchRun:
     async def run(self) -> None:
         await fx.ensure_fresh()
         await self._set_search(status="running", started_at=repo.now_iso(), progress=2)
+        await self._load_markets()
         if await self.from_cache():
             ranked = await self.write_results()
             for r in ranked[: self.settings.enrich_per_store + 1]:

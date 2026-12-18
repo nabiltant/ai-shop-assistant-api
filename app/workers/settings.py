@@ -28,6 +28,7 @@ class WorkerSettings:
         cron(jobs.scheduler_tick, second=0, run_at_startup=True),  # every minute
         cron(jobs.tracker_tick, minute={0, 15, 30, 45}),
         cron(jobs.repair_tick, minute=7),
+        cron(jobs.markets_tick, minute={3, 18, 33, 48}),
     ]
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url or "redis://localhost:6379/0")
     on_startup = startup

@@ -454,6 +454,71 @@ repo (DB: migration `20261218000000_device_fetch.sql`). Code: `app/core/device_f
   app in the heartbeat), `DEVICE_FETCH_MAX_ATTEMPTS` (2), `DEVICE_FETCH_IMAGES_FIRST` (true),
   `DEVICE_FETCH_USER_AGENT` ("").
 
+## Self-learning store markets
+
+Stores are data, not code: every user gets stores that are **local to their country** plus **global** ones
+(a US user: amazon.com / ebay.com / bestbuy, never amazon.fr; a Moroccan user: the nearest-region Amazon
+(amazon.fr), global stores and, once discovered, Moroccan stores), and the list keeps growing and healing itself.
+At most 10 products per search (ranking) is unchanged; the store count per search is `MAX_PROVIDERS_PER_SEARCH`.
+
+**Flow**
+1. *First search from a country works immediately* with the stores that already exist (seeded markets / regions).
+2. In the background `onboard_country(country)` (arq job, queued once, `_job_id=onboard:<CC>` + the
+   `country_onboarding` row as lock) asks Hermes for the country's local and global stores (only a list: domain,
+   kind, ships-to-country, search URL with `{q}`), registers them as `providers` (enabled, `needs_proxy`,
+   `setup_status='pending'`) + `provider_markets` rows (`candidate`), probes each one cheaply (a phone of that
+   country when one is online, plain server HTTP through the country proxy; 0 tokens) and only for stores that
+   return products runs Hermes/api-anything learn + test (`agent.setup.setup_provider`). Verified stores become
+   `active` (`partial` -> `testing`). Hermes spend is capped (settings below); when a cap is hit the run stops
+   and resumes later without a second discovery.
+3. From then on every user of that country uses those stores (selection below). The first user pays, all benefit.
+4. *Continuous learning*: each search adds **one exploration store** (a `candidate`/`testing` market of the user's
+   country, least recently checked first, due for a check). It runs in parallel and never extends the wait window;
+   its products are shown only if the market is already `active` AND they pass the relevance gate (so in practice
+   never) - the result only updates the health stats. Real stores report their result too.
+5. `markets_tick` (cron, every 15 min) re-checks markets whose `next_check_at` passed with a canned query
+   (api-anything op, else server HTTP, else the phone), resumes / refreshes due onboardings (every
+   `ONBOARD_REFRESH_DAYS`, default 30) and about hourly re-learns broken api-anything operations (`repair_tick`).
+
+**Selection** (`app/core/markets.py: select_markets`): rows of the user's country + `*` (global). Local ACTIVE and
+global ACTIVE markets are interleaved (local first), so both kinds get a slot; `blocked`/`dead` markets only when
+the user's phone is online and the market's `via` is `device`/`both`; `ships_to_country=false` is skipped;
+`degraded` (and `testing` markets seeded from a `partial` setup) only fill up to 3 stores. A country without local
+markets takes its nearest-region stores from `regions.py` (all of them); with local markets one nearby store is
+kept. No rows / table missing / nothing usable -> the old `regions.pick_providers` list. Stores without a dedicated
+phone extractor are loaded with the `generic` extractor from the market's `search_url_template`.
+
+**Health** (`record_market_result`; thresholds are constants in `markets.py`):
+
+| from | event | to |
+| --- | --- | --- |
+| candidate | 1 ok result | testing |
+| testing | 3 ok results total and avg relevance >= 0.6 | active |
+| active | 3 failures in a row | degraded |
+| degraded | 6 failures in a row | blocked |
+| blocked | 20 failures in a row | dead |
+| candidate / testing | 4 failures in a row | blocked |
+| degraded | 1 ok | active |
+| blocked / dead | 1 ok | degraded (then 1 more ok -> active) |
+
+"ok" = the store returned products and at least one passed the relevance gate; products that all fail the gate
+for a niche query are a "neutral" result (only the averages move). A failure schedules the next check after
+`15 min * 2^(fails-1)` (max 7 days); active stores are re-probed every 12 h, unproven ones may be explored again
+after 10 min. `via` records which path works (`device`, `server`, `both`).
+
+**Tables** (migration `20261220000000_provider_markets.sql` in the Expo repo; additive, seeds markets from the
+existing `providers` rows; service role only): `provider_markets`, `country_onboarding`. Until it is applied the
+API logs one warning and keeps using `regions.py`.
+
+**Settings**: `MARKETS_ENABLED` (true), `MARKETS_EXPLORE` (true), `ONBOARD_COUNTRIES` (true; also needs
+`HERMES_MODE=http`), `ONBOARD_MAX_STORES_PER_RUN` (12 Hermes learn/test runs per run), `ONBOARD_DAILY_TOKEN_BUDGET`
+(400000 Hermes tokens per UTC day over all setup/onboarding runs), `ONBOARD_CONCURRENCY` (2, max 2),
+`ONBOARD_REFRESH_DAYS` (30), `ONBOARD_MAX_STORES_LISTED` (25), `MARKETS_TICK_BATCH` (6 re-checks per tick).
+
+**Admin** (`X-Admin-Key`): `GET /v1/admin/markets?country=MA` lists the markets that serve that country (its own +
+global) with status / via / counters, and the onboarding rows; `POST /v1/admin/markets/onboard {"country": "MA"}`
+forces a discovery run (202; `queued:false` when one is already pending or running).
+
 ## Production
 
 ```powershell

@@ -21,9 +21,11 @@ async def _arq_pool():
     return _pool
 
 
-async def enqueue(job: str, **kwargs) -> None:
+async def enqueue(job: str, *, _job_id: str | None = None, _defer_by: float | None = None, **kwargs) -> None:
+    """`_job_id`: arq runs one job per id at a time (deduplication; also kept for `keep_result` seconds)."""
     if get_settings().redis_url:
-        await (await _arq_pool()).enqueue_job(job, **kwargs)
+        extra = {k: v for k, v in (("_job_id", _job_id), ("_defer_by", _defer_by)) if v is not None}
+        await (await _arq_pool()).enqueue_job(job, **kwargs, **extra)
         return
     from app.workers.jobs import JOBS
 
@@ -51,11 +53,12 @@ async def _loop(job: str, every_s: int, first_delay_s: int) -> None:
 
 
 def start_inline_loops() -> list[asyncio.Task]:
-    """Dev mode only: scheduler (1 min), tracker (15 min), repair (1 h) inside the API process."""
+    """Dev mode only: scheduler (1 min), tracker (15 min), repair (1 h), markets (15 min) inside the API process."""
     return [
         asyncio.create_task(_loop("scheduler_tick", 60, 5)),
         asyncio.create_task(_loop("tracker_tick", 900, 30)),
         asyncio.create_task(_loop("repair_tick", 3600, 120)),
+        asyncio.create_task(_loop("markets_tick", 900, 90)),
     ]
 
 

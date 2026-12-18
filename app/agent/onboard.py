@@ -1,0 +1,494 @@
+"""Country onboarding and market self-healing (background only, never blocks a search).
+
+  request_onboarding(country)  first search from a country (or a due refresh) -> ONE `onboard_country` arq job
+  onboard_country(country)     Hermes lists the country's local + global stores -> providers + provider_markets
+                               (candidate) -> cheap probes (the phone of a user from that country when online,
+                               plain server HTTP) -> only stores that return products get Hermes / api-anything
+                               learn + test -> markets promoted -> country_onboarding updated
+  markets_tick()               cron: re-check markets whose next_check_at passed, resume / refresh onboardings
+
+Hermes spend is capped: ONBOARD_MAX_STORES_PER_RUN learn/test runs per run and ONBOARD_DAILY_TOKEN_BUDGET tokens
+per UTC day (summed over agent_setup_runs); when either is reached the run stops gracefully, leaves the rest as
+`candidate` and resumes on a later run. Nothing here raises to a user.
+"""
+
+import asyncio
+import logging
+import re
+import time
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from urllib.parse import urlparse
+
+from app.agent import prompts
+from app.agent import setup as agent_setup
+from app.config import get_settings
+from app.core import device_fetch, markets
+from app.core.executors import api_anything
+from app.core.executors.base import TaskSpec
+from app.core.lang import country_name
+from app.core.regions import cc
+from app.db import repo
+from app.db.postgrest import db, eq, gte, lt
+
+log = logging.getLogger(__name__)
+
+PENDING_STALE = timedelta(minutes=30)  # a queued job that never ran is claimed again after this
+RUNNING_STALE = timedelta(hours=2)
+FAILED_RETRY = timedelta(hours=6)
+MAX_PROBES_PER_RUN = 40
+DOMAIN_RX = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$")
+
+_asked: dict[str, float] = {}  # country -> monotonic time of the last DB check (one check per 10 min and process)
+_running: set[str] = set()
+ASK_TTL_S = 600
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _iso(dt: datetime | None = None) -> str:
+    return (dt or _now()).isoformat()
+
+
+def reset() -> None:
+    _asked.clear()
+    _running.clear()
+
+
+# --------------------------------------------------------------------------- claim / trigger
+async def claim_onboarding(country: str, *, requested_by: str | None = None, force: bool = False) -> bool:
+    """True when THIS caller must enqueue the onboarding job: no row yet, or a refresh / retry is due, or a
+    pending / running row went stale. The row is the lock (insert on the primary key; conditional update on the
+    status we read), so two workers or two searches can never both enqueue."""
+    country = cc(country)
+    now = _now()
+    try:
+        row = await db.select_one("country_onboarding", filters={"country": eq(country)})
+        if row is None:
+            await db.insert("country_onboarding", {"country": country, "status": "pending",
+                                                    "requested_by": requested_by, "requested_at": _iso(now)},
+                            returning=False)
+            return True
+    except Exception as e:  # noqa: BLE001 - missing table, or a concurrent insert won the primary key
+        if "duplicate" not in str(e).lower() and "409" not in str(e) and "23505" not in str(e):
+            markets._mark_down(e)
+        return False
+    status = row.get("status")
+    nxt, started, requested = (repo._parse_ts(row.get(k)) for k in ("next_refresh_at", "started_at", "requested_at"))
+    if status == "running":
+        claimable = bool(started and now - started > RUNNING_STALE)
+    elif status == "pending":
+        claimable = (nxt is not None and nxt <= now) or (
+            nxt is None and bool(requested and now - requested > PENDING_STALE))
+    else:  # done | failed
+        claimable = force or (nxt is not None and nxt <= now)
+    if not claimable:
+        return False
+    try:
+        rows = await db.update("country_onboarding", {"status": "pending", "requested_at": _iso(now),
+                                                      "next_refresh_at": None},
+                               {"country": eq(country), "status": eq(status)}, returning=True)
+    except Exception as e:  # noqa: BLE001
+        markets._mark_down(e)
+        return False
+    return bool(rows)
+
+
+async def request_onboarding(country: str | None, user_id: str | None = None, *, force: bool = False) -> bool:
+    """Called on every search: queue `onboard_country` ONCE when the country has no (fresh) onboarding row.
+    Cheap (one cached DB read per country every 10 minutes per process). Returns True when a job was queued."""
+    s = get_settings()
+    c = cc(country)
+    if not (s.onboard_countries and markets.available() and len(c) == 2 and c.isalpha()):
+        return False
+    if not force:
+        if s.hermes_mode != "http":  # nothing could be discovered anyway
+            return False
+        if time.monotonic() - _asked.get(c, -1e9) < ASK_TTL_S:
+            return False
+    _asked[c] = time.monotonic()
+    if not await claim_onboarding(c, requested_by=user_id, force=force):
+        return False
+    from app.workers.queue import enqueue
+
+    await enqueue("onboard_country", _job_id=f"onboard:{c}", _defer_by=5, country=c)  # after the search
+    return True
+
+
+# --------------------------------------------------------------------------- helpers
+async def tokens_today() -> int:
+    """Hermes tokens spent today (UTC) by every setup / onboarding step."""
+    rows = await db.select("agent_setup_runs", columns="tokens_used",
+                           filters={"started_at": gte(_now().date().isoformat())})
+    return sum(int(r.get("tokens_used") or 0) for r in rows)
+
+
+async def _set_onboarding(country: str, **values) -> None:
+    try:
+        await db.update("country_onboarding", values, {"country": eq(country)})
+    except Exception as e:  # noqa: BLE001
+        log.warning("country_onboarding update failed: %s", e)
+
+
+async def device_profile(country: str | None) -> dict | None:
+    """A user's profile whose phone is online right now (of this country when given): cheap probes run there."""
+    s = get_settings()
+    if not s.device_fetch:
+        return None
+    cutoff = _iso(_now() - timedelta(seconds=s.device_fetch_online_s))
+    filters = {"device_fetch_enabled": eq(True), "device_seen_at": gte(cutoff)}
+    if country and country != "*":
+        filters["country"] = eq(country)
+    try:
+        prof = await db.select_one("profiles", filters=filters)
+    except Exception:  # noqa: BLE001
+        return None
+    return prof if device_fetch.device_available(prof) else None
+
+
+def parse_stores(data, country: str, max_n: int) -> list[dict]:
+    """Hermes' store list -> clean store dicts. Everything is validated here (Hermes read web pages): the domain
+    must be a plain public hostname, the search URL must stay on that domain and contain {q}."""
+    raw = data.get("stores") if isinstance(data, dict) else None
+    out, seen = [], set()
+    for st in raw if isinstance(raw, list) else []:
+        if not isinstance(st, dict):
+            continue
+        dom = str(st.get("domain") or "").strip().lower()
+        if "://" in dom:
+            dom = urlparse(dom).hostname or ""
+        dom = dom.split("/")[0].removeprefix("www.")
+        if not DOMAIN_RX.match(dom) or dom in seen:
+            continue
+        seen.add(dom)
+        tpl = str(st.get("search_url") or "").strip()
+        probe = urlparse(tpl.replace("{q}", "x")) if "{q}" in tpl else None
+        host = (probe.hostname or "").lower() if probe else ""
+        if not probe or probe.scheme not in ("http", "https") or not (host == dom or host.endswith("." + dom)):
+            tpl = ""
+        ships = st.get("ships_to_country")
+        out.append({
+            "name": (str(st.get("name") or dom).strip() or dom)[:80], "domain": dom,
+            "kind": "global" if str(st.get("kind")).lower() == "global" else "local",
+            "ships": ships if isinstance(ships, bool) else None, "template": tpl[:500] or None,
+            "categories": ", ".join(str(c) for c in (st.get("categories") or [])[:6]
+                                    if isinstance(c, str))[:200],
+        })
+        if len(out) >= max_n:
+            break
+    return out
+
+
+async def register_stores(country: str, stores: list[dict]) -> int:
+    """Upsert providers (is_enabled, needs_proxy, setup_status 'pending' = not set up yet) and candidate market
+    rows. Existing stores / markets keep their counters (only a missing search template is filled in)."""
+    provs = await db.select("providers", columns="id,domain,country")
+    by_dom = {str(p["domain"]).removeprefix("www."): p for p in provs}
+    ids = {p["id"] for p in provs}
+    rows = await db.select("provider_markets", filters={"country": eq(country)}) + await db.select(
+        "provider_markets", filters={"country": eq("*")})
+    have = {(r["provider_id"], r["country"]): r for r in rows}
+    added = 0
+    for st in stores:
+        mcountry = "*" if st["kind"] == "global" else country
+        prov = by_dom.get(st["domain"])
+        if prov and prov.get("country") and cc(prov["country"]) != mcountry:
+            continue  # amazon.de listed as "global" for MA: the DE store stays a DE store (links are localized)
+        if not prov:
+            pid = agent_setup._slug(st["domain"])
+            while pid in ids:
+                pid += "_2"
+            ids.add(pid)
+            await db.insert("providers", {
+                "id": pid, "name": st["name"], "domain": st["domain"],
+                "country": None if st["kind"] == "global" else country, "priority": 60, "is_enabled": True,
+                "needs_proxy": True, "setup_status": "pending"}, returning=False)
+            prov = {"id": pid, "domain": st["domain"]}
+            by_dom[st["domain"]] = prov
+        cur = have.get((prov["id"], mcountry))
+        if cur:
+            patch = {k: v for k, v in (("search_url_template", st["template"]), ("ships_to_country", st["ships"]))
+                     if v is not None and cur.get(k) is None}
+            if patch:
+                await db.update("provider_markets", patch, {"provider_id": eq(prov["id"]),
+                                                            "country": eq(mcountry)})
+            continue
+        await db.insert("provider_markets", {
+            "provider_id": prov["id"], "country": mcountry, "kind": st["kind"],
+            "priority": 70 if st["kind"] == "global" else 50, "status": "candidate", "via": "none",
+            "ships_to_country": st["ships"], "search_url_template": st["template"],
+            "notes": f"onboarding {country}: {st['categories']}"[:300]},
+            upsert=True, on_conflict="provider_id,country", ignore_duplicates=True, returning=False)
+        added += 1
+    markets._cache.clear()
+    return added
+
+
+# --------------------------------------------------------------------------- probing
+@dataclass
+class Verdict:
+    ok: bool = False
+    via: str | None = None  # device | server | both
+    items: int = 0
+    relevance: float | None = None
+    server_state: str = "error"  # ok | empty | blocked | error
+    error: str | None = None
+    titles: list[str] = field(default_factory=list)
+
+
+async def device_search(provider: dict, profile: dict, query: str) -> list[dict] | None:
+    """Items the user's phone loads for this store's search page (None: no job possible / no answer)."""
+    s = get_settings()
+    job = device_fetch.build_job(provider, profile, "search", query=query)
+    if not job:
+        return None
+    rows = await device_fetch.create_jobs(profile["id"], None, [job], s.device_fetch_job_ttl_s)
+    waiter = device_fetch.JobWaiter([rows[0]["id"]], s.device_fetch_wait_s, s.device_fetch_poll_s)
+    runner = asyncio.create_task(waiter.run())
+    try:
+        done = await waiter.wait(rows[0]["id"])
+    finally:
+        await runner
+    if not done or done.get("status") != "done":
+        return None
+    return ((await device_fetch.take_result(rows[0]["id"])) or {}).get("items") or []
+
+
+async def probe(provider: dict, country: str | None, profile: dict | None, query: str) -> Verdict:
+    """Cheapest check first: the phone (when one of the country is online and the store has a job) and plain
+    server HTTP, both 0 tokens. ok = at least one result passes the relevance gate for `query`."""
+    v = Verdict()
+    items_by_path: dict[str, list[dict]] = {}
+    if profile and device_fetch.supported(provider):
+        try:
+            items = await device_search(provider, profile, query)
+            if items:
+                items_by_path["device"] = items
+        except Exception as e:  # noqa: BLE001
+            log.info("device probe of %s failed: %s", provider["id"], type(e).__name__)
+    if provider.get("search_url_template"):
+        p = await markets.probe_server(provider, query, country, get_settings().discover_timeout_s)
+        v.server_state, v.error = p.state, p.error
+        if p.items:
+            items_by_path["server"] = p.items
+    elif "device" not in items_by_path:
+        v.error = "no search url template and no device result"
+    if not items_by_path:
+        return v
+    v.via = "both" if len(items_by_path) == 2 else next(iter(items_by_path))
+    best = max(items_by_path.values(), key=len)
+    v.titles = [str(i.get("title") or "") for i in best]
+    v.items = len(best)
+    n_ok, v.relevance = markets.relevance_stats(v.titles, query)
+    v.ok = n_ok > 0
+    if not v.ok:
+        v.error = "products found but none relevant"
+    return v
+
+
+async def _apply_probe(provider: dict, row: dict, v: Verdict) -> dict | None:
+    return await markets.record_market_result(
+        provider["id"], row["country"], "ok" if v.ok else "fail", items=v.items, relevance=v.relevance,
+        error=v.error, via=v.via)
+
+
+# --------------------------------------------------------------------------- the job
+async def onboard_country(country: str) -> dict:
+    """Discover, register, probe and set up the stores of one country. Deduplicated per process; never raises."""
+    country = cc(country)
+    if country in _running:
+        return {"country": country, "skipped": "already running"}
+    _running.add(country)
+    try:
+        return await _onboard(country)
+    except Exception as e:  # noqa: BLE001 - background job: record, don't raise
+        log.exception("onboarding %s failed", country)
+        await _set_onboarding(country, status="failed", finished_at=_iso(), error=f"{type(e).__name__}: {e}"[:500],
+                              next_refresh_at=_iso(_now() + FAILED_RETRY))
+        return {"country": country, "status": "failed", "error": str(e)}
+    finally:
+        _running.discard(country)
+
+
+async def _finish(country: str, status: str, *, error: str | None = None, retry: timedelta | None = None,
+                  tokens: int = 0) -> dict:
+    rows = await markets.country_rows(country)
+    glob = await db.select("provider_markets", filters={"country": eq("*")}) if rows else []
+    active = sum(1 for r in rows + glob if r.get("status") == "active")  # stores that serve this country
+    refresh = retry if retry is not None else timedelta(days=get_settings().onboard_refresh_days)
+    values = {"status": status, "finished_at": _iso(), "stores_found": len(rows), "stores_active": active,
+              "tokens_used": max(tokens, 0), "error": error, "next_refresh_at": _iso(_now() + refresh)}
+    await _set_onboarding(country, **values)
+    return {"country": country, **{k: values[k] for k in ("status", "stores_found", "stores_active", "error")}}
+
+
+async def _onboard(country: str) -> dict:
+    s = get_settings()
+    t0 = await tokens_today()
+    ob = await db.select_one("country_onboarding", filters={"country": eq(country)}) or {}
+    resume = "resumes later" in str(ob.get("error") or "")  # the previous run stopped early (cap / budget)
+    await _set_onboarding(country, status="running", started_at=_iso(), error=None)
+    if s.hermes_mode != "http":
+        return await _finish(country, "failed", error="Hermes is not in http mode", retry=FAILED_RETRY)
+    if t0 >= s.onboard_daily_token_budget:
+        return await _finish(country, "pending", error="daily token budget exhausted; will retry",
+                             retry=timedelta(hours=1))
+    inst = await agent_setup.latest_install()
+    if not inst:
+        return await _finish(country, "failed", error="api-anything is not installed yet", retry=FAILED_RETRY)
+
+    # 1. discovery (skipped when the previous run stopped early and left stores to set up: resume, don't pay twice)
+    if not resume:
+        known = sorted({str(p["domain"]).removeprefix("www.") for p in await db.select("providers",
+                                                                                      columns="domain")})
+        run_id, t_run = await agent_setup._log_start("learn"), time.monotonic()
+        try:
+            data, tokens, _ = await agent_setup._ask(
+                prompts.market_scout_prompt(country, country_name(country) or country, known,
+                                            s.onboard_max_stores_listed),
+                timeout=s.setup_timeout_s, session=f"onboard-{country}")
+        except Exception as e:
+            await agent_setup._log_end(run_id, "failed", error=f"onboard {country}: {e}", t0=t_run)
+            raise
+        stores = parse_stores(data, country, s.onboard_max_stores_listed)
+        await agent_setup._log_end(run_id, "completed", output={"onboard": country, "stores": len(stores)},
+                                   tokens=tokens, t0=t_run)
+        await register_stores(country, stores)
+
+    # 2. probe cheaply (phone / server HTTP, 0 tokens); only stores that return products get Hermes setup.
+    #    Work = markets not set up yet: never probed or due again (candidate), or probed fine and waiting (testing).
+    query = markets.canned_query(country)
+    profile = await device_profile(country)
+    provs = {p["id"]: p for p in await db.select("providers", filters={"is_enabled": eq(True)})}
+    now = _now()
+
+    def pending(r: dict) -> bool:
+        due = repo._parse_ts(r.get("next_check_at"))
+        return (r.get("status") in ("candidate", "testing") and (provs.get(r["provider_id"]) or {}).get(
+            "setup_status") == "pending" and (r["status"] == "testing" or not due or due <= now))
+
+    candidates = [r for r in await markets.country_rows(country) if pending(r)]
+    for r in candidates:
+        if r.get("search_url_template") and r["provider_id"] in provs:
+            provs[r["provider_id"]] = {**provs[r["provider_id"]], "search_url_template": r["search_url_template"]}
+    work = [(provs[r["provider_id"]], r) for r in candidates[:MAX_PROBES_PER_RUN] if r["provider_id"] in provs]
+    sem = asyncio.Semaphore(max(1, min(2, s.onboard_concurrency)))
+    learned = 0
+    stop_budget = False
+    lock = asyncio.Lock()
+
+    async def one(provider: dict, row: dict) -> None:
+        nonlocal learned, stop_budget
+        async with sem:
+            v = await probe(provider, country, profile, query)
+            await _apply_probe(provider, row, v)
+            if not (v.items and v.server_state != "blocked"):
+                return  # nothing to set up: no products, or the server is blocked (the phone path is enough)
+            async with lock:
+                if learned >= s.onboard_max_stores_per_run:
+                    return
+                if await tokens_today() >= s.onboard_daily_token_budget:
+                    stop_budget = True
+                    return
+                learned += 1
+            status = await agent_setup.setup_provider(provider, inst, query=query, emit=log.info)
+            via = "both" if v.via in ("device", "both") else "server"
+            if status == "active":
+                await _promote(provider, row, "active", via)
+            elif status == "partial":
+                await _promote(provider, row, "testing", via)
+
+    await asyncio.gather(*(one(p, r) for p, r in work), return_exceptions=True)
+
+    left = [r for r in await markets.country_rows(country) if r.get('status') == 'testing'
+            and (provs.get(r['provider_id']) or {}).get('setup_status') == 'pending']
+    tokens = await tokens_today() - t0
+    if stop_budget:
+        return await _finish(country, "pending", error="daily token budget reached; resumes later",
+                             retry=timedelta(hours=1), tokens=tokens)
+    if left or len(candidates) > len(work) or learned >= s.onboard_max_stores_per_run:
+        return await _finish(country, "pending", error="more stores to set up; resumes later",
+                             retry=timedelta(minutes=10), tokens=tokens)
+    return await _finish(country, "done", tokens=tokens)
+
+
+async def _promote(provider: dict, row: dict, status: str, via: str) -> None:
+    """A Hermes / api-anything verdict (search op verified against our own validators) sets the market directly."""
+    wait = markets.RECHECK_ACTIVE_S if status == "active" else markets.RECHECK_PROBATION_S
+    await db.update("provider_markets", {
+        "status": status, "via": via, "consecutive_fails": 0, "last_error": None, "last_ok_at": _iso(),
+        "next_check_at": _iso(_now() + timedelta(seconds=wait))},
+        {"provider_id": eq(provider["id"]), "country": eq(row["country"])})
+    markets._cache.clear()
+
+
+# --------------------------------------------------------------------------- self-healing cron
+async def recheck_market(row: dict, provider: dict) -> str | None:
+    """Re-probe one market through the cheapest working path with a canned query and record the result.
+    Returns the outcome, or None when no path exists (the check is simply pushed back)."""
+    country = None if row["country"] == "*" else row["country"]
+    query = markets.canned_query(country)
+    s = get_settings()
+    v: Verdict | None = None
+    if s.api_anything_enabled and provider.get("api_anything_site") and provider.get("setup_status") in (
+            "active", "partial"):
+        spec = TaskSpec(task_type="discover", provider=provider, query=query, country=country,
+                        session_key=f"markets:{provider['id']}")
+        try:
+            res = await api_anything.run(spec, timeout=s.discover_timeout_s)
+            titles = [str(i.get("title") or "") for i in (res.data or {}).get("items") or []]
+            n_ok, rate = markets.relevance_stats(titles, query)
+            v = Verdict(ok=n_ok > 0, via="server", items=len(titles), relevance=rate, server_state="ok")
+        except Exception as e:  # noqa: BLE001 - Unavailable / Blocked / timeouts: a failed check
+            v = Verdict(error=f"{type(e).__name__}: {e}"[:200])
+    if v is None and (row.get("search_url_template") or provider.get("search_url_template")):
+        prov = {**provider, "search_url_template": row.get("search_url_template")
+                or provider.get("search_url_template")}
+        v = await probe(prov, country, await device_profile(country) if row.get("via") in ("device", "both")
+                        else None, query)
+    elif v is None and row.get("via") in ("device", "both"):
+        prof = await device_profile(country)
+        if prof:
+            v = await probe(provider, country, prof, query)
+    if v is None:
+        await db.update("provider_markets", {"next_check_at": _iso(_now() + timedelta(
+            seconds=markets.RECHECK_ACTIVE_S))}, {"provider_id": eq(row["provider_id"]),
+                                                   "country": eq(row["country"])})
+        return None
+    await _apply_probe(provider, row, v)
+    return "ok" if v.ok else "fail"
+
+
+async def markets_tick() -> dict:
+    """Cron (every 15 min): re-check due markets (a few per run), then resume / refresh due onboardings."""
+    out = {"checked": 0, "ok": 0, "onboard_queued": 0}
+    if not markets.available():
+        return out
+    s = get_settings()
+    due = await markets.due_markets(s.markets_tick_batch * 3)
+    provs = {p["id"]: p for p in await repo.providers()}
+    for row in due:
+        if out["checked"] >= s.markets_tick_batch:
+            break
+        prov = provs.get(row["provider_id"])
+        if not prov:
+            continue
+        try:
+            res = await recheck_market(row, prov)
+        except Exception:  # noqa: BLE001
+            log.exception("market recheck failed")
+            continue
+        out["checked"] += 1
+        out["ok"] += int(res == "ok")
+    if s.onboard_countries and s.hermes_mode == "http":
+        try:
+            rows = await db.select("country_onboarding", filters={"next_refresh_at": lt(_iso())})
+        except Exception as e:  # noqa: BLE001
+            markets._mark_down(e)
+            rows = []
+        for r in rows:
+            if await request_onboarding(r["country"], force=False):
+                out["onboard_queued"] += 1
+    return out

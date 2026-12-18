@@ -19,3 +19,16 @@ def _static_fx(monkeypatch):
     fx.reset()
     yield
     fx.reset()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_markets():
+    """Market caches / 'table missing' flags / onboarding dedupe are process state: every test starts clean."""
+    from app.agent import onboard
+    from app.core import markets
+
+    markets.reset()
+    onboard.reset()
+    yield
+    markets.reset()
+    onboard.reset()
