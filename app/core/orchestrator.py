@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from pydantic import ValidationError
 
 from app.config import get_settings
-from app.core import fx, matching, ranking, writer
+from app.core import device_fetch, fx, matching, ranking, writer
 from app.core import intent as intent_mod
 from app.core.executors import api_anything, cache, hermes, page_images
 from app.core.executors.base import Blocked, TaskSpec, Unavailable
@@ -124,6 +124,7 @@ class SearchRun:
         self._enrich_tasks: set[asyncio.Task] = set()
         self._bg: set[asyncio.Task] = set()
         self.settings = get_settings()
+        self.device = device_fetch.device_available(profile)  # smart browsing: the user's phone loads the pages
 
     # ---- helpers
     async def _set_search(self, **values) -> None:
@@ -244,10 +245,36 @@ class SearchRun:
             await self._progress()
 
     # ---- discover: every store in parallel, every product written the moment it arrives
+    def _on_item(self, spec: TaskSpec):
+        per_store = self.settings.enrich_per_store
+        store_seen: list[str] = []
+
+        async def on_item(item) -> None:
+            try:
+                product, offer = await matching.upsert_item(item, spec.provider, self.currency)
+            except Exception as e:  # noqa: BLE001
+                log.warning("upsert failed for %s: %s", item.url, e)
+                return
+            if product["id"] not in self.product_ids:
+                self.product_ids.append(product["id"])
+            if product["id"] not in store_seen:
+                store_seen.append(product["id"])
+                # the store's best matches come first: start their details right away
+                if offer and len(store_seen) <= per_store:
+                    self._start_enrich(product, offer, spec.provider)
+            self._schedule_rank()  # the card appears in the app
+
+        return on_item
+
     async def discover(self) -> None:
-        provs = self.pick_providers()
-        await self._set_search(providers=[p["id"] for p in provs])
         terms = intent_mod.search_terms(self.intent)  # product + brand / must-have refinements
+        device_plan: dict[str, dict] = {}
+        if self.device:
+            provs, device_plan = device_fetch.plan_search(self.providers, self.profile, self.currency,
+                                                          self.settings.max_providers_per_search, terms)
+        else:
+            provs = self.pick_providers()
+        await self._set_search(providers=[p["id"] for p in provs])
         specs = [self._spec("discover", p, query=terms) for p in provs]
         await self._create_task_rows(specs)
         self._d_planned = len(specs)
@@ -257,28 +284,29 @@ class SearchRun:
             await writer.set_message(self.message_id, status="streaming",
                                      content=f"Scanning {n} trusted store{'s' if n != 1 else ''}{where}…")
 
-        per_store = self.settings.enrich_per_store
+        jobs: dict[str, str] = {}  # provider_id -> device job id
+        waiter: device_fetch.JobWaiter | None = None
+        if device_plan:
+            try:
+                rows = await device_fetch.create_jobs(self.user_id, self.search_id, list(device_plan.values()),
+                                                      self.settings.device_fetch_job_ttl_s)
+                jobs = {r["provider_id"]: r["id"] for r in rows}
+            except Exception:  # noqa: BLE001 - no device jobs: every store goes through the server
+                log.exception("creating device jobs failed")
+            if jobs:
+                waiter = device_fetch.JobWaiter(list(jobs.values()), self.settings.device_fetch_wait_s,
+                                                self.settings.device_fetch_poll_s)
+                self._track(asyncio.create_task(waiter.run()), self._discover_tasks)
 
         async def one(spec: TaskSpec) -> None:
-            store_seen: list[str] = []
-
-            async def on_item(item) -> None:
-                try:
-                    product, offer = await matching.upsert_item(item, spec.provider, self.currency)
-                except Exception as e:  # noqa: BLE001
-                    log.warning("upsert failed for %s: %s", item.url, e)
-                    return
-                if product["id"] not in self.product_ids:
-                    self.product_ids.append(product["id"])
-                if product["id"] not in store_seen:
-                    store_seen.append(product["id"])
-                    # the store's best matches come first: start their details right away
-                    if offer and len(store_seen) <= per_store:
-                        self._start_enrich(product, offer, spec.provider)
-                self._schedule_rank()  # the card appears in the app
-
+            on_item = self._on_item(spec)
             spec.context["on_item"] = on_item  # streaming executors call it per product
             try:
+                job_id = jobs.get(spec.provider["id"])
+                if job_id and waiter and await self._device_discover(spec, job_id, waiter, on_item):
+                    return
+                if job_id and device_fetch.server_blocked(spec.provider):
+                    return  # the server can't reach this store; the phone didn't deliver
                 data = await execute(spec)
                 if data:  # non-streaming executors (or anything not streamed) arrive here
                     for item in DiscoverResult.model_validate(data).items:
@@ -292,6 +320,8 @@ class SearchRun:
         hermes_only = not self.settings.api_anything_enabled
         wait_s = (self.settings.hermes_timeout_s if hermes_only and self.settings.hermes_mode == "http"
                   else self.settings.discover_timeout_s + 2)
+        if jobs:  # the phone needs a few seconds per page: never answer before it had its chance
+            wait_s = max(wait_s, self.settings.device_fetch_wait_s + 2)
         tasks = [self._track(asyncio.create_task(one(sp)), self._discover_tasks) for sp in specs]
         # Quorum: wait for the first store (up to wait_s), then give the others a short grace period.
         # Stragglers keep running and keep streaming products into the app; they just don't hold up the answer.
@@ -300,6 +330,97 @@ class SearchRun:
         if pending and done:
             grace = min(self.settings.discover_grace_s, max(0.0, wait_s - (time.monotonic() - t0)))
             await asyncio.wait(pending, timeout=grace)
+
+    async def _device_discover(self, spec: TaskSpec, job_id: str, waiter: "device_fetch.JobWaiter",
+                               on_item) -> bool:
+        """Wait for the phone's result for this store. True when it delivered products (the agent task is then
+        completed here); False -> the caller falls back to the server executors (or gives up on blocked stores)."""
+        t0 = time.monotonic()
+        if spec.agent_task_id:
+            await db.update("agent_tasks", {"status": "running", "started_at": repo.now_iso()},
+                            {"id": eq(spec.agent_task_id)})
+        row = await waiter.wait(job_id)
+        payload = await device_fetch.take_result(job_id) if row and row.get("status") == "done" else None
+        items = DiscoverResult.model_validate({"items": (payload or {}).get("items") or []}).items
+        if not items:
+            reason = (row or {}).get("error") or ((row or {}).get("status") if row else "timeout")
+            if not row or row.get("status") == "done":
+                reason = "no items" if row else "timeout"
+            log.info("device fetch %s for %s: %s", job_id, spec.provider["id"], reason)
+            if spec.agent_task_id and device_fetch.server_blocked(spec.provider):
+                await db.update("agent_tasks", {
+                    "status": "failed", "error": f"device: {reason}"[:1000], "used_proxy": False,
+                    "duration_ms": int((time.monotonic() - t0) * 1000), "finished_at": repo.now_iso(),
+                }, {"id": eq(spec.agent_task_id)})
+            return False
+        if spec.agent_task_id:
+            # agent_tasks.executor only allows cache | api_anything | hermes: the phone is recorded as the 0-token
+            # fast path; result.device tells them apart
+            await db.update("agent_tasks", {
+                "status": "completed", "executor": "api_anything", "tier": None, "used_proxy": False,
+                "tokens_used": 0, "duration_ms": int((time.monotonic() - t0) * 1000), "finished_at": repo.now_iso(),
+                "result": {"items": [i.model_dump(mode="json") for i in items], "device": True,
+                           "device_job_id": job_id, "page_language": payload.get("page_language"),
+                           "page_currency": payload.get("page_currency")},
+            }, {"id": eq(spec.agent_task_id)})
+        for item in items:
+            await on_item(item)
+        return True
+
+    # ---- product pages through the phone: photos / specs / price of the top products
+    async def device_details(self) -> None:
+        """Top `device_fetch_product_top` ranked products missing photos (< 3) or specs: their best offer's page is
+        loaded by the phone. Products the phone doesn't deliver go back to the normal photo fill."""
+        s = self.settings
+        try:
+            ranked = await self.write_results()
+        except Exception:
+            log.exception("device details: ranking failed")
+            return
+        plans: list[tuple[dict, dict, dict]] = []  # (product, offer, job)
+        for r in ranked[: s.device_fetch_product_top]:
+            p, o = r.product, r.best_offer
+            if not o or (len(p.get("images") or []) >= cache.MIN_IMAGES and p.get("specs")):
+                continue
+            prov = self.providers_by_id.get(o.get("provider_id"))
+            job = device_fetch.build_job(prov, self.profile, "product", url=o.get("url")) if prov else None
+            if job:
+                plans.append((p, o, job))
+        if not plans:
+            return
+        for p, _, _ in plans:
+            self._images_planned.add(p["id"])
+        try:
+            rows = await device_fetch.create_jobs(self.user_id, self.search_id, [j for _, _, j in plans],
+                                                  s.device_fetch_job_ttl_s)
+        except Exception:  # noqa: BLE001
+            log.exception("creating device product jobs failed")
+            rows = []
+        if len(rows) != len(plans):
+            for p, _, _ in plans:
+                self._images_planned.discard(p["id"])
+            return
+        waiter = device_fetch.JobWaiter([r["id"] for r in rows], s.device_fetch_wait_s, s.device_fetch_poll_s)
+        runner = asyncio.create_task(waiter.run())
+        missed: list[str] = []
+
+        async def one(product: dict, offer: dict, job_id: str) -> None:
+            row = await waiter.wait(job_id)
+            payload = await device_fetch.take_result(job_id) if row and row.get("status") == "done" else None
+            item = ((payload or {}).get("items") or [None])[0]
+            if not item:
+                missed.append(product["id"])
+                return
+            await apply_device_product(item, product_id=product["id"], offer_id=offer["id"])
+            self._schedule_rank()
+
+        await asyncio.gather(*(one(p, o, r["id"]) for (p, o, _), r in zip(plans, rows, strict=True)),
+                             return_exceptions=True)
+        await runner
+        if missed:
+            for pid in missed:
+                self._images_planned.discard(pid)
+            await self.fill_images(missed)
 
     # ---- photos: every top product should end with a gallery (up to 12 images merged across its offers)
     async def fill_images(self, product_ids: list[str] | None = None) -> None:
@@ -410,6 +531,9 @@ class SearchRun:
             await self.discover()
         if await self._cancelled():
             return
+        if self.device and self.product_ids and self.settings.device_fetch_product_top > 0:
+            self._track(asyncio.create_task(self.device_details()), self._enrich_tasks)
+            await asyncio.sleep(0)  # let it reserve its products before the photo fill picks its own
         # photos for the top cards that have none / only a thumbnail (e.g. search ops that return image: null)
         self._track(asyncio.create_task(self.fill_images(list(self.product_ids))), self._enrich_tasks)
         if self.message_id and self.product_ids:
@@ -431,6 +555,22 @@ class SearchRun:
         tokens = await _tokens_used(self.search_id)
         await self._set_search(status="completed", progress=100, completed_at=repo.now_iso())
         await repo.bump_usage(self.user_id, searches=1, tokens=tokens)
+
+
+async def apply_device_product(item: dict, *, product_id: str, offer_id: str | None) -> None:
+    """A product page read by the phone (already validated) -> price / photos / specs / rating on the catalog."""
+    if item.get("price") is not None and offer_id:
+        await matching.apply_enrichment("price", {k: item.get(k) for k in (
+            "price", "original_price", "currency", "in_stock", "delivery_eta")}, product_id=product_id,
+            offer_id=offer_id)
+    if item.get("images"):
+        await matching.apply_enrichment("images", {"images": item["images"]}, product_id=product_id, offer_id=None)
+    specs = {k: item.get(k) for k in ("brand", "model", "gtin", "description", "specs") if item.get(k)}
+    if specs:
+        await matching.apply_enrichment("specs", specs, product_id=product_id, offer_id=None)
+    if item.get("rating") is not None:
+        await matching.apply_enrichment("reviews", {"rating": item["rating"], "review_count": item.get("review_count")},
+                                        product_id=product_id, offer_id=None)
 
 
 async def _tokens_used(search_id: str) -> int:

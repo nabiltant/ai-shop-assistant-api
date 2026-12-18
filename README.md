@@ -44,6 +44,11 @@ and use `src/lib/api.ts`.
 | POST | `/v1/admin/providers/{id}/learn` | `X-Admin-Key`: learn / repair one store |
 | GET | `/v1/admin/stats` | `X-Admin-Key`: executor mix (cache / api_anything / hermes), latency, tokens |
 | GET | `/v1/go?url=<offer url>` | JWT. `{"url": <link for the user's country>, "country": "MA" \| null}` (see "Links per country") |
+| POST | `/v1/device/heartbeat` | JWT. Smart browsing: `{platform, network, app_version}` → `{ok, active, extractor_version}`; sets `profiles.device_seen_at` (cleared when Wi-Fi-only and `network=cellular`) |
+| POST | `/v1/device/jobs/{id}/claim` | JWT. `200 {...job, job}` (the row, also nested under `job`) · 404 not yours · 409 not queued / expired |
+| POST | `/v1/device/jobs/{id}/result` | JWT. The phone's Result → `{accepted: n}` · 404 not yours · 409 not claimed / expired · 422 final URL left the store |
+| POST | `/v1/device/test` | JWT. `{provider_ids?, query?}` → `{job_ids}` (`kind=test` jobs, one per store the user would get) |
+| GET | `/v1/device/extractor.js` | public. The extraction script (`application/javascript`, `ETag` / `X-Extractor-Version` = short sha1, `max-age=300`, `If-None-Match` → 304) |
 | GET | `/health` | liveness (`?deep=true` also checks Supabase). Shows `llm` (bool), `llm_model` (model name, never the key) and `fx_date` (date of the exchange rates in use, or `"static"`) |
 
 Simple CRUD (saved products, tracking, notifications, profile) goes **directly from the app to Supabase** under RLS.
@@ -188,6 +193,9 @@ app/
     writer.py        chat replies, research offers, streamed answers (white-label: no store names)
     schedule_time.py next run (daily / weekly / cron, user timezone)
     proxy.py         per-country sticky residential proxy URLs
+    device_fetch.py  smart browsing: localized store URLs / cookies, job planning, result validation, waiting
+  device/
+    extractor.js     DOM extractors the app injects into store pages (GET /v1/device/extractor.js)
   db/                PostgREST client (service role) + helpers
   workers/           jobs (chat, search, schedules, tracker, learn/repair), arq settings, Expo push
 tests/               unit tests + full pipeline test against an in-memory DB
@@ -360,6 +368,54 @@ chat turn, search and tracker run (`await fx.ensure_fresh()`); `GET /health` sho
 - **Price alerts**: `tracked_products.target_price`, `last_seen_price` and `lowest_seen_price` are in
   `tracked_products.currency` (the app stores the user's currency there). The tracker converts the best offer's landed
   price (price + shipping) into that currency before comparing and writes the notification in it.
+
+## Smart browsing (the user's phone loads the store pages)
+
+Contract with the app: [`docs/smart-browsing.md`](../ai%20shop%20assistant%20expo/docs/smart-browsing.md) in the Expo
+repo (DB: migration `20261218000000_device_fetch.sql`). Code: `app/core/device_fetch.py`, `app/api/device.py`,
+`app/device/extractor.js`.
+
+- **When**: `profiles.device_fetch_enabled` and a heartbeat within `DEVICE_FETCH_ONLINE_S` (45 s). Otherwise searches
+  run exactly as before. `DEVICE_FETCH=false` turns the feature off for everyone.
+- **Store choice**: the usual `regions.pick_providers`, but stores that are blocked on the server
+  (`setup_status` blocked / failed) are allowed when the phone can load them. Stores that resolve to the same page
+  (amazon_de + amazon_com → amazon.fr for a Moroccan user) are loaded once. Stores not meant for the user's country
+  (Walmart / Best Buy outside the US, MediaMarkt outside DE/AT, OTTO outside DE) never get a device job.
+- **Localization** (language = `profiles.locale` unless it is the default `en`, else the country's language: MA→fr,
+  DE→de, US→en, AE→ar, ...; currency = `profiles.currency`):
+
+  | Store | URL | Cookies / expected currency |
+  |---|---|---|
+  | Amazon (all) | `https://www.<links.AMAZON_MARKETPLACE host>/s?k=<q>&language=<ll_CC>`, product `/dp/<ASIN>?language=` | `i18n-prefs=<CUR>`, `lc-<site>=<ll_CC>` on `.<host>`; user currency (Amazon Currency Converter: not every currency is offered, the test screen shows it) |
+  | AliExpress | `https://www.aliexpress.com/w/wholesale-<q-dashed>.html?SearchText=<q>`, product `/item/<id>.html` | `aep_usuc_f=site=<site>&c_tp=<CUR>&region=<CC>&b_locale=<ll_CC>`, `intl_locale=<ll_CC>` on `.aliexpress.com`; user currency |
+  | eBay | country site (MA/DZ/TN/BE/LU→ebay.fr, AT→ebay.at, GB→ebay.co.uk, ...) `/sch/i.html?_nkw=<q>` | none; site currency |
+  | Google Shopping | `https://www.google.com/search?tbm=shop&q=<q>&hl=<ll>&gl=<cc>` | none; the country's currency |
+  | Walmart / Best Buy (US) | `walmart.com/search?q=` · `bestbuy.com/site/searchpage.jsp?st=<q>&intl=nosplash` | Best Buy `intl_splash=false`; USD |
+  | MediaMarkt (DE/AT) · OTTO (DE) | `mediamarkt.<de\|at>/de/search.html?query=` · `otto.de/suche/<q>/` | EUR |
+  | Nike · Steam · Craigslist (if enabled) | `nike.com/<cc>/w?q=` · `store.steampowered.com/search/?term=&cc=&l=` · `craigslist.org/search/sss?query=` (US/CA) | local currency |
+
+- **Flow in a search** (worker): one `device_fetch_jobs` row per store (`kind=search`, expires in
+  `DEVICE_FETCH_JOB_TTL_S`), then the search waits up to `DEVICE_FETCH_WAIT_S` (20 s) by polling the jobs every
+  `DEVICE_FETCH_POLL_S` (0.5 s, one query per search). The result endpoint runs in the API process: it validates the
+  items and hands them to the worker through Redis (`device:result:<job id>`, 10 min) or, without Redis (inline mode),
+  process memory. Items then go through the normal path (`matching.upsert_item` → offers → enrich → ranking →
+  realtime), offers keep the page's currency (FX converts for display). The store's `agent_tasks` row is completed
+  with `executor=api_anything`, `used_proxy=false`, `result.device=true`. A job that fails, is blocked or times out
+  falls back to the server executors, unless the store is blocked on the server (then the task fails with
+  `device: <reason>`). Leftover jobs are marked `expired`.
+- **Product pages**: after the discover wave, the top `DEVICE_FETCH_PRODUCT_TOP` (6) ranked products with < 3 photos
+  or no specs get a `kind=product` job for their best offer (`amazon_product`, `aliexpress_product`, else the generic
+  product extractor); price / photos / specs / rating are applied to the catalog. Missed ones go to the normal photo fill.
+- **Validation** of every result: job owner = JWT user, status `claimed`, not expired (a claim extends the expiry to
+  at least now + 30 s), final URL on the job's host or the same store family (422 otherwise), item URLs on that family
+  (others dropped), https images only, prices > 0 and < 200k EUR, at most `DEVICE_FETCH_MAX_ITEMS` (60) items, html
+  over 1.5 MB ignored; empty items + html → JSON-LD / og:* parsed on the server. `test` jobs only record
+  `page_language` / `page_currency` / `item_count` / `duration_ms` / `bytes` / `error`, no products.
+- **Privacy**: opt-in per user, only the user's own searches create jobs, only the owner can read (RLS) or
+  claim / answer (API) a job, results never feed another user's job; cookies set on the phone are locale / currency
+  preferences only (never consent or login cookies). The phone never solves captchas (`blocked: true`).
+- **Settings**: `DEVICE_FETCH` (true), `DEVICE_FETCH_ONLINE_S` (45), `DEVICE_FETCH_WAIT_S` (20), `DEVICE_FETCH_POLL_S`
+  (0.5), `DEVICE_FETCH_JOB_TTL_S` (60; test jobs 3x), `DEVICE_FETCH_PRODUCT_TOP` (6), `DEVICE_FETCH_MAX_ITEMS` (60).
 
 ## Production
 

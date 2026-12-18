@@ -1,0 +1,185 @@
+"""Smart browsing endpoints (contract: docs/smart-browsing.md in the Expo repo).
+
+The app only ever READS its own device_fetch_jobs rows (RLS); claiming and posting results go through here, where
+every job is checked against the JWT user. Nothing here works for another user's jobs (404).
+"""
+
+import hashlib
+import logging
+from datetime import UTC, datetime, timedelta
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from pydantic import BaseModel, Field
+
+from app.config import get_settings
+from app.core import device_fetch
+from app.db import repo
+from app.db.postgrest import db, eq
+from app.deps import CurrentUser, current_user
+
+log = logging.getLogger(__name__)
+router = APIRouter(prefix="/v1/device", tags=["smart browsing"])
+
+EXTRACTOR_PATH = Path(__file__).resolve().parent.parent / "device" / "extractor.js"
+CLAIM_GRACE_S = 30  # a claimed job stays valid at least this long (the phone's own timeout is 20 s)
+TEST_QUERY = "wireless earbuds"
+
+
+@lru_cache(maxsize=4)
+def _extractor(mtime: float) -> tuple[str, str]:
+    raw = EXTRACTOR_PATH.read_bytes()
+    return raw.decode("utf-8"), hashlib.sha1(raw).hexdigest()[:12]
+
+
+def extractor() -> tuple[str, str]:
+    """(script, version): the version is the short sha1 of the file, so an edited script is picked up at once."""
+    return _extractor(EXTRACTOR_PATH.stat().st_mtime)
+
+
+def extractor_version() -> str:
+    try:
+        return extractor()[1]
+    except OSError:
+        return ""
+
+
+class Heartbeat(BaseModel):
+    platform: Literal["android", "ios", "web", "unknown"] = "unknown"
+    network: Literal["wifi", "cellular", "unknown"] = "unknown"
+    app_version: str | None = Field(default=None, max_length=40)
+
+
+class DeviceResult(BaseModel):
+    ok: bool = False
+    final_url: str | None = Field(default=None, max_length=4000)
+    blocked: bool = False
+    items: list[Any] = Field(default_factory=list, max_length=500)
+    page_language: str | None = None
+    page_currency: str | None = None
+    duration_ms: float | None = None
+    bytes: float | None = None
+    error: str | None = None
+    html: str | None = None
+
+
+class TestRequest(BaseModel):
+    provider_ids: list[str] | None = Field(default=None, max_length=30)
+    query: str | None = Field(default=None, max_length=200)
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+async def _own_job(job_id: str, user: CurrentUser) -> dict:
+    try:
+        job = await db.select_one("device_fetch_jobs", filters={"id": eq(job_id)})
+    except Exception as e:  # noqa: BLE001 - a malformed uuid is a 404, not a 502
+        log.info("device job lookup %s failed: %s", job_id, e)
+        job = None
+    if not job or str(job.get("user_id")) != user.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "job not found")
+    return job
+
+
+def _expired(job: dict) -> bool:
+    exp = repo._parse_ts(job.get("expires_at"))
+    return bool(exp and exp <= _now())
+
+
+@router.post("/heartbeat")
+async def heartbeat(body: Heartbeat | None = None, user: CurrentUser = Depends(current_user)) -> dict:
+    """The app is open with smart browsing on: mark the device online (device_seen_at = now)."""
+    body = body or Heartbeat()
+    profile = await repo.get_profile(user.id)
+    active = bool(profile.get("device_fetch_enabled"))
+    if active and profile.get("device_fetch_wifi_only", True) and body.network == "cellular":
+        active = False  # the user asked for Wi-Fi only: never treat a cellular phone as available
+    await db.update("profiles", {"device_seen_at": _now().isoformat() if active else None}, {"id": eq(user.id)})
+    return {"ok": True, "active": active, "extractor_version": extractor_version()}
+
+
+@router.post("/jobs/{job_id}/claim")
+async def claim(job_id: str, user: CurrentUser = Depends(current_user)) -> dict:
+    job = await _own_job(job_id, user)
+    if job.get("status") != "queued":
+        raise HTTPException(status.HTTP_409_CONFLICT, f"job is {job.get('status')}")
+    if _expired(job):
+        await device_fetch.expire([job_id])
+        raise HTTPException(status.HTTP_409_CONFLICT, "job expired")
+    now = _now()
+    exp = max(repo._parse_ts(job.get("expires_at")) or now, now + timedelta(seconds=CLAIM_GRACE_S))
+    rows = await db.update("device_fetch_jobs", {
+        "status": "claimed", "claimed_at": now.isoformat(), "attempts": int(job.get("attempts") or 0) + 1,
+        "expires_at": exp.isoformat(),
+    }, {"id": eq(job_id), "user_id": eq(user.id), "status": eq("queued")}, returning=True)
+    if not rows:  # someone (another app instance) claimed it in between
+        raise HTTPException(status.HTTP_409_CONFLICT, "job already claimed")
+    row = rows[0]
+    return {**row, "job": row}
+
+
+@router.post("/jobs/{job_id}/result")
+async def result(job_id: str, body: DeviceResult, user: CurrentUser = Depends(current_user)) -> dict:
+    job = await _own_job(job_id, user)
+    if job.get("status") != "claimed":
+        raise HTTPException(status.HTTP_409_CONFLICT, f"job is {job.get('status')}")
+    if _expired(job):
+        await device_fetch.expire([job_id])
+        raise HTTPException(status.HTTP_409_CONFLICT, "job expired")
+    data = body.model_dump()
+    if data.get("html") and len(data["html"]) > device_fetch.MAX_HTML:
+        data["html"] = None
+    try:
+        values, items = device_fetch.validate_result(job, data, max_items=get_settings().device_fetch_max_items)
+    except device_fetch.ResultError as e:
+        await db.update("device_fetch_jobs", {"status": "failed", "error": e.detail,
+                                              "finished_at": repo.now_iso()},
+                        {"id": eq(job_id), "status": eq("claimed")})
+        raise HTTPException(e.status, e.detail) from e
+    if job.get("kind") != "test" and values["status"] == "done":
+        # the search run (worker) picks this up once it sees the row turn `done`
+        await device_fetch.put_result(job_id, {"items": items, "page_language": values["page_language"],
+                                               "page_currency": values["page_currency"],
+                                               "final_url": data.get("final_url")})
+    rows = await db.update("device_fetch_jobs", values, {"id": eq(job_id), "status": eq("claimed")}, returning=True)
+    if not rows:
+        raise HTTPException(status.HTTP_409_CONFLICT, "job is no longer claimed")
+    return {"accepted": len(items) if values["status"] == "done" else 0}
+
+
+@router.post("/test")
+async def test(body: TestRequest | None = None, user: CurrentUser = Depends(current_user)) -> dict:
+    """One `test` job per store (the stores the user's searches would use, or `provider_ids`); the app's test
+    screen watches the rows (status, duration, items, page language / currency vs expected)."""
+    body = body or TestRequest()
+    profile = await repo.get_profile(user.id)
+    providers = await repo.providers()
+    if body.provider_ids:
+        wanted = set(body.provider_ids)
+        providers = [p for p in providers if p["id"] in wanted]
+    query = (body.query or "").strip() or TEST_QUERY
+    jobs, seen = [], set()
+    for p in providers:
+        job = device_fetch.build_job(p, profile, "test", query=query)
+        if job and job["url"] not in seen:
+            seen.add(job["url"])
+            jobs.append(job)
+    rows = await device_fetch.create_jobs(user.id, None, jobs, get_settings().device_fetch_job_ttl_s * 3)
+    return {"job_ids": [r["id"] for r in rows]}
+
+
+@router.get("/extractor.js")
+async def extractor_js(request: Request) -> Response:
+    """The extraction script the app injects into store pages (public: it holds no secrets)."""
+    try:
+        script, version = extractor()
+    except OSError as e:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "extractor missing") from e
+    headers = {"ETag": f'"{version}"', "X-Extractor-Version": version, "Cache-Control": "public, max-age=300"}
+    if request.headers.get("if-none-match", "").strip('"') == version:
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+    return Response(content=script, media_type="application/javascript", headers=headers)

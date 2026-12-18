@@ -90,6 +90,16 @@ class Settings(BaseSettings):
     images_hermes_below: int = 1
     images_hermes_concurrency: int = 2
 
+    # Smart browsing (docs/smart-browsing.md in the Expo repo): the user's own phone loads store pages for the
+    # user's own searches. Off globally with DEVICE_FETCH=false; per user it needs profiles.device_fetch_enabled.
+    device_fetch: bool = True
+    device_fetch_online_s: float = 45.0  # device counts as online when its last heartbeat is this recent
+    device_fetch_wait_s: float = 20.0  # how long a search waits for the phone's results before falling back
+    device_fetch_poll_s: float = 0.5  # DB polling interval while waiting (the result arrives in the API process)
+    device_fetch_job_ttl_s: int = 60  # search / product jobs expire after this (test jobs: 3x)
+    device_fetch_product_top: int = 6  # product-page jobs for the top N ranked products missing photos / specs
+    device_fetch_max_items: int = 60
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def _split_origins(cls, v: object) -> object:

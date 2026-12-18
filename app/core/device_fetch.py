@@ -1,0 +1,714 @@
+"""Smart browsing: the user's own phone loads store pages for THAT user's searches (opt-in, disclosed).
+
+Contract with the app: `docs/smart-browsing.md` in the Expo repo; DB: `device_fetch_jobs` +
+`profiles.device_fetch_*` / `device_seen_at` (migration 20261218000000_device_fetch.sql).
+
+  - `device_available(profile)`: feature on for the user and a heartbeat within `device_fetch_online_s`.
+  - `build_job(provider, profile, kind, query=/url=)`: the page localized for the user (marketplace domain,
+    language, currency) + locale cookies + the extractor id inside `app/device/extractor.js`. None when the
+    store has no device support or isn't meant for the user's country (Walmart / Best Buy: US only, ...).
+  - `plan_search(...)`: which stores a search uses when the phone is online (server-blocked stores become usable)
+    and one job per store page (stores that resolve to the same marketplace page are loaded once).
+  - `validate_result(job, body)`: everything the phone posts is checked (host of the store family, https images,
+    sane prices, <= 60 items, html fallback parsed server-side) before it touches the shared catalog.
+  - results travel from the API process (POST /v1/device/jobs/{id}/result) to the worker (the search run) through
+    Redis when REDIS_URL is set, else in memory (inline mode: API and searches share one process). The worker
+    notices finished jobs by polling `device_fetch_jobs` (`JobWaiter`, one query per search every 0.5 s).
+
+Per-store URL / cookie rules (best effort, not verified against every live store; the app's "Test smart browsing"
+screen shows what each store really served):
+  - Amazon family: user's marketplace from links.AMAZON_MARKETPLACE (MA -> amazon.fr). Search
+    `https://www.<host>/s?k=<q>&language=<ll_CC>`, product `https://www.<host>/dp/<ASIN>?language=<ll_CC>`.
+    Cookies on `.<host>`: `i18n-prefs=<CUR>` (Amazon Currency Converter display currency) and `lc-<site>=<ll_CC>`.
+    `language` falls back to the marketplace's own language when it doesn't offer the user's.
+  - AliExpress: `https://www.aliexpress.com/w/wholesale-<q-dashed>.html?SearchText=<q>`, cookies on
+    `.aliexpress.com`: `aep_usuc_f=site=<site>&c_tp=<CUR>&region=<CC>&b_locale=<ll_CC>`, `intl_locale=<ll_CC>`.
+  - eBay: the country site (MA/DZ/TN/BE/LU -> ebay.fr, AT -> ebay.at, ...) `/sch/i.html?_nkw=<q>`; prices in the
+    site currency (eBay converts foreign listings itself).
+  - Google Shopping: `https://www.google.com/search?tbm=shop&q=<q>&hl=<ll>&gl=<cc>`.
+  - Walmart / Best Buy: US users only (`intl=nosplash` + `intl_splash=false` cookie skip Best Buy's country page).
+  - MediaMarkt: DE -> mediamarkt.de, AT -> mediamarkt.at. OTTO: DE only.
+  - Nike (`nike.com/<cc>/w?q=`), Steam (`cc=` + `l=` params), Craigslist (US / CA): generic / own extractors.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import re
+import time
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from urllib.parse import quote, quote_plus, urljoin, urlparse
+
+from app.config import get_settings
+from app.core import fx
+from app.core.executors.page_images import _LD_JSON, _meta_images, normalize
+from app.core.links import _ALI_ID, _ASIN, amazon_domain
+from app.core.regions import EUROZONE, STORE_CURRENCY, cc, pick_providers, shopping_region
+from app.core.schemas import clean_images, parse_count, parse_currency, parse_price, parse_rating
+from app.db import repo
+from app.db.postgrest import db, in_
+
+log = logging.getLogger(__name__)
+
+MAX_HTML = 1_500_000
+TERMINAL = ("done", "failed", "expired")
+
+# ----------------------------------------------------------------------------------------------- language
+COUNTRY_LANG = {
+    "MA": "fr", "DZ": "fr", "TN": "fr", "FR": "fr", "BE": "fr", "LU": "fr", "MC": "fr", "SN": "fr", "CI": "fr",
+    "DE": "de", "AT": "de", "CH": "de", "LI": "de",
+    "ES": "es", "MX": "es", "AR": "es", "CO": "es", "CL": "es", "PE": "es",
+    "IT": "it", "PT": "pt", "BR": "pt", "NL": "nl", "PL": "pl", "SE": "sv", "TR": "tr", "JP": "ja", "KR": "ko",
+    "CN": "zh", "RU": "ru",
+    "AE": "ar", "SA": "ar", "EG": "ar", "QA": "ar", "KW": "ar", "BH": "ar", "OM": "ar", "JO": "ar", "LB": "ar",
+    "US": "en", "GB": "en", "IE": "en", "CA": "en", "AU": "en", "NZ": "en", "IN": "en", "SG": "en", "ZA": "en",
+}
+LOCALE_TAG = {"en": "en_US", "fr": "fr_FR", "de": "de_DE", "es": "es_ES", "it": "it_IT", "pt": "pt_PT",
+              "nl": "nl_NL", "pl": "pl_PL", "sv": "sv_SE", "tr": "tr_TR", "ja": "ja_JP", "ko": "ko_KR",
+              "zh": "zh_CN", "ru": "ru_RU", "ar": "ar_AE"}
+EXTRA_CURRENCY = {"DZ": "DZD", "TN": "TND", "EG": "EGP", "QA": "QAR", "KW": "KWD", "NZ": "NZD", "SG": "SGD",
+                  "ZA": "ZAR", "KR": "KRW", "CN": "CNY", "NO": "NOK", "DK": "DKK"}
+
+
+def user_language(profile: dict) -> str:
+    """profiles.locale when the user set one (the column defaults to 'en'), else the country's main language."""
+    loc = str(profile.get("locale") or "").strip().lower().replace("-", "_")[:2]
+    if loc and loc != "en":
+        return loc
+    return COUNTRY_LANG.get(cc(profile.get("country")), "en")
+
+
+def user_country(profile: dict) -> str | None:
+    return shopping_region(profile.get("country"), profile.get("currency")) or None
+
+
+def country_currency(country: str | None) -> str | None:
+    c = cc(country)
+    return STORE_CURRENCY.get(c) or EXTRA_CURRENCY.get(c) or ("EUR" if c in EUROZONE else None)
+
+
+def device_available(profile: dict | None) -> bool:
+    s = get_settings()
+    if not s.device_fetch or not profile or not profile.get("device_fetch_enabled"):
+        return False
+    seen = repo._parse_ts(profile.get("device_seen_at"))
+    return bool(seen and (datetime.now(UTC) - seen).total_seconds() <= s.device_fetch_online_s)
+
+
+# ----------------------------------------------------------------------------------------------- store families
+FAMILY_BY_ID = {
+    "amazon_de": "amazon", "amazon_com": "amazon", "amazon_ca": "amazon", "amazon_in": "amazon",
+    "aliexpress": "aliexpress", "ebay": "ebay", "google_shopping": "google", "walmart": "walmart",
+    "bestbuy": "bestbuy", "mediamarkt_de": "mediamarkt", "otto_de": "otto", "nike": "nike",
+    "store_steampowered": "steam", "craigslist_org": "craigslist",
+}
+FAMILY_HOST = {  # host pattern per family (final URL / item URL checks)
+    "amazon": re.compile(r"(^|\.)amazon\.(com|ca|de|fr|es|it|nl|pl|se|in|ae|sa|eg|sg|co\.uk|co\.jp|com\.(be|mx|br|"
+                         r"tr|au))$"),
+    "aliexpress": re.compile(r"(^|\.)aliexpress\.(com|us|ru)$"),
+    "ebay": re.compile(r"(^|\.)ebay\.(com|de|fr|es|it|nl|at|ch|ie|pl|ca|be|co\.uk|com\.au|com\.sg|com\.hk|"
+                       r"com\.my|ph)$"),
+    "google": re.compile(r"(^|\.)google\.(com|[a-z]{2}|co\.[a-z]{2}|com\.[a-z]{2})$"),
+    "walmart": re.compile(r"(^|\.)walmart\.com$"),
+    "bestbuy": re.compile(r"(^|\.)bestbuy\.com$"),
+    "mediamarkt": re.compile(r"(^|\.)mediamarkt\.(de|at)$"),
+    "otto": re.compile(r"(^|\.)otto\.de$"),
+    "nike": re.compile(r"(^|\.)nike\.com$"),
+    "steam": re.compile(r"(^|\.)steampowered\.com$"),
+    "craigslist": re.compile(r"(^|\.)craigslist\.org$"),
+}
+# extractor ids in app/device/extractor.js (anything else -> generic / generic product)
+SEARCH_EXTRACTOR = {"amazon": "amazon_search", "aliexpress": "aliexpress_search", "ebay": "ebay_search",
+                    "google": "google_shopping", "walmart": "walmart_search", "bestbuy": "bestbuy_search",
+                    "mediamarkt": "mediamarkt_search", "otto": "otto_search", "nike": "generic",
+                    "steam": "steam_search", "craigslist": "generic"}
+
+
+def family_of(provider: dict | None) -> str | None:
+    p = provider or {}
+    fam = FAMILY_BY_ID.get(str(p.get("id") or ""))
+    if fam:
+        return fam
+    dom = str(p.get("domain") or "").lower().removeprefix("www.")
+    return family_of_host(dom)
+
+
+def family_of_host(host: str | None) -> str | None:
+    h = (host or "").lower().strip(".")
+    for fam, rx in FAMILY_HOST.items():
+        if rx.search(h):
+            return fam
+    return None
+
+
+def host_matches(host: str | None, allowed_host: str) -> bool:
+    """`host` is `allowed_host` (or a subdomain of it) or a site of the same store family."""
+    h = (host or "").lower().strip(".")
+    a = (allowed_host or "").lower().strip(".").removeprefix("www.")
+    if not h or not a:
+        return False
+    if h == a or h.endswith("." + a):
+        return True
+    fam = family_of_host(a)
+    return fam is not None and family_of_host(h) == fam
+
+
+def supported(provider: dict) -> bool:
+    return family_of(provider) is not None
+
+
+def server_blocked(provider: dict) -> bool:
+    return provider.get("setup_status") in ("blocked", "failed")
+
+
+# ----------------------------------------------------------------------------------------------- URL builders
+AMAZON_LANGS = {  # first = the marketplace's own language
+    "amazon.com": ["en_US", "es_US", "de_DE", "pt_BR", "zh_CN", "ko_KR", "he_IL", "ar_AE"],
+    "amazon.ca": ["en_CA", "fr_CA"],
+    "amazon.co.uk": ["en_GB"],
+    "amazon.de": ["de_DE", "en_GB", "nl_NL", "pl_PL", "tr_TR", "cs_CZ", "da_DK"],
+    "amazon.fr": ["fr_FR", "en_GB"],
+    "amazon.es": ["es_ES", "pt_PT", "en_GB"],
+    "amazon.it": ["it_IT", "en_GB"],
+    "amazon.nl": ["nl_NL", "en_GB"],
+    "amazon.com.be": ["fr_BE", "nl_BE", "en_GB"],
+    "amazon.pl": ["pl_PL"],
+    "amazon.se": ["sv_SE", "en_GB"],
+    "amazon.com.tr": ["tr_TR"],
+    "amazon.in": ["en_IN", "hi_IN", "ta_IN", "te_IN", "kn_IN", "ml_IN", "bn_IN", "mr_IN"],
+    "amazon.ae": ["en_AE", "ar_AE"],
+    "amazon.sa": ["ar_AE", "en_AE"],
+    "amazon.eg": ["ar_AE", "en_AE"],
+    "amazon.co.jp": ["ja_JP", "en_US", "zh_CN"],
+    "amazon.com.mx": ["es_MX"],
+    "amazon.com.br": ["pt_BR"],
+    "amazon.com.au": ["en_AU"],
+    "amazon.sg": ["en_SG"],
+}
+AMAZON_LANG_COOKIE = {"amazon.com": "lc-main", "amazon.co.uk": "lc-acbuk", "amazon.de": "lc-acbde",
+                      "amazon.fr": "lc-acbfr", "amazon.es": "lc-acbes", "amazon.it": "lc-acbit",
+                      "amazon.ca": "lc-acbca", "amazon.in": "lc-acbin", "amazon.ae": "lc-acbae",
+                      "amazon.sa": "lc-acbsa", "amazon.eg": "lc-acbeg", "amazon.nl": "lc-acbnl",
+                      "amazon.com.be": "lc-acbbe", "amazon.co.jp": "lc-acbjp"}
+ALI_SITE = {"en": "glo", "fr": "fra", "de": "deu", "es": "esp", "it": "ita", "pt": "bra", "ru": "rus", "nl": "nld",
+            "ar": "ara", "tr": "tur", "ja": "jpn", "ko": "kor", "pl": "pol", "he": "isr"}
+ALI_LOCALE = {"en": "en_US", "fr": "fr_FR", "de": "de_DE", "es": "es_ES", "it": "it_IT", "pt": "pt_BR",
+              "ru": "ru_RU", "nl": "nl_NL", "ar": "ar_MA", "tr": "tr_TR", "ja": "ja_JP", "ko": "ko_KR",
+              "pl": "pl_PL", "he": "he_IL"}
+EBAY_SITE = {"US": "ebay.com", "GB": "ebay.co.uk", "IE": "ebay.ie", "DE": "ebay.de", "AT": "ebay.at",
+             "CH": "ebay.ch", "FR": "ebay.fr", "BE": "ebay.fr", "LU": "ebay.fr", "MC": "ebay.fr", "MA": "ebay.fr",
+             "DZ": "ebay.fr", "TN": "ebay.fr", "ES": "ebay.es", "PT": "ebay.es", "IT": "ebay.it", "NL": "ebay.nl",
+             "PL": "ebay.pl", "CA": "ebay.ca", "AU": "ebay.com.au", "SG": "ebay.com.sg"}
+EBAY_LOCALE = {"ebay.com": ("en", "USD"), "ebay.co.uk": ("en", "GBP"), "ebay.ie": ("en", "EUR"),
+               "ebay.de": ("de", "EUR"), "ebay.at": ("de", "EUR"), "ebay.ch": ("de", "CHF"),
+               "ebay.fr": ("fr", "EUR"), "ebay.es": ("es", "EUR"), "ebay.it": ("it", "EUR"),
+               "ebay.nl": ("nl", "EUR"), "ebay.pl": ("pl", "PLN"), "ebay.ca": ("en", "CAD"),
+               "ebay.com.au": ("en", "AUD"), "ebay.com.sg": ("en", "SGD")}
+NIKE_PATH = {"US": ("", "en", "USD"), "GB": ("gb", "en", "GBP"), "FR": ("fr", "fr", "EUR"),
+             "DE": ("de", "de", "EUR"), "AT": ("at", "de", "EUR"), "ES": ("es", "es", "EUR"),
+             "IT": ("it", "it", "EUR"), "NL": ("nl", "nl", "EUR"), "BE": ("be", "fr", "EUR"),
+             "CA": ("ca", "en", "CAD"), "AU": ("au", "en", "AUD"), "IN": ("in", "en", "INR"),
+             "AE": ("ae", "en", "AED"), "SA": ("sa", "en", "SAR"), "MA": ("ma", "fr", "MAD"),
+             "EG": ("eg", "en", "EGP"), "JP": ("jp", "ja", "JPY")}
+STEAM_LANG = {"fr": "french", "de": "german", "es": "spanish", "it": "italian", "pt": "portuguese",
+              "ar": "arabic", "en": "english", "nl": "dutch", "pl": "polish", "tr": "turkish", "ja": "japanese",
+              "ko": "koreana", "ru": "russian", "sv": "swedish", "zh": "schinese"}
+STEAM_CURRENCY = {"US": "USD", "GB": "GBP", "CA": "CAD", "AU": "AUD", "IN": "INR", "JP": "JPY", "PL": "PLN",
+                  "AE": "AED", "SA": "SAR", "BR": "BRL", "MX": "MXN", "CH": "CHF", "NO": "NOK", "KR": "KRW"}
+
+
+def _cookie(name: str, value: str, domain: str) -> dict:
+    return {"name": name, "value": value, "domain": domain, "path": "/"}
+
+
+def _amazon_lang(host: str, lang: str) -> str:
+    tags = AMAZON_LANGS.get(host, ["en_US"])
+    return next((t for t in tags if t.startswith(lang + "_")), tags[0])
+
+
+def _job(provider: dict, kind: str, url: str, host: str, extractor: str, country: str | None, currency: str | None,
+         language: str | None, cookies: list[dict] | None = None) -> dict:
+    return {"provider_id": provider.get("id"), "kind": kind, "url": url, "allowed_host": host,
+            "extractor": extractor, "country": country, "currency": currency, "language": language,
+            "cookies": cookies or []}
+
+
+def build_job(provider: dict, profile: dict, kind: str = "search", *, query: str | None = None,
+              url: str | None = None) -> dict | None:
+    """A device_fetch_jobs row (without user / search ids) for this store, localized for the user. None when the
+    store has no device support, isn't meant for the user's country, or the product URL can't be localized."""
+    fam = family_of(provider)
+    if not fam:
+        return None
+    if kind == "product":
+        return _product_job(fam, provider, profile, url)
+    q = (query or "").strip()[:200]
+    if not q:
+        return None
+    country = user_country(profile)
+    lang = user_language(profile)
+    cur = str(profile.get("currency") or country_currency(country) or "USD").upper()
+    kind = "test" if kind == "test" else "search"
+    ext = SEARCH_EXTRACTOR[fam]
+
+    if fam == "amazon":
+        host = amazon_domain(country)
+        tag = _amazon_lang(host, lang)
+        cookies = [_cookie("i18n-prefs", cur, "." + host)]
+        if host in AMAZON_LANG_COOKIE:
+            cookies.append(_cookie(AMAZON_LANG_COOKIE[host], tag, "." + host))
+        return _job(provider, kind, f"https://www.{host}/s?k={quote_plus(q)}&language={tag}", host, ext, country,
+                    cur, tag[:2], cookies)
+    if fam == "aliexpress":
+        tag = ALI_LOCALE.get(lang, "en_US")
+        site = ALI_SITE.get(lang, "glo")
+        region = country or "US"
+        slug = re.sub(r"[^\w]+", "-", q.lower(), flags=re.UNICODE).strip("-") or "search"
+        cookies = [_cookie("aep_usuc_f", f"site={site}&c_tp={cur}&region={region}&b_locale={tag}", ".aliexpress.com"),
+                   _cookie("intl_locale", tag, ".aliexpress.com")]
+        return _job(provider, kind, f"https://www.aliexpress.com/w/wholesale-{quote(slug)}.html?SearchText="
+                    f"{quote_plus(q)}", "aliexpress.com", ext, country, cur, tag[:2], cookies)
+    if fam == "ebay":
+        host = EBAY_SITE.get(country or "", "ebay.com")
+        site_lang, site_cur = EBAY_LOCALE.get(host, ("en", "USD"))
+        return _job(provider, kind, f"https://www.{host}/sch/i.html?_nkw={quote_plus(q)}", host, ext, country,
+                    site_cur, site_lang)
+    if fam == "google":
+        gl = (country or "US").lower()
+        exp_cur = country_currency(country) or cur
+        return _job(provider, kind, f"https://www.google.com/search?tbm=shop&q={quote_plus(q)}&hl={lang}&gl={gl}",
+                    "google.com", ext, country, exp_cur, lang)
+    if fam == "walmart":
+        if country != "US":
+            return None
+        return _job(provider, kind, f"https://www.walmart.com/search?q={quote_plus(q)}", "walmart.com", ext,
+                    country, "USD", "en")
+    if fam == "bestbuy":
+        if country != "US":
+            return None
+        return _job(provider, kind, f"https://www.bestbuy.com/site/searchpage.jsp?st={quote_plus(q)}&intl=nosplash",
+                    "bestbuy.com", ext, country, "USD", "en", [_cookie("intl_splash", "false", ".bestbuy.com")])
+    if fam == "mediamarkt":
+        if country not in ("DE", "AT"):
+            return None
+        host = "mediamarkt.at" if country == "AT" else "mediamarkt.de"
+        return _job(provider, kind, f"https://www.{host}/de/search.html?query={quote_plus(q)}", host, ext, country,
+                    "EUR", "de")
+    if fam == "otto":
+        if country != "DE":
+            return None
+        return _job(provider, kind, f"https://www.otto.de/suche/{quote(q)}/", "otto.de", ext, country, "EUR", "de")
+    if fam == "nike":
+        if country not in NIKE_PATH:
+            return None
+        path, nlang, ncur = NIKE_PATH[country]
+        prefix = f"/{path}" if path else ""
+        return _job(provider, kind, f"https://www.nike.com{prefix}/w?q={quote_plus(q)}&vst={quote_plus(q)}",
+                    "nike.com", ext, country, ncur, nlang)
+    if fam == "steam":
+        c = country or "US"
+        scur = STEAM_CURRENCY.get(c) or ("EUR" if c in EUROZONE else "USD")
+        return _job(provider, kind, f"https://store.steampowered.com/search/?term={quote_plus(q)}&cc={c.lower()}"
+                    f"&l={STEAM_LANG.get(lang, 'english')}", "store.steampowered.com", ext, c, scur, lang)
+    if fam == "craigslist":
+        if country not in ("US", "CA"):
+            return None
+        return _job(provider, kind, f"https://www.craigslist.org/search/sss?query={quote_plus(q)}", "craigslist.org",
+                    ext, country, "CAD" if country == "CA" else "USD", "en")
+    return None
+
+
+def _product_job(fam: str, provider: dict, profile: dict, url: str | None) -> dict | None:
+    if not url:
+        return None
+    try:
+        u = urlparse(url.strip())
+    except ValueError:
+        return None
+    if u.scheme not in ("http", "https") or not u.hostname or family_of_host(u.hostname) != fam:
+        return None
+    country = user_country(profile)
+    lang = user_language(profile)
+    cur = str(profile.get("currency") or country_currency(country) or "USD").upper()
+    ext = f"{fam}_product"
+    if fam == "amazon":
+        m = _ASIN.search(u.path)
+        if not m:
+            return None
+        host = amazon_domain(country)
+        tag = _amazon_lang(host, lang)
+        cookies = [_cookie("i18n-prefs", cur, "." + host)]
+        if host in AMAZON_LANG_COOKIE:
+            cookies.append(_cookie(AMAZON_LANG_COOKIE[host], tag, "." + host))
+        return _job(provider, "product", f"https://www.{host}/dp/{m.group(1).upper()}?language={tag}", host, ext,
+                    country, cur, tag[:2], cookies)
+    if fam == "aliexpress":
+        m = _ALI_ID.search(u.path)
+        if not m:
+            return None
+        tag = ALI_LOCALE.get(lang, "en_US")
+        cookies = [_cookie("aep_usuc_f", f"site={ALI_SITE.get(lang, 'glo')}&c_tp={cur}&region={country or 'US'}"
+                           f"&b_locale={tag}", ".aliexpress.com"), _cookie("intl_locale", tag, ".aliexpress.com")]
+        return _job(provider, "product", f"https://www.aliexpress.com/item/{m.group(1)}.html", "aliexpress.com",
+                    ext, country, cur, tag[:2], cookies)
+    host = u.hostname.lower().removeprefix("www.")
+    if fam == "ebay":
+        lang_, cur_ = EBAY_LOCALE.get(host, (lang, cur))
+        return _job(provider, "product", u.geturl(), host, ext, country, cur_, lang_)
+    return _job(provider, "product", u.geturl(), host, ext, country, country_currency(country) or cur, lang)
+
+
+# ----------------------------------------------------------------------------------------------- planning
+def plan_search(providers: list[dict], profile: dict, currency: str, limit: int,
+                query: str) -> tuple[list[dict], dict[str, dict]]:
+    """Stores for a search while the phone is online: regions.pick_providers with server-blocked stores allowed when
+    the phone can load them. Returns (stores, {provider_id: job}); stores without a job use the server executors
+    (server-blocked ones without a job are dropped). Stores whose page is the same as an earlier one (amazon_de and
+    amazon_com both -> amazon.fr for a Moroccan user) are loaded once."""
+    pool = [{**p, "setup_status": None} if supported(p) and server_blocked(p) else p for p in providers]
+    by_id = {p["id"]: p for p in providers}
+    chosen = [by_id[p["id"]] for p in pick_providers(pool, profile.get("country"), currency, limit)]
+    jobs: dict[str, dict] = {}
+    seen: set[str] = set()
+    out: list[dict] = []
+    for p in chosen:
+        job = build_job(p, profile, "search", query=query)
+        if job:
+            if job["url"] in seen:
+                continue
+            seen.add(job["url"])
+            jobs[p["id"]] = job
+        elif server_blocked(p):
+            continue
+        out.append(p)
+    return out, jobs
+
+
+async def create_jobs(user_id: str, search_id: str | None, jobs: list[dict], ttl_s: float) -> list[dict]:
+    if not jobs:
+        return []
+    exp = (datetime.now(UTC) + timedelta(seconds=ttl_s)).isoformat()
+    rows = [{**j, "user_id": user_id, "search_id": search_id, "status": "queued", "expires_at": exp} for j in jobs]
+    return await db.insert("device_fetch_jobs", rows)
+
+
+async def expire(job_ids: list[str]) -> None:
+    if job_ids:
+        await db.update("device_fetch_jobs", {"status": "expired", "finished_at": repo.now_iso()},
+                        {"id": in_(job_ids), "status": in_(["queued", "claimed"])})
+
+
+class JobWaiter:
+    """Polls a search's device jobs (one query per `poll_s`) and resolves each job's future with its final row
+    (None on timeout). Leftover jobs are marked expired at the deadline."""
+
+    def __init__(self, job_ids: list[str], timeout_s: float, poll_s: float):
+        loop = asyncio.get_running_loop()
+        self.futures: dict[str, asyncio.Future] = {i: loop.create_future() for i in job_ids}
+        self.timeout_s = timeout_s
+        self.poll_s = max(0.01, poll_s)
+
+    async def run(self) -> None:
+        deadline = time.monotonic() + self.timeout_s
+        pending = set(self.futures)
+        try:
+            while pending:
+                try:
+                    rows = await db.select("device_fetch_jobs", filters={"id": in_(sorted(pending))})
+                except Exception:  # noqa: BLE001 - a DB hiccup must not end the wait
+                    log.exception("device job poll failed")
+                    rows = []
+                for r in rows:
+                    if r.get("status") in TERMINAL and r["id"] in pending:
+                        pending.discard(r["id"])
+                        self.futures[r["id"]].set_result(r)
+                if not pending or time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(min(self.poll_s, max(0.0, deadline - time.monotonic())))
+            if pending:
+                try:
+                    await expire(sorted(pending))
+                except Exception:  # noqa: BLE001
+                    log.exception("expiring device jobs failed")
+        finally:
+            for f in self.futures.values():
+                if not f.done():
+                    f.set_result(None)
+
+    async def wait(self, job_id: str) -> dict | None:
+        return await self.futures[job_id]
+
+
+# ----------------------------------------------------------------------------------------------- result relay
+_mem: dict[str, tuple[float, dict]] = {}
+_MEM_TTL = 600
+
+
+def _key(job_id: str) -> str:
+    return f"device:result:{job_id}"
+
+
+async def put_result(job_id: str, payload: dict) -> None:
+    """API process -> search run: Redis (shared by API and worker) when configured, else this process's memory."""
+    if get_settings().redis_url:
+        from app.workers.queue import _arq_pool
+
+        await (await _arq_pool()).set(_key(job_id), json.dumps(payload), ex=_MEM_TTL)
+        return
+    now = time.monotonic()
+    for k in [k for k, (t, _) in _mem.items() if now - t > _MEM_TTL]:
+        _mem.pop(k, None)
+    _mem[job_id] = (now, payload)
+
+
+async def take_result(job_id: str) -> dict | None:
+    if get_settings().redis_url:
+        from app.workers.queue import _arq_pool
+
+        try:
+            pool = await _arq_pool()
+            raw = await pool.get(_key(job_id))
+            if raw:
+                await pool.delete(_key(job_id))
+            return json.loads(raw) if raw else None
+        except Exception:  # noqa: BLE001
+            log.exception("reading device result %s failed", job_id)
+            return None
+    hit = _mem.pop(job_id, None)
+    return hit[1] if hit else None
+
+
+# ----------------------------------------------------------------------------------------------- validation
+class ResultError(Exception):
+    def __init__(self, status: int, detail: str):
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+def _host(url: str | None) -> str:
+    try:
+        return (urlparse(url or "").hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _abs(url: Any, base: str) -> str | None:
+    if not isinstance(url, str) or not url.strip():
+        return None
+    u = url.strip()
+    if u.startswith("//"):
+        u = "https:" + u
+    try:
+        u = urljoin(base, u) if base else u
+    except ValueError:
+        return None
+    if u.startswith("http://"):
+        u = "https://" + u[len("http://"):]
+    return u if u.startswith("https://") and len(u) <= 2000 else None
+
+
+def _https_images(*vals: Any) -> list[str]:
+    raw: list[str] = []
+    for v in vals:
+        for x in v if isinstance(v, list | tuple) else [v]:
+            if isinstance(x, str) and x.strip().startswith(("https://", "//")):
+                raw.append(x.strip())
+    return clean_images(raw, limit=12)
+
+
+def _num(v: Any) -> float | None:
+    p = parse_price(v) if isinstance(v, str) else (float(v) if isinstance(v, int | float) and
+                                                     not isinstance(v, bool) else None)
+    return p
+
+
+def _sane_price(p: float | None, currency: str | None) -> bool:
+    if p is None:
+        return True
+    if not math.isfinite(p) or p <= 0 or p > 50_000_000:
+        return False
+    eur = fx.to_eur(p, currency) if currency else None
+    return eur is None or eur <= 200_000
+
+
+def _str(v: Any, n: int) -> str | None:
+    if v is None or isinstance(v, dict | list):
+        return None
+    s = re.sub(r"\s+", " ", str(v)).strip()
+    return s[:n] if s else None
+
+
+def clean_item(raw: Any, *, base: str, allowed_host: str, page_currency: str | None) -> dict | None:
+    """One item from the phone -> a DiscoverItem-compatible dict, or None when it must be dropped."""
+    if not isinstance(raw, dict):
+        return None
+    title = _str(raw.get("title"), 300)
+    if not title or len(title) < 2:
+        return None
+    url = _abs(raw.get("url"), base)
+    if not url or not host_matches(_host(url), allowed_host):
+        return None
+    currency = parse_currency(raw.get("currency")) or page_currency
+    if currency and not re.fullmatch(r"[A-Z]{3}", currency):
+        currency = page_currency
+    price = _num(raw.get("price"))
+    if raw.get("price") not in (None, "") and price is None:
+        return None
+    if not _sane_price(price, currency):
+        return None
+    original = _num(raw.get("original_price"))
+    if original is not None and (not _sane_price(original, currency) or price is None or original <= price):
+        original = None
+    images = _https_images(raw.get("image"), raw.get("images"))
+    rating = parse_rating(raw.get("rating"))
+    count = parse_count(raw.get("review_count"))
+    in_stock = raw.get("in_stock") if isinstance(raw.get("in_stock"), bool) else None
+    specs = {}
+    if isinstance(raw.get("specs"), dict):
+        for k, v in list(raw["specs"].items())[:40]:
+            ks, vs = _str(k, 80), _str(v, 300)
+            if ks and vs:
+                specs[ks] = vs
+    gtin = _str(raw.get("gtin"), 20)
+    return {
+        "title": title, "url": url, "price": price, "currency": currency, "original_price": original,
+        "image": images[0] if images else None, "images": images, "rating": rating,
+        "review_count": count if count is not None and count >= 0 else None, "in_stock": in_stock,
+        "delivery_eta": _str(raw.get("delivery_eta"), 120), "brand": _str(raw.get("brand"), 120),
+        "model": _str(raw.get("model"), 120), "gtin": gtin if gtin and re.fullmatch(r"\d{8,14}", gtin) else None,
+        "specs": specs, "description": _str(raw.get("description"), 2000),
+    }
+
+
+def validate_result(job: dict, body: dict, *, max_items: int = 60) -> tuple[dict, list[dict]]:
+    """(job column values, clean items). Raises ResultError(422) when the final URL left the store."""
+    ok = bool(body.get("ok"))
+    blocked = bool(body.get("blocked"))
+    final_url = _str(body.get("final_url"), 2000) or ""
+    if final_url and not host_matches(_host(final_url), job["allowed_host"]):
+        raise ResultError(422, "final_url is not on the store's host")
+    page_currency = parse_currency(body.get("page_currency"))
+    if page_currency and not re.fullmatch(r"[A-Z]{3}", page_currency):
+        page_currency = None
+    base = final_url or job["url"]
+    raw_items = body.get("items") if isinstance(body.get("items"), list) else []
+    html = body.get("html") if isinstance(body.get("html"), str) else None
+    if ok and not blocked and not raw_items and html and len(html) <= MAX_HTML:
+        raw_items = parse_html(html, base)
+    items: list[dict] = []
+    seen: set[str] = set()
+    if ok and not blocked:
+        for raw in raw_items[: max_items * 2]:
+            it = clean_item(raw, base=base, allowed_host=job["allowed_host"], page_currency=page_currency)
+            if it and it["url"] not in seen:
+                seen.add(it["url"])
+                items.append(it)
+            if len(items) >= max_items:
+                break
+    if not page_currency and items:  # majority of the item currencies
+        curs = [i["currency"] for i in items if i["currency"]]
+        page_currency = max(set(curs), key=curs.count) if curs else None
+
+    def _int(v: Any, hi: int) -> int | None:
+        return max(0, min(int(v), hi)) if isinstance(v, int | float) and not isinstance(v, bool) else None
+
+    status = "done" if ok and not blocked else "failed"
+    error = "blocked" if blocked else (None if ok else (_str(body.get("error"), 500) or "failed"))
+    lang = _str(body.get("page_language"), 16)
+    values = {
+        "status": status, "error": error, "page_language": lang.lower() if lang else None,
+        "page_currency": page_currency, "item_count": len(items),
+        "bytes": _int(body.get("bytes"), 2_000_000_000), "duration_ms": _int(body.get("duration_ms"), 3_600_000),
+        "finished_at": repo.now_iso(),
+    }
+    return values, items
+
+
+# ----------------------------------------------------------------------------------------------- html fallback
+def _types(node: dict) -> set[str]:
+    t = node.get("@type")
+    return {str(x) for x in (t if isinstance(t, list) else [t]) if x}
+
+
+def _ld_product(node: dict, base: str) -> dict | None:
+    offers = node.get("offers")
+    if isinstance(offers, list):
+        offers = offers[0] if offers else None
+    offers = offers if isinstance(offers, dict) else {}
+    price = offers.get("price") if offers.get("price") is not None else offers.get("lowPrice")
+    rating = node.get("aggregateRating") if isinstance(node.get("aggregateRating"), dict) else {}
+    imgs = node.get("image")
+    imgs = imgs if isinstance(imgs, list) else [imgs]
+    imgs = [(x.get("url") or x.get("contentUrl")) if isinstance(x, dict) else x for x in imgs]
+    brand = node.get("brand")
+    avail = str(offers.get("availability") or "").lower()
+    return {
+        "title": node.get("name"), "url": _abs(node.get("url") or offers.get("url"), base) or base,
+        "price": price, "currency": offers.get("priceCurrency"),
+        "images": [n for x in imgs if (n := normalize(x, base))],
+        "rating": rating.get("ratingValue"), "review_count": rating.get("reviewCount") or rating.get("ratingCount"),
+        "brand": brand.get("name") if isinstance(brand, dict) else brand, "model": node.get("model"),
+        "gtin": node.get("gtin13") or node.get("gtin12") or node.get("gtin") or node.get("gtin14"),
+        "in_stock": ("instock" in avail) if avail else None, "description": node.get("description"),
+    }
+
+
+def _walk(node: Any, base: str, out: list[dict]) -> None:
+    if isinstance(node, list):
+        for x in node:
+            _walk(x, base, out)
+        return
+    if not isinstance(node, dict):
+        return
+    types = _types(node)
+    if "Product" in types:
+        p = _ld_product(node, base)
+        if p:
+            out.append(p)
+        return
+    if "ListItem" in types and isinstance(node.get("item"), dict):
+        _walk(node["item"], base, out)
+        return
+    if "ListItem" in types and node.get("url") and node.get("name"):
+        out.append({"title": node["name"], "url": _abs(node["url"], base)})
+        return
+    for v in node.values():
+        if isinstance(v, dict | list):
+            _walk(v, base, out)
+
+
+_META_PRICE = re.compile(r"""<meta\b[^>]*(?:property|name|itemprop)\s*=\s*["']"""
+                         r"""(?:product:price:amount|og:price:amount|price)["'][^>]*content\s*=\s*["']([^"']+)["']""",
+                         re.IGNORECASE)
+_META_CUR = re.compile(r"""<meta\b[^>]*(?:property|name|itemprop)\s*=\s*["'](?:product:price:currency|"""
+                       r"""og:price:currency|priceCurrency)["'][^>]*content\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+_META_TITLE = re.compile(r"""<meta\b[^>]*property\s*=\s*["']og:title["'][^>]*content\s*=\s*["']([^"']+)["']""",
+                         re.IGNORECASE)
+
+
+def parse_html(html: str, base_url: str) -> list[dict]:
+    """Server-side fallback when the phone sent the page instead of items: JSON-LD Product / ItemList, then og:*
+    meta for a single product page."""
+    out: list[dict] = []
+    for block in _LD_JSON.findall(html):
+        try:
+            _walk(json.loads(block.strip()), base_url, out)
+        except (json.JSONDecodeError, ValueError):
+            continue
+    if out:
+        return out
+    m = _META_TITLE.search(html)
+    if not m:
+        return []
+    import html as html_mod
+
+    images = [n for x in _meta_images(html) if (n := normalize(x, base_url))]
+    price = _META_PRICE.search(html)
+    cur = _META_CUR.search(html)
+    return [{"title": html_mod.unescape(m.group(1)), "url": base_url, "images": images,
+             "price": price.group(1) if price else None, "currency": cur.group(1) if cur else None}]
