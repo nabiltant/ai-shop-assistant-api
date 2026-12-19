@@ -6,7 +6,7 @@ stores are handled by the "*" markets. Only domains that are known to exist are 
 makes the probe fail (the market then ends up blocked, nothing is shown to users).
 """
 
-from app.core import regions
+from app.core import device_fetch, regions
 
 # (name, domain, search_url_template, categories)
 _S = tuple[str, str, str, str]
@@ -290,6 +290,12 @@ KNOWN: dict[str, list[_S]] = {
 }
 
 
+def family(domain: str | None) -> str | None:
+    """The store family / platform tag of a domain ("jumia", "magento", "avito" ...; None = generic extractor):
+    the phone extractor that reads its search page (app/device/extractor.js, device_fetch.STORE_EXTRACTORS)."""
+    return device_fetch.store_family(domain)
+
+
 def known_stores(country: str, max_n: int = 25) -> list[dict]:
     """The fallback stores of one country in the shape `onboard.parse_stores` returns (all local, ships unknown
     except True: they are the country's own stores). Every entry is checked against the LOCAL rule
@@ -302,5 +308,5 @@ def known_stores(country: str, max_n: int = 25) -> list[dict]:
             continue  # a foreign store in this country's list: never registered as a local one
         out.append({"name": name, "domain": domain, "kind": "local", "tier": "local", "ships": True,
                     "template": tpl, "categories": cats, "home": None,
-                    "local_only": regions.is_local_only(domain, cats)})
+                    "local_only": regions.is_local_only(domain, cats), "family": family(domain)})
     return out

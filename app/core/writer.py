@@ -11,7 +11,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 
 from app.config import get_settings
-from app.core import fx, llm
+from app.core import convo, fx, llm
 from app.core.ranking import Ranked, money, user_money
 from app.core.schemas import Intent
 from app.db.postgrest import db, eq
@@ -514,6 +514,8 @@ def research_offer(intent: Intent, title: str, what: str | None = None, content:
     `content` overrides the sentence (follow-up refinements: "Want me to look for cheaper ...?")."""
     what = what or title
     language = intent.language if intent.language in _OFFER_TEXTS else "en"
+    if intent.location and not content:
+        what += convo.in_place(intent.location, language)  # "phone case for Pixel 9 Pro in Morocco"
     budget = _BUDGET_WORD[language].format(m=money(intent.budget_max, intent.currency)) if intent.budget_max else ""
     if not content:
         options = [t.format(what=what, budget=budget) for t in _OFFER_TEXTS[language]]
@@ -522,7 +524,10 @@ def research_offer(intent: Intent, title: str, what: str | None = None, content:
         "query": intent.query, "title": title, "budget_max": intent.budget_max, "currency": intent.currency,
         "category": intent.category, "must_have": intent.must_have, "brands": intent.brands,
         "exclude_brands": intent.exclude_brands, "intent": intent.model_dump(mode="json"),
+        "constraints": convo.constraints_of(intent),  # additive: the app can show chips (budget, colour, place...)
     }
+    if intent.location:
+        offer["location"] = intent.location.model_dump()
     if intent.followup and intent.followup.type == "refine":
         offer["refines"] = intent.followup.change  # follow-up of the previous research (cheaper, brands, ...)
     return content, {"type": "research_offer", "state": "pending", "offer": offer}

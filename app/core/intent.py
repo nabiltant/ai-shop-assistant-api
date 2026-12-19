@@ -376,6 +376,8 @@ def cache_key(intent: Intent, country: str | None) -> str:
     key = f"{normalize_query(intent.query)}|max={budget}|{(country or '').upper()}"
     extra = [f"{name}={','.join(sorted(v.lower() for v in vals))}"
              for name, vals in (("b", intent.brands), ("m", intent.must_have), ("x", intent.exclude_brands)) if vals]
+    if intent.location and (intent.location.country or intent.location.city):
+        extra.append("loc=" + (intent.location.city or intent.location.country or "").lower())
     return "|".join([key, *extra])  # refinements ("other brands", "in black") never reuse the plain search
 
 
@@ -618,6 +620,10 @@ def _vet(intent: Intent, message: str) -> Intent:
     if an.action in ("clarify", "discover"):
         return Intent(kind="chat", query=message, currency=intent.currency, language=intent.language)
     ex = an.extraction
+    if ex.verdict == "empty" or (an.action == "none" and not ex.phrase and lex.is_location_only(message)):
+        # nothing left once the wrappers / places / fillers are stripped ("In Morocco"): there is NO product, and the
+        # whole message is never used as one (it is a place, a filler or a wrapper)
+        return Intent(kind="chat", query=message, currency=intent.currency, language=intent.language)
     if an.action == "research" and ex.phrase:
         intent.query = ex.phrase
         intent.category = ex.category or intent.category
@@ -734,6 +740,10 @@ async def parse(message: str, *, history: list[dict] | None = None, currency: st
                 intent.followup = None
             if not intent.query.strip():
                 if intent.kind != "chat":
+                    from app.core import product_lexicon as lex
+
+                    if lex.is_location_only(message) or lex.extract_product(message).verdict == "empty":
+                        raise ValueError("no product in the message")  # a place / filler is never the product
                     intent.query = (base.query if base and intent.followup else "") or normalize_query(message) \
                         or message
                 else:

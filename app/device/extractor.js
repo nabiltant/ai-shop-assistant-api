@@ -466,7 +466,7 @@
         var name = n.name || n.title || n.productName || n.displayName;
         if (typeof name === 'object' && name) name = name.displayTitle || name.title || name.value;
         var url = n.canonicalUrl || n.url || n.productUrl || n.link || n.href || n.pdpUrl;
-        var price = n.price != null || n.priceInfo || n.prices || n.currentPrice || n.salePrice;
+        var price = n.price != null || n.priceInfo || n.prices || n.currentPrice || n.salePrice || n.sellingPrice || n.finalPrice;
         return typeof name === 'string' && name.length > 2 && typeof url === 'string' && /^(\/|https?:)/.test(url) && !!price;
       }, found);
     });
@@ -474,7 +474,7 @@
       var name = n.name || n.title || n.productName || n.displayName;
       if (typeof name === 'object') name = name.displayTitle || name.title || name.value;
       var pr = n.priceInfo || n.prices || n;
-      var cur = pr.currentPrice || pr.salePrice || pr.price || pr.priceDisplay;
+      var cur = pr.currentPrice || pr.salePrice || pr.sellingPrice || pr.finalPrice || pr.price || pr.priceDisplay;
       var curText = cur && typeof cur === 'object' ? (cur.priceString || cur.formattedPrice || cur.price || cur.minPrice || cur.amount) : cur;
       var was = pr.wasPrice || pr.originalPrice || pr.listPrice || pr.strikethroughPrice;
       var wasText = was && typeof was === 'object' ? (was.priceString || was.formattedPrice || was.price || was.minPrice) : was;
@@ -1114,16 +1114,194 @@
     return out;
   }
 
-  async function generic(job) {
+  // ------------------------------------------------------------------ store families
+  // Shop platforms / store families whose search page we know the markup of (best effort, never verified against a
+  // live page here): Jumia, Magento, PrestaShop, Shopify, WooCommerce, Decathlon, Sephora, Zara + Avito listings.
+  // Every family falls back to embedded JSON state, JSON-LD and finally the generic extractor, so a layout change
+  // degrades to "generic", never to nothing. The "search page is not a product" guards (listing()) apply to all.
+  function S(sel, attrs) { return attrs ? { sel: sel, attrs: attrs, text: false } : { sel: sel }; }
+  var FAMILY_SPECS = {
+    jumia: {  // jumia.ma / .com.eg / .dz / .com.ng / .co.ke / .sn / .ci ...: article.prd > a.core
+      card: 'article.prd, article[class~="prd"]', link: ['a.core', 'a[href]'],
+      title: [S('h3.name'), S('.name'), S('a.core', ['data-gtm-name', 'data-name']), S('img', ['alt'])],
+      price: ['div.prc', '.prc', '[class~="prc"]'], old: ['div.old', '.old'], img: ['img.img', 'img'],
+      priceAttr: ['data-gtm-price', 'data-price'], brandAttr: ['data-gtm-brand', 'data-brand']
+    },
+    magento: {  // electroplanet.ma, kitea.com, bricoma.ma, marjane.ma, hmall.ma ...
+      card: 'li.product-item, .products-grid .product-item, .product-item', link: ['a.product-item-link', '.product-item-photo', 'a[href]'],
+      title: [S('.product-item-link'), S('.product-item-name'), S('img.product-image-photo', ['alt']), S('img', ['alt'])],
+      price: ['[data-price-type="finalPrice"] .price', '.special-price .price', '.price-box .price', 'span.price', '.price',
+        '[data-price-type="finalPrice"]'],
+      old: ['.old-price .price', '[data-price-type="oldPrice"] .price', '.old-price'],
+      img: ['img.product-image-photo', 'img'], priceAttr: ['data-price-amount']
+    },
+    prestashop: {
+      card: 'article.product-miniature, .product-miniature, .js-product-miniature', link: ['.product-title a', 'h2 a', 'h3 a', 'a.thumbnail', 'a[href]'],
+      title: [S('.product-title a'), S('.product-title'), S('h3'), S('h2'), S('img', ['alt'])],
+      price: ['.product-price-and-shipping .price', 'span.price', '.price', '[itemprop="price"]'],
+      old: ['.regular-price', '.product-price-and-shipping .regular-price'], img: ['img', '.thumbnail img'], priceAttr: ['content']
+    },
+    shopify: {
+      card: '.product-card, .grid-product, .card-wrapper, .product-item, li.grid__item, .collection-product, .product-grid-item, .grid-view-item',
+      link: ['a[href*="/products/"]'], urlRx: /\/products\//i,
+      title: [S('.product-card__title'), S('.grid-product__title'), S('.card__heading'), S('.product-item__title'),
+        S('.product-title'), S('h3'), S('h2'), S('img', ['alt'])],
+      price: ['.price-item--sale', '.price__sale .price-item', '.price-item--regular', '.price__current', '.product-price', '.price', '.money'],
+      old: ['.price__was', '.compare-price', '.price-item--regular s', 's .money', 's.price-item'], img: ['img']
+    },
+    woocommerce: {
+      card: 'li.product, ul.products li, .products .product', link: ['a.woocommerce-LoopProduct-link', 'a[href]'],
+      title: [S('.woocommerce-loop-product__title'), S('h2'), S('h3'), S('img', ['alt'])],
+      price: ['.price ins .amount', '.price .woocommerce-Price-amount', '.price .amount', '.price'], old: ['.price del .amount', '.price del'], img: ['img']
+    },
+    decathlon: {
+      card: '[data-testid="product-card"], .product-card, [class*="ProductCard"], article[class*="product" i], .dpb-models article',
+      link: ['a[href*="/p/"]', 'a[href*="-p-"]', 'a[href]'],
+      title: [S('[data-testid="product-title"]'), S('.product-title'), S('h2'), S('h3'), S('[class*="title" i]'), S('img', ['alt'])],
+      price: ['[data-testid="price"]', '[data-testid="product-price"]', '.price', '[class*="price" i]'], old: ['[class*="strike" i]', 's', 'del'],
+      img: ['img']
+    },
+    sephora: {
+      card: '[data-at="product_tile"], [data-comp*="ProductTile"], .product-tile, li.product-grid__item, .product-item',
+      link: ['a[href*="/p/"]', 'a[href*="/product"]', 'a[href]'],
+      title: [S('[data-at="sku_item_name"]'), S('.product-title'), S('.product-name'), S('h3'), S('h2'), S('[class*="name" i]'), S('img', ['alt'])],
+      price: ['[data-at="price"]', '.product-price', '.price', '[class*="price" i]'], old: ['.old-price', 'del', 's'], img: ['img']
+    },
+    zara: {
+      card: 'li.product-grid-product, .product-grid-product, li[class*="product-grid"]',
+      link: ['a.product-link', 'a[href*="-p"]', 'a[href]'],
+      title: [S('.product-grid-product-info__name'), S('h2'), S('h3'), S('a.product-link', ['aria-label']), S('img', ['alt'])],
+      price: ['.price-current__amount', '.money-amount__main', '.price__amount', '[class*="price" i]'], old: ['.price-old__amount', 'del', 's'], img: ['img']
+    }
+  };
+  // platforms recognised from the markup of ANY store (the generic extractor tries them first)
+  var PLATFORM_ORDER = ['magento', 'prestashop', 'woocommerce', 'shopify', 'jumia'];
+
+  function familyCards(spec) {
+    var out = [], seen = [];
+    qa(spec.card).slice(0, 150).forEach(function (card) {
+      if (seen.indexOf(card) >= 0 || txt(card).length > 2500 || isMediaCard(card)) return;
+      seen.push(card);
+      var a = (card.tagName && String(card.tagName).toLowerCase() === 'a' && card.getAttribute('href')) ? card : first(card, spec.link || ['a[href]']);
+      var href = a ? a.getAttribute('href') : null;
+      if (!href || (spec.urlRx && !spec.urlRx.test(href))) return;
+      var priceEl = first(card, spec.price || ['.price']);
+      var pt = priceEl ? txt(priceEl) : '';
+      if (priceEl && !/\d/.test(pt)) pt = attr(priceEl, ['content', 'data-price-amount', 'data-price']) || '';
+      if (!/\d/.test(pt) && spec.priceAttr) pt = attr(priceEl, spec.priceAttr) || attr(a, spec.priceAttr) || attr(card, spec.priceAttr) || '';
+      var oldEl = spec.old ? first(card, spec.old) : null;
+      var title = chooseTitle(titleCandidates(card, spec.title || []).concat([a.getAttribute('title'), a.getAttribute('aria-label')]), '');
+      if (!title) return;
+      out.push(item({
+        title: title, url: href, priceText: /\d/.test(pt) ? pt : null, originalText: oldEl ? txt(oldEl) : null,
+        image: imgSrc(first(card, spec.img || ['img'])), brand: spec.brandAttr ? (attr(a, spec.brandAttr) || attr(card, spec.brandAttr)) : null
+      }));
+    });
+    return out;
+  }
+  // the platform whose cards the page really shows (most items win)
+  function platformItems() {
+    var best = [];
+    PLATFORM_ORDER.forEach(function (k) {
+      var spec = FAMILY_SPECS[k];
+      if (qa(spec.card).length < 2) return;
+      var its = finalize(familyCards(spec));
+      if (its.length > best.length) best = its;
+    });
+    return best;
+  }
+  function platformCardCount() {
+    var n = 0;
+    PLATFORM_ORDER.forEach(function (k) { n = Math.max(n, qa(FAMILY_SPECS[k].card).length); });
+    return n;
+  }
+
+  // embedded JSON state of the usual front-end frameworks: Next.js, Nuxt, Redux / Apollo state, plain JSON scripts
+  var _states = { t: 0, v: null };
+  function allStates() {
+    if (_states.v && Date.now() - _states.t < 1500) return _states.v;  // the wait loops poll this every 300 ms
+    var out = stateObjects();
+    ['__NUXT__', '__INITIAL_STATE__', '__APOLLO_STATE__', '__REDUX_STATE__', '__INITIAL_DATA__'].forEach(function (k) {
+      try { if (root[k] && typeof root[k] === 'object' && out.indexOf(root[k]) < 0) out.push(root[k]); } catch (e) { /* */ }
+    });
+    qa('script[type="application/json"]').slice(0, 8).forEach(function (sc) {
+      var t = sc.textContent || '';
+      if (t.length < 2000000 && sc.id !== '__NEXT_DATA__') { var j = safeJSON(t); if (j && typeof j === 'object') out.push(j); }
+    });
+    _states = { t: Date.now(), v: out };
+    return out;
+  }
+  function stateItems() {
+    try { return fromState(allStates()); } catch (e) { return []; }
+  }
+
+  // Avito: classified listings are links to /fr/<city>/<category>/<title>_<id>.htm whose card shows the price in DH
+  var AVITO_LINK = /\/(?:fr|ar|en)\/[^?#]+\.htm(?:[?#]|$)|_\d{5,}\.htm/i;
+  function avitoItems() {
+    var out = [], seen = {};
+    qa('a[href]').slice(0, 600).forEach(function (a) {
+      var href = a.getAttribute('href') || '';
+      if (!AVITO_LINK.test(href)) return;
+      var key = abs(href);
+      if (!key || seen[key]) return;
+      var el = a, m = null;
+      for (var d = 0; d < 4 && el && el !== document.body; d++) {
+        m = PRICE_RX.exec(txt(el));
+        if (m) break;
+        el = el.parentElement;
+        if (el && qa('a[href]', el).filter(function (x) { return AVITO_LINK.test(x.getAttribute('href') || '') && abs(x.getAttribute('href')) !== key; }).length) break;
+      }
+      if (!m) return;
+      seen[key] = 1;
+      var card = el || a;
+      var title = chooseTitle(titleCandidates(card, [S('h3'), S('h2'), S('[class*="title" i]'), S('p'), S('img', ['alt'])])
+        .concat([a.getAttribute('title'), a.getAttribute('aria-label')]), '');
+      if (!title) title = clean(txt(a).replace(m[0], '')).slice(0, 120);
+      if (!title) return;
+      out.push(item({ title: title, url: href, priceText: m[0], image: imgSrc(q('img', card)) }));
+    });
+    return out;
+  }
+
+  function familySearch(key) {
+    return async function (job) {
+      job = job || root.__SA_JOB || {};
+      var spec = FAMILY_SPECS[key];
+      await waitFor(function () { return qa(spec.card).length > 0 || stateItems().length > 1; }, 8000);
+      await nudgeLazy();
+      var searchLike = isSearchPage(job);
+      var items = listing(finalize(familyCards(spec)), searchLike);
+      if (items.length < 2) items = listing(finalize(items.concat(platformItems())), searchLike);
+      if (items.length < 2) items = listing(finalize(items.concat(stateItems())), searchLike);
+      if (items.length < 2) items = listing(finalize(items.concat(fromLD())), searchLike);
+      return items;
+    };
+  }
+  async function avitoSearch(job) {
     job = job || root.__SA_JOB || {};
-    await waitFor(function () { return ldNodes().length || q('script#__NEXT_DATA__') || qa('img').length > 4; }, 5000);
+    await waitFor(function () { return avitoItems().length > 0 || stateItems().length > 1; }, 8000);
     await nudgeLazy();
     var searchLike = isSearchPage(job);
-    var items = listing(finalize(fromLD()), searchLike);
-    if (items.length < 2) {
-      var nd = scriptJSON('__NEXT_DATA__');
-      if (nd) items = listing(finalize(items.concat(fromState([nd]))), searchLike);
-    }
+    var items = listing(finalize(avitoItems()), searchLike);
+    if (items.length < 2) items = listing(finalize(items.concat(stateItems())), searchLike);
+    if (items.length < 2) items = listing(finalize(items.concat(fromLD())), searchLike);
+    return items;
+  }
+
+
+  async function generic(job) {
+    job = job || root.__SA_JOB || {};
+    // wait for the product cards themselves: a page with JSON-LD / images but no cards yet is still rendering (the old
+    // wait returned on the first JSON-LD block and read an empty skeleton: item_count 1 on Magento stores)
+    await waitFor(function () {
+      return platformCardCount() >= 2 || finalize(fromLD()).filter(function (it) { return it.price != null; }).length >= 2 ||
+        stateItems().length >= 2 || qa('img').length > 12;
+    }, 6000);
+    await nudgeLazy();
+    var searchLike = isSearchPage(job);
+    var items = listing(finalize(platformItems()), searchLike);
+    if (items.length < 2) items = listing(finalize(items.concat(fromLD())), searchLike);
+    if (items.length < 2) items = listing(finalize(items.concat(stateItems())), searchLike);
     if (items.length < 2) items = listing(finalize(items.concat(selectorCards())), searchLike);
     if (items.length < 2) items = listing(finalize(items.concat(heuristicCards(null))), searchLike);
     // a single product is only read from the page's own og / JSON-LD when this is NOT a search page (a store that
@@ -1150,7 +1328,11 @@
     aliexpress_search: aliexpressSearch, aliexpress_product: aliexpressProduct,
     ebay_search: ebaySearch, ebay_product: ebayProduct, google_shopping: googleShopping, walmart_search: walmartSearch,
     bestbuy_search: bestbuySearch, mediamarkt_search: mediamarktSearch, otto_search: ottoSearch,
-    steam_search: steamSearch, generic: generic, generic_product: genericProduct
+    steam_search: steamSearch, generic: generic, generic_product: genericProduct,
+    jumia_search: familySearch('jumia'), magento_search: familySearch('magento'), prestashop_search: familySearch('prestashop'),
+    shopify_search: familySearch('shopify'), woocommerce_search: familySearch('woocommerce'),
+    decathlon_search: familySearch('decathlon'), sephora_search: familySearch('sephora'), zara_search: familySearch('zara'),
+    avito_search: avitoSearch
   };
 
   var SRC_RANK = { page: 3, meta: 2, symbol: 1, unknown: 0 };
@@ -1239,6 +1421,7 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = { chooseTitle: chooseTitle, cleanTitleCandidate: cleanTitleCandidate, amazonCardTitle: amazonCardTitle, parseNumber: parseNumber, parsePrice: parsePrice, detectCurrency: detectCurrency, parseCount: parseCount,
       shippingSignal: shippingSignal, looksLikeSearchTitle: looksLikeSearchTitle, isSearchUrl: isSearchUrl,
-      samePage: samePage, keepListingItem: keepListingItem, aliPriceCurrency: aliPriceCurrency, googleMerchantUrl: googleMerchant, googlePriceToken: function (t) { var m = PRICE_TOKEN.exec(t || ''); return m ? m[0] : null; } };
+      samePage: samePage, keepListingItem: keepListingItem, aliPriceCurrency: aliPriceCurrency, googleMerchantUrl: googleMerchant, googlePriceToken: function (t) { var m = PRICE_TOKEN.exec(t || ''); return m ? m[0] : null; },
+      extractors: EXTRACTORS, familySpecs: FAMILY_SPECS, extract: extract };
   }
 })(typeof window !== 'undefined' ? window : this);

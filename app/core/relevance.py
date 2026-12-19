@@ -20,7 +20,8 @@ Everything here is deterministic and language-tolerant:
 
 import re
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
 
 # --------------------------------------------------------------------------- normalization
 _PUNCT = re.compile(r"[^\w\s+]", re.UNICODE)
@@ -1278,6 +1279,7 @@ class RelevanceVerdict:
     junk: str | None = None
     media: str | None = None
     variant: str | None = None  # same product, other colour / capacity / layout ("different capacity (128gb, ...)")
+    compat: str | None = None  # accessory-for-a-device queries: "fit" | "spam" | "misfit" (see compat_check)
 
     @property
     def close(self) -> bool:
@@ -1295,7 +1297,29 @@ class RelevanceVerdict:
 def judge(title: str, query: str, *, mode: str | None = None, brands: list[str] | None = None,
           must_have: list[str] | None = None, product_brand: str | None = None,
           urls: list[str] | None = None) -> RelevanceVerdict:
-    """Score one product title against the query. See the module docstring for the rules."""
+    """Score one product title against the query. See the module docstring for the rules. Queries of the form
+    "<accessory> for <device model>" additionally go through the compatibility judge (`compat_check`): a listing
+    that names another variant of the model (Pixel 9 Pro XL for a Pixel 9 Pro) is dropped, a keyword-stuffed
+    universal listing (>= 5 models / >= 3 brands) is only a CLOSE (tier 2) match."""
+    target = compat_target(query)
+    # "phone case for pixel 9 pro": the device named after "for" says it is a phone; a title "Case for Google Pixel 9
+    # Pro" must not be dropped for lacking the word "phone"
+    base_query = _COMPAT_GENERIC_RX.sub(" ", query).strip() if target else query
+    v = _judge_base(title, base_query or query, mode=mode, brands=brands, must_have=must_have,
+                    product_brand=product_brand, urls=urls)
+    if not target or v.tier == 0:
+        return v
+    kind, why = compat_check(title, target)
+    if kind == "misfit":
+        return replace(v, score=min(v.score, 0.3), reason=why, tier=0, compat="misfit")
+    if kind == "spam":
+        return replace(v, score=min(v.score, 0.58), reason=why, tier=TIER_CLOSE, compat="spam")
+    return replace(v, compat=kind) if kind else v
+
+
+def _judge_base(title: str, query: str, *, mode: str | None = None, brands: list[str] | None = None,
+                must_have: list[str] | None = None, product_brand: str | None = None,
+                urls: list[str] | None = None) -> RelevanceVerdict:
     mode = mode or query_mode(query, brands)
     qwords = set(content_tokens(query)) | {normalize(m) for m in (must_have or [])}
     terms = core_terms(query, brands)
@@ -1405,6 +1429,168 @@ def _judge_specific(title: str, query: str, terms: list[tuple[str, float]], titl
     reason = "same product" + (f", variant: {note}" if note else "")
     return RelevanceVerdict(round(score, 3), reason, mode, missing=missing, matched=matched, tier=TIER_EXACT,
                             variant=note)
+
+
+# --------------------------------------------------------------------------- accessory compatibility
+# "phone case for pixel 9 pro", "screen protector for iphone 15", "charger for macbook air m2": the accessory must
+# FIT the named device. A title lists the models it fits ("Pixel 9 Pro XL", "9/9 Pro", "Pixel 10 9 Pro XL 8A"); the
+# target model must be one of them with exactly the same variant words (Pixel 9 Pro != Pixel 9 Pro XL != Pixel 9),
+# and a title stuffed with many models / brands is a universal-spam listing.
+_COMPAT_FOR = {"for", "pour", "para", "fur", "fuer", "per", "fits", "fit"}
+_COMPAT_SKIP = {"my", "new", "the", "a", "an", "your", "mon", "ma", "mi", "mein", "meine", "le", "la", "el", "il",
+                "der", "die", "das", "compatible", "with", "avec", "con", "mit", "device", "phone", "smartphone"}
+_DEVICE_FAMILY_BRAND = {"pixel": "google", "iphone": "apple", "ipad": "apple", "macbook": "apple",
+                        "airpods": "apple", "galaxy": "samsung", "redmi": "xiaomi", "poco": "xiaomi",
+                        "xperia": "sony", "thinkpad": "lenovo", "surface": "microsoft", "zenfone": "asus",
+                        "rog": "asus", "moto": "motorola", "oneplus": "oneplus"}
+_BRAND_FAMILY = {"samsung": "galaxy", "google": "pixel"}  # "Samsung S24" == "Galaxy S24"
+_PHONE_BRANDS = {"google", "apple", "samsung", "oneplus", "huawei", "xiaomi", "oppo", "vivo", "motorola", "nokia",
+                 "sony", "realme", "honor", "lg", "tecno", "infinix", "nothing", "asus", "lenovo", "microsoft",
+                 "zte", "tcl", "hmd", "blackberry", "cat", "fairphone"}
+_DEVICE_VARIANTS = {"pro", "xl", "max", "plus", "ultra", "mini", "fold", "flip", "air", "lite", "fe", "se", "neo",
+                    "edge", "z", "prime", "go"}
+_GLUED_VARIANTS = ("pro", "max", "plus", "ultra", "xl", "fe", "a", "e", "t", "s")
+_MODEL_SPLIT = re.compile(r"[\s/&,|()\[\]+\-\u2013\u2014:;*]+")
+_NUM_ONLY = re.compile(r"^\d{1,3}$")
+_NUM_GLUED = re.compile(rf"^(\d{{1,3}})({'|'.join(_GLUED_VARIANTS)})$")
+_NUM_ALNUM = re.compile(r"^[a-z]{1,2}\d{1,3}[a-z]{0,2}$")
+SPAM_MODELS = 5
+SPAM_BRANDS = 3
+_COMPAT_GENERIC_RX = re.compile(r"\b(?:phone|smartphone|cellphone|mobile|cell)\s+(?=[a-z]+\s+(?:for|pour|para)\b)",
+                                re.IGNORECASE)
+_FAMILY_LABEL = {"iphone": "iPhone", "ipad": "iPad", "macbook": "MacBook", "airpods": "AirPods", "pixel": "Pixel"}
+_VARIANT_ORDER = ["z", "air", "pro", "max", "plus", "ultra", "xl", "mini", "fold", "flip", "lite", "fe", "se"]
+
+
+@dataclass(frozen=True)
+class DeviceModel:
+    family: str  # identity family: "pixel", "iphone", "galaxy", "macbook", a brand name ...
+    number: str  # "9", "15", "s24", "m2"
+    variants: frozenset[str]
+
+    def label(self) -> str:
+        fam = _FAMILY_LABEL.get(self.family, self.family.title() if len(self.family) > 3 else self.family.upper())
+        vs = sorted(self.variants, key=lambda v: (_VARIANT_ORDER.index(v) if v in _VARIANT_ORDER else 99, v))
+        return " ".join([fam, self.number.upper() if not self.number.isdigit() else self.number,
+                         *(v.title() if len(v) > 2 else v.upper() for v in vs)])
+
+
+def _model_tokens(text: str | None) -> list[str]:
+    return [t for t in _MODEL_SPLIT.split(strip_accents(str(text or "")).lower()) if t]
+
+
+def _num_token(tok: str) -> tuple[str, str | None] | None:
+    """A model-number token -> (number, glued variant or None): "9" "9a" "s24" "m2" "p30"; "5g" / "2024" -> None."""
+    if _NUM_ONLY.match(tok):
+        return tok, None
+    m = _NUM_GLUED.match(tok)
+    if m:
+        return m.group(1), m.group(2)
+    if _NUM_ALNUM.match(tok) and not _CAPACITY.match(tok) and not tok.endswith(("gb", "tb", "mm", "cm", "hz", "mp")):
+        return tok, None
+    return None
+
+
+def parse_device_models(text: str | None) -> tuple[list[DeviceModel], set[str]]:
+    """(the device models a text names, the phone brands it mentions). A family / brand word opens a context; the
+    number-ish tokens that follow are models, the variant words around a number belong to it ("9 Pro XL" -> pro,
+    xl; "Air M2" -> air); any other word closes the context."""
+    toks = _model_tokens(text)
+    models: list[DeviceModel] = []
+    brands: set[str] = set()
+    i, n = 0, len(toks)
+    while i < n:
+        t = toks[i]
+        fam = t if (t in _DEVICE_FAMILY_BRAND or t in _PHONE_BRANDS) else None
+        if not fam:
+            i += 1
+            continue
+        brand = _DEVICE_FAMILY_BRAND.get(fam, fam)
+        if brand in _PHONE_BRANDS:
+            brands.add(brand)
+        j = i + 1
+        while j < n and (toks[j] in _PHONE_BRANDS or toks[j] in _DEVICE_FAMILY_BRAND):  # "google pixel", "apple iphone"
+            nb = toks[j]
+            fam = nb if nb in _DEVICE_FAMILY_BRAND or fam in _PHONE_BRANDS else fam
+            brands.add(_DEVICE_FAMILY_BRAND.get(nb, nb))
+            j += 1
+        family = _BRAND_FAMILY.get(fam, fam)
+        pre: set[str] = set()
+        cur: list | None = None  # [number, variants]
+        runs: list[tuple[str, set[str]]] = []
+        while j < n:
+            tk = toks[j]
+            num = _num_token(tk) if tk not in _DEVICE_VARIANTS else None
+            if num:
+                if cur:
+                    runs.append((cur[0], cur[1]))
+                cur = [num[0], set(pre) if not runs and not cur else set()]
+                if num[1]:
+                    cur[1].add(num[1])
+            elif tk in _DEVICE_VARIANTS:
+                if cur is None:
+                    pre.add(tk)
+                elif tk in cur[1]:  # "9 Pro / Pro XL": the second "pro" opens a new model with the same number
+                    runs.append((cur[0], cur[1]))
+                    cur = [cur[0], {tk}]
+                else:
+                    cur[1].add(tk)
+            else:
+                break
+            j += 1
+        if cur:
+            runs.append((cur[0], cur[1]))
+        models.extend(DeviceModel(family, num_, frozenset(vs)) for num_, vs in runs)
+        i = max(j, i + 1)
+    return models, brands
+
+
+@lru_cache(maxsize=256)
+def compat_target(query: str) -> DeviceModel | None:
+    """The device model of an "<accessory> for <device model>" query, else None."""
+    toks = _model_tokens(query)
+    for i, t in enumerate(toks):
+        if t in _COMPAT_FOR and i > 0 and any(w in ACCESSORY_NOUNS for w in toks[:i]):
+            rest = [w for w in toks[i + 1:] if w not in _COMPAT_SKIP]
+            models, _ = parse_device_models(" ".join(rest))
+            if models:
+                return models[0]
+            return None
+    return None
+
+
+def compat_check(title: str, target: DeviceModel) -> tuple[str | None, str]:
+    """('fit' | 'misfit' | 'spam' | None, reason). None = the title does not say which models it fits (left to the
+    normal term matching). 'misfit' = it names the target's model number with other variant words only (Pixel 9
+    Pro XL / Pixel 9 for a Pixel 9 Pro). 'spam' = it fits the target but lists >= SPAM_MODELS distinct models or
+    >= SPAM_BRANDS phone brands (universal keyword stuffing)."""
+    models, brands = parse_device_models(title)
+    distinct = set(models)
+    fits = target in distinct
+    if not fits:  # the model string followed by something that is not a variant word ("Pixel 9 Pro Magnetic Case")
+        toks = _model_tokens(title)
+        seq = [target.number, *sorted(target.variants)]
+        for i in range(len(toks)):
+            if toks[i] == target.family or _BRAND_FAMILY.get(toks[i]) == target.family:
+                window: list[str] = []
+                k = i + 1
+                while k < len(toks) and (toks[k] in _DEVICE_VARIANTS or _num_token(toks[k])) and len(window) < 8:
+                    window.append(toks[k])
+                    k += 1
+                if sorted(window) == sorted(seq):
+                    fits = True
+                    break
+    spam = len(distinct) >= SPAM_MODELS or len(brands) >= SPAM_BRANDS
+    if fits:
+        if spam:
+            return "spam", (f"universal listing ({len(distinct)} models, {len(brands)} brands), "
+                            f"not made for {target.label()}")
+        return "fit", f"fits {target.label()}"
+    same_number = [m for m in distinct if m.family == target.family and m.number == target.number]
+    if same_number:
+        got = same_number[0]
+        return "misfit", f"fits {got.label()}, not {target.label()}"
+    return None, ""
 
 
 # --------------------------------------------------------------------------- dedupe

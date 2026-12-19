@@ -161,8 +161,21 @@ def _history_item(m: dict) -> dict:
     clarify = (m.get("metadata") or {}).get("clarify") if m["role"] == "assistant" else None
     if isinstance(clarify, dict):
         item["clarify"] = clarify
-    if m["role"] == "assistant" and (m.get("metadata") or {}).get("type"):
-        item["type"] = m["metadata"]["type"]
+    meta = m.get("metadata") or {}
+    if m["role"] == "assistant" and meta.get("type"):
+        item["type"] = meta["type"]
+        # what the conversation state needs (app/core/convo.py): which message, its state, what it asked for
+        item["id"] = m.get("id")
+        if meta.get("state"):
+            item["state"] = meta["state"]
+        if meta.get("guidance"):
+            item["guidance"] = meta["guidance"]
+        if isinstance(meta.get("location"), dict):
+            item["location"] = meta["location"]
+        if meta["type"] == "research_offer" and isinstance(meta.get("offer"), dict):
+            item["offer"] = {k: meta["offer"].get(k) for k in ("query", "refines", "constraints")}
+        if m.get("search_id"):
+            item["search_id"] = m["search_id"]
     return item
 
 

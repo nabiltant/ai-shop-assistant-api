@@ -20,7 +20,15 @@ from app.core import markets as markets_mod
 from app.core.executors import api_anything, cache, hermes, page_images
 from app.core.executors.base import Blocked, TaskSpec, Unavailable
 from app.core.lang import country_name
-from app.core.regions import CURRENCY_REGION, EUROZONE, pick_providers, shopping_region, store_currency
+from app.core.regions import (
+    CURRENCY_REGION,
+    EUROZONE,
+    cc,
+    intent_location,
+    pick_providers,
+    shopping_region,
+    store_currency,
+)
 from app.core.schemas import DiscoverResult, Intent, result_model
 from app.db import repo
 from app.db.postgrest import db, eq, gte
@@ -29,6 +37,7 @@ log = logging.getLogger(__name__)
 
 UNPRICED_READ_MAX = 6  # listings without a price that get a phone product job (first answer stays fast)
 UNPRICED_MIN_ITEMS = 3  # relevant items without a single price -> the market counts a failure
+LOCAL_DEVICE_PROBES = 2  # never-tried local stores probed on the user's phone at the start of a search
 
 # Store choice per user lives in app/core/regions.py (re-exported here for older imports).
 __all__ = ["CURRENCY_REGION", "EUROZONE", "pick_providers", "shopping_region"]
@@ -133,18 +142,27 @@ class SearchRun:
         intent_mod.set_mode(self.intent)
         self.currency = profile.get("currency") or self.intent.currency or "EUR"
         self.country = shopping_region(profile.get("country"), self.currency)
+        # location constraint ("in Morocco", "in Casablanca"; Intent.location, may be absent): the shopping country of
+        # THIS search - store selection, shipping checks and ranking use it; a city only shows in texts
+        self.location = intent_location(self.intent, search.get("intent"))
+        self.profile_country = self.country
+        self.foreign_location = bool(self.location and self.location["country"] != cc(self.country))
+        if self.location:
+            self.country = self.location["country"]
         self.product_ids: list[str] = []
         self._rank_lock = asyncio.Lock()
         self._rank_scheduled = False
         self._d_planned = self._d_done = self._e_planned = self._e_done = 0
         self._enriching: set[str] = set()
         self._images_planned: set[str] = set()  # products with an images task already running
-        self.where = country_name(profile.get("country"))  # "Morocco": only ever said generically
+        self.where = country_name(self.country if self.location else profile.get("country"))  # "Morocco": generic
         self._discover_tasks: set[asyncio.Task] = set()
         self._enrich_tasks: set[asyncio.Task] = set()
         self._bg: set[asyncio.Task] = set()
         self.settings = get_settings()
-        self.device = device_fetch.device_available(profile)  # smart browsing: the user's phone loads the pages
+        # smart browsing: the user's phone loads the pages (not for a place the phone is not in: it would be localized
+        # for the wrong country)
+        self.device = device_fetch.device_available(profile) and not self.foreign_location
         # data-driven stores (app/core/markets.py); None until run() loaded them (or the table is missing)
         self.market_rows: list[dict] | None = None
         self.selection: markets_mod.Selection | None = None
@@ -219,6 +237,8 @@ class SearchRun:
     def _pick(self, providers: list[dict], country: str | None, currency: str, limit: int) -> list[dict]:
         """Stores for this search: the market rows of the user's country when there are any, else regions.py."""
         lang = device_fetch.user_language(self.profile)  # CH / BE: the language picks the affinity order
+        if self.location:
+            country = self.location["country"]  # the place the user asked for, not the profile country
         if not self.market_rows:
             return pick_providers(providers, country, currency, limit, language=lang)
         sel = markets_mod.select_markets(providers, self.market_rows, country, currency, self.device, limit,
@@ -226,8 +246,12 @@ class SearchRun:
         self.selection = sel
         return sel.providers
 
+    def _store_country(self) -> str | None:
+        """The country whose stores this search uses: the asked location, else the profile country."""
+        return self.location["country"] if self.location else self.profile.get("country")
+
     def pick_providers(self) -> list[dict]:
-        return self._pick(self.providers, self.profile.get("country"), self.currency,
+        return self._pick(self.providers, self._store_country(), self.currency,
                           self.settings.max_providers_per_search)
 
     # ---- ranking / results
@@ -237,7 +261,8 @@ class SearchRun:
         so a product that an earlier, thinner wave put in the top 10 is removed again when better ones arrive."""
         async with self._rank_lock:
             products, offers = await repo.products_with_offers(self.product_ids)
-            ranked = ranking.rank(products, offers, self.providers_by_id, self.intent, self.currency, self.country)
+            ranked = ranking.rank(products, offers, self.providers_by_id, self.intent, self.currency, self.country,
+                                  location=self.location)
             ranked = ranked[: ranking.result_cap()]  # belt and braces: never more than 10 cards
             if ranked:
                 await db.insert("search_results", [
@@ -473,11 +498,27 @@ class SearchRun:
             on_item = self._on_item(spec)
             for it in good:
                 await on_item(it)
+        if via == "device" and not clean and error == "timeout":
+            return  # the phone never answered: nothing is learned about the store
         outcome = "ok" if good else ("neutral" if clean else "fail")
         await markets_mod.record_market_result(
             provider["id"], row["country"], outcome, items=len(clean),
             relevance=(len(good) / len(clean) if clean else None), error=error or "no products", via=via,
+            hint="blocked" if outcome == "fail" and error == "blocked" else None,
             products=len({i.url for i in good if i.price is not None and i.url}) if good else None)
+
+    def _local_probe_targets(self) -> list[tuple[dict, dict]]:
+        """Up to LOCAL_DEVICE_PROBES local markets of the user's own country that were never tried on a phone
+        (blocked / dead / unproven on the server) and are due: the user's phone is a real local IP, the server's is
+        not. Never from a phone of another country (a foreign location disables the phone path)."""
+        if not (self.device and not self.foreign_location and self.market_rows and self.settings.markets_explore):
+            return []
+        skip = set(self._used_ids)
+        if self.selection and self.selection.explore:
+            skip.add(self.selection.explore["id"])
+        return markets_mod.device_reprobe_targets(self.market_rows, self.providers_by_id, self.country,
+                                                  datetime.now(UTC), only_untried=True, exclude=skip,
+                                                  limit=LOCAL_DEVICE_PROBES)
 
     async def _explore_fetch(self, provider: dict, query: str) -> tuple[list[dict], str | None, str | None]:
         s = self.settings
@@ -493,7 +534,9 @@ class SearchRun:
                         else None
                 finally:
                     await runner
-                return (payload or {}).get("items") or [], "device", (done or {}).get("error") or "timeout"
+                failed = not done or done.get("status") != "done"
+                return (payload or {}).get("items") or [], "device", (
+                    (done or {}).get("error") or ("timeout" if failed else None))
         if s.api_anything_enabled and provider.get("setup_status") in ("active", "partial"):
             data = await api_anything.run(self._spec("discover", provider, query=query), timeout=s.discover_timeout_s)
             return (data.data or {}).get("items") or [], "server", None
@@ -626,6 +669,11 @@ class SearchRun:
             # not part of `tasks`: the exploration probe never extends the wait window below
             prov = self.providers_by_id.get(sel.explore["id"], sel.explore)
             self._track(asyncio.create_task(self._explore(prov, sel.explore_row, terms)), self._bg)
+        for prov, mrow in self._local_probe_targets():
+            # local stores the server cannot load: probed on this user's phone in parallel (never awaited here, never
+            # delays the answer; shown only when the market is active and the products pass the gate)
+            self._track(asyncio.create_task(self._explore(self.providers_by_id.get(prov["id"], prov), mrow, terms)),
+                        self._bg)
         # Quorum: wait for the first store (up to wait_s), then give the others a short grace period.
         # Stragglers keep running and keep streaming products into the app; they just don't hold up the answer.
         t0 = time.monotonic()
@@ -639,11 +687,11 @@ class SearchRun:
         """Stores of the user's market list the first wave did not use, best first (same local / global rules)."""
         limit = max(len(self.providers), 1)
         if self.market_rows:
-            cand = markets_mod.select_markets(self.providers, self.market_rows, self.profile.get("country"),
+            cand = markets_mod.select_markets(self.providers, self.market_rows, self._store_country(),
                                               self.currency, self.device, limit,
                                               language=device_fetch.user_language(self.profile)).providers
         else:
-            cand = pick_providers(self.providers, self.profile.get("country"), self.currency, limit,
+            cand = pick_providers(self.providers, self._store_country(), self.currency, limit,
                                   language=device_fetch.user_language(self.profile))
         out = [p for p in cand if p["id"] not in self._used_ids]
         if self.device:  # server-blocked stores only when the phone can load them

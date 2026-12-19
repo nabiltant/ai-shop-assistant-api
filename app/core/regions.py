@@ -495,3 +495,79 @@ def pick_providers(providers: list[dict], country: str | None, currency: str | N
         if p not in chosen:
             chosen.append(p)
     return sorted(chosen, key=eligible.index)
+
+
+# ----------------------------------------------------------------------------------------------- location constraint
+# "in Morocco" / "in Casablanca" (Intent.location, added by the chat agent): the user wants stores of THAT place,
+# whatever country their profile says. A city resolves to its country (stores / shipping / ranking use the country;
+# the city only shows in texts).
+COUNTRY_BY_NAME = {
+    "morocco": "MA", "maroc": "MA", "marruecos": "MA", "marokko": "MA", "المغرب": "MA", "algeria": "DZ",
+    "algerie": "DZ",
+    "tunisia": "TN", "tunisie": "TN", "egypt": "EG", "egypte": "EG", "germany": "DE", "deutschland": "DE",
+    "allemagne": "DE", "austria": "AT", "switzerland": "CH", "suisse": "CH", "france": "FR", "belgium": "BE",
+    "belgique": "BE", "netherlands": "NL", "holland": "NL", "spain": "ES", "espagne": "ES", "espana": "ES",
+    "portugal": "PT", "italy": "IT", "italie": "IT", "italia": "IT", "ireland": "IE", "uk": "GB",
+    "united kingdom": "GB", "england": "GB", "britain": "GB", "usa": "US", "us": "US", "united states": "US",
+    "america": "US", "canada": "CA", "mexico": "MX", "brazil": "BR", "brasil": "BR", "india": "IN",
+    "uae": "AE", "emirates": "AE", "united arab emirates": "AE", "saudi arabia": "SA", "saudi": "SA", "turkey": "TR",
+    "turkiye": "TR", "poland": "PL", "sweden": "SE", "japan": "JP", "australia": "AU", "singapore": "SG",
+    "senegal": "SN", "nigeria": "NG", "kenya": "KE", "south africa": "ZA", "ghana": "GH", "qatar": "QA",
+    "kuwait": "KW", "jordan": "JO", "lebanon": "LB", "pakistan": "PK", "china": "CN", "greece": "GR",
+    "romania": "RO", "denmark": "DK", "norway": "NO", "ivory coast": "CI",
+}
+CITY_COUNTRY = {
+    "casablanca": "MA", "rabat": "MA", "marrakech": "MA", "marrakesh": "MA", "fes": "MA", "fez": "MA", "tangier": "MA",
+    "tanger": "MA", "agadir": "MA", "meknes": "MA", "oujda": "MA", "kenitra": "MA", "tetouan": "MA", "sale": "MA",
+    "algiers": "DZ", "alger": "DZ", "oran": "DZ", "tunis": "TN", "sfax": "TN", "cairo": "EG", "alexandria": "EG",
+    "berlin": "DE", "munich": "DE", "hamburg": "DE", "cologne": "DE", "frankfurt": "DE", "vienna": "AT",
+    "zurich": "CH", "geneva": "CH", "paris": "FR", "lyon": "FR", "marseille": "FR", "toulouse": "FR",
+    "brussels": "BE", "amsterdam": "NL", "madrid": "ES", "barcelona": "ES", "lisbon": "PT", "rome": "IT",
+    "milan": "IT", "london": "GB", "manchester": "GB", "dublin": "IE", "new york": "US", "los angeles": "US",
+    "chicago": "US", "toronto": "CA", "dubai": "AE", "abu dhabi": "AE", "riyadh": "SA", "jeddah": "SA",
+    "istanbul": "TR", "ankara": "TR", "dakar": "SN", "lagos": "NG", "nairobi": "KE", "johannesburg": "ZA",
+    "mumbai": "IN", "delhi": "IN", "tokyo": "JP", "sydney": "AU", "singapore city": "SG",
+}
+
+
+def _norm_place(text: str | None) -> str:
+    import unicodedata
+
+    t = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode() if text and re.search(
+        r"[A-Za-z]", str(text)) else str(text or "")
+    return re.sub(r"\s+", " ", t.strip().lower().strip(".,"))
+
+
+def place_country(text: str | None) -> str | None:
+    """ISO-2 country of a place name / code ("Morocco", "MA", "Casablanca", "maroc") or None."""
+    t = _norm_place(text)
+    if not t:
+        return None
+    if t in COUNTRY_BY_NAME:
+        return COUNTRY_BY_NAME[t]
+    if t in CITY_COUNTRY:
+        return CITY_COUNTRY[t]
+    return cc(t) if len(t) == 2 and t.isalpha() else None
+
+
+def resolve_location(location) -> dict | None:
+    """Intent.location ({country, city?, text}: a dict or an object, any part may be missing) ->
+    {"country": ISO-2, "city": str | None, "text": str} or None when it names no known place."""
+    if not location:
+        return None
+    get = location.get if isinstance(location, dict) else lambda k, d=None: getattr(location, k, d)
+    country_raw, city, text = get("country"), get("city"), get("text")
+    country = place_country(country_raw) or (place_country(city) if city else None) or place_country(text)
+    if not country:
+        return None
+    city_s = str(city).strip() if city and _norm_place(city) not in COUNTRY_BY_NAME else None
+    return {"country": country, "city": city_s or None, "text": str(text or country_raw or city or country)}
+
+
+def intent_location(intent, raw_intent: dict | None = None) -> dict | None:
+    """The resolved location of an intent. Read defensively: the field may not exist on the Intent model (older
+    schema), then the raw stored intent dict is used."""
+    loc = getattr(intent, "location", None)
+    if not loc and isinstance(raw_intent, dict):
+        loc = raw_intent.get("location")
+    return resolve_location(loc)

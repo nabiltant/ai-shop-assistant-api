@@ -169,6 +169,11 @@ _MEASURE = re.compile(r"\b(\d+(?:[.,]\d+)?)\s*(l|lt|liters?|litres?|ml|gb|tb|inc
 _COLORS = ["black", "white", "red", "blue", "green", "grey", "gray", "pink", "purple", "yellow", "orange",
            "silver", "gold", "beige", "brown", "navy", "rose gold", "olive", "khaki", "camo", "transparent"]
 _COLOR = re.compile(r"\b(" + "|".join(_COLORS) + r")\b", re.I)
+_CONDITION = re.compile(r"\b(original|genuine|authentic|refurbished|renewed|second[- ]hand|used|brand[- ]new|"
+                        r"open[- ]box)\b|^\W*(new|neuf|used|occasion)\W*$", re.I)
+_CONDITION_NAME = {"genuine": "original", "authentic": "original", "second hand": "used", "second-hand": "used",
+                   "brand new": "new", "brand-new": "new", "neuf": "new", "occasion": "used", "renewed": "refurbished",
+                   "open box": "refurbished", "open-box": "refurbished"}
 _COMPARATIVE = {"bigger": "large", "larger": "large", "smaller": "compact", "lighter": "lightweight",
                 "quieter": "quiet", "stronger": "durable", "sturdier": "durable", "longer": "long",
                 "thinner": "slim", "slimmer": "slim", "faster": "fast", "warmer": "warm", "softer": "soft",
@@ -345,6 +350,11 @@ def _refine(text: str, sig: intent_mod.Signals, base: Intent, ctx: ConversationC
                 "mah": "mAh", "hz": "Hz"}.get(unit, unit)
         must.append(f"{m.group(1).replace(',', '.')}{'' if unit in ('L', 'GB', 'TB', 'W') else ' '}{unit}".strip())
     must += [c.lower() for c in _COLOR.findall(text)]
+    for m in _CONDITION.finditer(text):  # "original", "used", "refurbished", "brand new"
+        cond = (m.group(1) or m.group(2)).lower()
+        cond = _CONDITION_NAME.get(cond, cond)
+        if cond not in must:
+            must.append(cond)
     must += [_COMPARATIVE[c.lower()] for c in _COMPARATIVE_RE.findall(text)]
     for m in _WITH.finditer(text):
         f = _clean_feature(m.group("f"))
@@ -523,6 +533,8 @@ def refine_text(intent: Intent, what: str) -> str:
         head = f"Want me to look for more {product} options{budget}?"
     else:
         head = f"Want me to look for {product}{with_}{budget}?"
+    if intent.location and intent.location.text and change != "location":
+        head = head[:-1] + f" in {_b(intent.location.text)}?"
     return head + " I'll compare prices, specs and reviews across trusted stores."
 
 

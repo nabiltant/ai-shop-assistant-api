@@ -364,12 +364,14 @@ class Verdict:
     products: int = 0  # DISTINCT product urls with a price (search pages never count): promotion needs >= 3
 
 
-async def device_search(provider: dict, profile: dict, query: str) -> list[dict] | None:
-    """Items the user's phone loads for this store's search page (None: no job possible / no answer)."""
+async def device_search_state(provider: dict, profile: dict, query: str) -> tuple[list[dict] | None, str, str | None]:
+    """Items the user's phone loads for this store's search page + what happened: (items | None, state, error) with
+    state ok | empty | blocked (403 / bot check ON THE PHONE) | error (the page failed) | timeout (no answer: the phone
+    went away, says nothing about the store) | nojob (no job possible for this store)."""
     s = get_settings()
     job = device_fetch.build_job(provider, profile, "search", query=query)
     if not job:
-        return None
+        return None, "nojob", None
     rows = await device_fetch.create_jobs(profile["id"], None, [job], s.device_fetch_job_ttl_s)
     waiter = device_fetch.JobWaiter([rows[0]["id"]], s.device_fetch_wait_s, s.device_fetch_poll_s)
     runner = asyncio.create_task(waiter.run())
@@ -377,37 +379,57 @@ async def device_search(provider: dict, profile: dict, query: str) -> list[dict]
         done = await waiter.wait(rows[0]["id"])
     finally:
         await runner
-    if not done or done.get("status") != "done":
-        return None
-    return ((await device_fetch.take_result(rows[0]["id"])) or {}).get("items") or []
+    if not done or done.get("status") == "expired":
+        return None, "timeout", (done or {}).get("error")
+    if done.get("status") != "done":
+        err = str(done.get("error") or "")
+        return None, "blocked" if "block" in err.lower() or "403" in err else "error", err or None
+    items = ((await device_fetch.take_result(rows[0]["id"])) or {}).get("items") or []
+    return items, "ok" if items else "empty", None
 
 
-async def probe(provider: dict, country: str | None, profile: dict | None, query: str) -> Verdict:
+async def device_search(provider: dict, profile: dict, query: str) -> list[dict] | None:
+    """Items the user's phone loads for this store's search page (None: no job possible / no answer)."""
+    items, state, _ = await device_search_state(provider, profile, query)
+    return items if state in ("ok", "empty") else None
+
+
+async def probe(provider: dict, country: str | None, profile: dict | None, query: str, *,
+                use_server: bool = True) -> Verdict:
     """Cheapest check first: the phone (when one of the country is online and the store has a job) and plain
-    server HTTP, both 0 tokens. ok = at least one result passes the relevance gate for `query`."""
+    server HTTP, both 0 tokens. ok = at least one result passes the relevance gate for `query`.
+    `use_server=False`: the phone only (the re-probe of a store the server is refused by: no point asking it again).
+    A phone that never answered gives kind "skipped" there (nothing is learned about the store)."""
     v = Verdict()
     items_by_path: dict[str, list[dict]] = {}
+    dev_state, dev_error = "nojob", None
     if profile and device_fetch.supported(provider):
         try:
-            items = await device_search(provider, profile, query)
+            items, dev_state, dev_error = await device_search_state(provider, profile, query)
             if items:
                 items_by_path["device"] = items
         except Exception as e:  # noqa: BLE001
+            dev_state = "timeout"
             log.info("device probe of %s failed: %s", provider["id"], type(e).__name__)
-    if provider.get("search_url_template"):
+    if use_server and provider.get("search_url_template"):
         p = await markets.probe_server(provider, query, country, get_settings().discover_timeout_s)
         v.server_state, v.error = p.state, p.error
         if p.items:
             items_by_path["server"] = p.items
     elif "device" not in items_by_path:
-        v.error = "no search url template and no device result"
+        v.error = "no search url template and no device result" if use_server else dev_error or f"phone: {dev_state}"
     if not items_by_path:
-        if v.server_state == "blocked":
+        if v.server_state == "blocked" or dev_state == "blocked":
             v.kind = "blocked"
+            v.error = v.error if v.server_state == "blocked" else f"phone: {dev_error or 'blocked'}"
         elif v.error == "ConnectError":
             v.kind = "dead"  # the host does not resolve / refuses connections
+        elif not use_server and dev_state in ("timeout", "nojob"):
+            v.kind = "skipped"
+        elif not use_server and dev_state == "error":
+            v.kind = "error"
         else:
-            v.kind = "empty" if v.server_state == "empty" else "error"
+            v.kind = "empty" if (v.server_state == "empty" or dev_state == "empty") else "error"
         return v
     v.via = "both" if len(items_by_path) == 2 else next(iter(items_by_path))
     best = max(items_by_path.values(), key=len)
@@ -422,14 +444,15 @@ async def probe(provider: dict, country: str | None, profile: dict | None, query
     return v
 
 
-async def probe_queries(provider: dict, country: str | None, profile: dict | None, queries: list[str]) -> Verdict:
+async def probe_queries(provider: dict, country: str | None, profile: dict | None, queries: list[str], *,
+                        use_server: bool = True) -> Verdict:
     """Probe with the store's canned queries (two, relevant to its category): stops at the first relevant result or
     at a blocked / unreachable store (more queries would not change that); "extractor" when products came back
     for a query but none was relevant (our extraction does not fit the store)."""
     last = Verdict()
     extractor: Verdict | None = None
     for q in queries[:2] or [markets.canned_query(country)]:
-        last = await probe(provider, country, profile, q)
+        last = await probe(provider, country, profile, q, use_server=use_server)
         if last.ok or last.kind in ("blocked", "dead"):
             return last
         if last.kind == "extractor":
@@ -442,8 +465,16 @@ async def _apply_probe(provider: dict, row: dict, v: Verdict) -> dict | None:
     after ONBOARD_DEAD_AFTER_ERRORS tries, products-but-none-relevant on an unproven store -> `needs_extractor` in
     the notes and NOT promoted; the reason stays in `last_error` (GET /v1/admin/markets)."""
     unproven = row.get("status") in ("candidate", "testing")
-    if v.ok:
+    thin = (v.ok and v.via in ("device", "both") and v.products < markets.PROMOTE_MIN_PRODUCTS
+            and row.get("status") in ("blocked", "dead"))
+    if v.ok and not thin:
         outcome, hint = "ok", None
+    elif thin:
+        # the phone got through but fewer than 3 distinct priced product urls came back: our extraction does not fit
+        # this store yet (a search page is not a product). Never promoted from that; the reason stays visible.
+        outcome, hint = "extractor", None
+        v.error = (f"phone loaded the store but only {v.products} priced product url(s) "
+                   f"(need {markets.PROMOTE_MIN_PRODUCTS})")
     elif v.kind == "extractor" and unproven:
         outcome, hint = "extractor", None
     else:
@@ -451,6 +482,46 @@ async def _apply_probe(provider: dict, row: dict, v: Verdict) -> dict | None:
     return await markets.record_market_result(
         provider["id"], row["country"], outcome, items=v.items, relevance=v.relevance,
         error=v.error, via=v.via, hint=hint, products=v.products if v.ok else None)
+
+
+async def online_device_profiles(limit: int = 40) -> dict[str, dict]:
+    """country -> the profile of ONE user of that country whose phone is online (heartbeat within the window)."""
+    s = get_settings()
+    if not s.device_fetch:
+        return {}
+    cutoff = _iso(_now() - timedelta(seconds=s.device_fetch_online_s))
+    try:
+        rows = await db.select("profiles", filters={"device_fetch_enabled": eq(True), "device_seen_at": gte(cutoff)},
+                               limit=limit)
+    except Exception:  # noqa: BLE001
+        return {}
+    out: dict[str, dict] = {}
+    for prof in rows:
+        c = device_fetch.user_country(prof)
+        if c and c not in out and device_fetch.device_available(prof):
+            out[c] = prof
+    return out
+
+
+async def reprobe_device_market(provider: dict, row: dict, profile: dict) -> str | None:
+    """One server-blocked / unproven market through a phone of its own country: BOTH canned category queries
+    (phone only), every result judged and recorded with via='device'. Returns "ok" / "fail", or None when the phone
+    never answered (nothing recorded)."""
+    country = row["country"]
+    queries = markets.canned_queries(country, markets.market_categories(row))[:2]
+    cur, outcome = row, None
+    for q in queries:
+        v = await probe(provider, country, profile, q, use_server=False)
+        if v.kind == "skipped":
+            continue
+        if not v.ok:
+            v.via = "device"  # a failure of the phone path (403 on the phone too) belongs to the device counters
+        rec = await _apply_probe(provider, cur, v)
+        cur = rec or cur
+        outcome = "ok" if v.ok and outcome != "fail" else ("fail" if not v.ok else outcome)
+        if v.kind in ("blocked", "dead"):
+            break  # a second query would not change that
+    return outcome
 
 
 # --------------------------------------------------------------------------- the job
@@ -686,8 +757,9 @@ async def recheck_market(row: dict, provider: dict) -> str | None:
     if v is None and (row.get("search_url_template") or provider.get("search_url_template")):
         prov = {**provider, "search_url_template": row.get("search_url_template")
                 or provider.get("search_url_template")}
+        unproven = row.get("status") in ("blocked", "dead", "candidate", "testing")
         v = await probe_queries(prov, country, await device_profile(country)
-                                if row.get("via") in ("device", "both") else None, queries)
+                                if row.get("via") in ("device", "both") or (unproven and country) else None, queries)
     elif v is None and row.get("via") in ("device", "both"):
         prof = await device_profile(country)
         if prof:
@@ -703,7 +775,7 @@ async def recheck_market(row: dict, provider: dict) -> str | None:
 
 async def markets_tick() -> dict:
     """Cron (every 15 min): re-check due markets (a few per run), then resume / refresh due onboardings."""
-    out = {"checked": 0, "ok": 0, "onboard_queued": 0, "foreign_locals": 0}
+    out = {"checked": 0, "ok": 0, "onboard_queued": 0, "foreign_locals": 0, "device_probed": 0, "device_ok": 0}
     if not markets.available():
         return out
     s = get_settings()
@@ -711,6 +783,13 @@ async def markets_tick() -> dict:
         out["foreign_locals"] = len(await markets.audit_foreign_locals())
     except Exception:  # noqa: BLE001
         log.exception("market audit failed")
+    try:  # server-blocked markets (HTTP 403 from the data-centre IP): the phone of a user of that country tries them
+        for c, prof in list((await online_device_profiles()).items())[:3]:
+            res = await markets.reprobe_via_device(c, limit=markets.DEVICE_REPROBE_BATCH, profile=prof)
+            out["device_probed"] += res["probed"]
+            out["device_ok"] += res["ok"]
+    except Exception:  # noqa: BLE001
+        log.exception("device re-probe failed")
     due = await markets.due_markets(s.markets_tick_batch * 3)
     provs = {p["id"]: p for p in await repo.providers()}
     for row in due:

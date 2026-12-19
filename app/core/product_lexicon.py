@@ -527,6 +527,8 @@ def extract_product(message: str, history: list[dict] | None = None, language: s
         return Extraction()
     if intent_mod._budget(text)[0] is not None:
         text = intent_mod._strip_budget(text)
+    if is_location_only(text):  # "In Morocco", "pour le Maroc": a place, there is NO product in it
+        return Extraction(reason="location only", requested=True)
     if any(p.search(text) for p in _DISCOVERY_RE):
         return Extraction(kind="discovery", verdict="discovery", confidence=0.9, reason="discovery request")
     wrapped = relevance.strip_wrappers(text)  # "Do research about X" / "what do you think of X" -> "X"
@@ -735,3 +737,195 @@ _REFRESH = re.compile(r"^\W*(?:refresh(?:\s+(?:the\s+)?results?)?|search\s+again
 
 def is_refresh_request(message: str) -> bool:
     return bool(_REFRESH.match(message.strip()))
+
+
+# ------------------------------------------------------------------ places: a location is a CONSTRAINT, never a product
+# "In Morocco", "available in Casablanca", "do you ship to Germany", "pour le Maroc", "fi lmaghrib".
+# `is_location_only(message)` -> the place when the message names nothing else; `extract_location(message)` -> the
+# place named inside a product request; `strip_location(message)` -> the message without the place wording.
+_PLACE_INDEX: dict[tuple[str, ...], tuple[str | None, str | None, str]] = {}  # tokens -> (iso, city, display)
+
+
+def _place(iso: str | None, display: str, *names: str, city: bool = False) -> None:
+    for n in (display.lower(), *names):
+        key = tuple(_PLACE_TOKEN.findall(n.lower().replace("’", "'")))
+        if key:
+            _PLACE_INDEX[key] = (iso, display if city else None, display)
+
+
+_PLACE_TOKEN = re.compile(r"[^\W_][\w'’+\-]*", re.UNICODE)
+
+for _iso, _disp, _names in (
+    ("MA", "Morocco", "maroc marruecos marokko morroco marocco المغرب بالمغرب للمغرب lmaghrib lmaghreb lmghrib "
+                      "elmaghrib maghrib morrocco"),
+    ("DZ", "Algeria", "algerie algérie argelia الجزائر dzayer algerien"),
+    ("TN", "Tunisia", "tunisie tunez تونس"),
+    ("EG", "Egypt", "egypte egipto مصر ägypten"),
+    ("LY", "Libya", "libye libia ليبيا"),
+    ("MR", "Mauritania", "mauritanie موريتانيا"),
+    ("SN", "Senegal", "sénégal senegal"),
+    ("NG", "Nigeria", ""), ("GH", "Ghana", ""), ("KE", "Kenya", ""), ("ZA", "South Africa", ""),
+    ("DE", "Germany", "deutschland allemagne alemania alemanha"),
+    ("FR", "France", "francia frankreich"),
+    ("ES", "Spain", "espagne espana españa spanien"),
+    ("IT", "Italy", "italie italia italien"),
+    ("PT", "Portugal", ""),
+    ("BE", "Belgium", "belgique belgica belgien"),
+    ("NL", "the Netherlands", "netherlands holland hollande niederlande"),
+    ("AT", "Austria", "autriche osterreich österreich"),
+    ("CH", "Switzerland", "suisse schweiz suiza"),
+    ("SE", "Sweden", "suede schweden"), ("NO", "Norway", ""), ("DK", "Denmark", ""), ("FI", "Finland", ""),
+    ("PL", "Poland", "pologne polen"), ("IE", "Ireland", ""), ("GR", "Greece", ""),
+    ("TR", "Turkey", "turquie turkei türkei turkiye"),
+    ("GB", "the UK", "uk britain united kingdom england great britain"),
+    ("US", "the US", "usa united states america u.s.a"),
+    ("CA", "Canada", "kanada"), ("MX", "Mexico", ""), ("BR", "Brazil", "brasil"), ("AR", "Argentina", ""),
+    ("IN", "India", "inde indien"), ("JP", "Japan", "japon"), ("CN", "China", "chine"),
+    ("AU", "Australia", "australie"), ("SG", "Singapore", ""),
+    ("AE", "the UAE", "uae emirates united arab emirates"),
+    ("SA", "Saudi Arabia", "ksa"), ("QA", "Qatar", ""), ("KW", "Kuwait", ""),
+):
+    _place(_iso, _disp, *_names.split())
+_place("GB", "the UK", "united kingdom", "great britain")
+_place("US", "the US", "united states", "united states of america")
+_place("AE", "the UAE", "united arab emirates")
+_place("SA", "Saudi Arabia", "saudi arabia")
+_place("ZA", "South Africa", "south africa")
+_place("NL", "the Netherlands", "the netherlands")
+for _iso, _cities in {
+    "MA": "Casablanca|casa|الدارالبيضاء|الدار البيضاء;Rabat|الرباط;Marrakech|marrakesh|مراكش;Tangier|tanger|طنجة;"
+          "Tetouan|tétouan;Agadir|اكادير|أكادير;Fes|fez|فاس;Meknes|meknès;Oujda;Kenitra|kénitra;Mohammedia;Nador;"
+          "Laayoune;Dakhla;"
+          "Essaouira;Settat;Khouribga;Taza;Berrechid;Sale|salé;Ouarzazate;Errachidia;Larache;Tiznit;El Jadida;"
+          "Beni Mellal;Al Hoceima;Sidi Kacem;Ben Guerir;El Kelaa;Safi",
+    "FR": "Paris;Lyon;Marseille",
+    "DE": "Berlin;Munich|münchen|muenchen;Hamburg;Frankfurt;Cologne|köln",
+    "GB": "London", "ES": "Madrid;Barcelona", "IT": "Rome|roma;Milan|milano", "PT": "Lisbon|lisboa",
+    "BE": "Brussels|bruxelles", "NL": "Amsterdam", "AT": "Vienna|wien", "CH": "Zurich;Geneva|genève",
+    "EG": "Cairo|le caire", "TN": "Tunis", "DZ": "Algiers|alger", "SA": "Riyadh;Jeddah", "TR": "Istanbul",
+    "AE": "Dubai;Abu Dhabi", "US": "New York",
+}.items():
+    for _entry in _cities.split(";"):
+        _first, *_alts = _entry.split("|")
+        _place(_iso, _first, *_alts, city=True)
+# words that are also ordinary words: a place only right after a location preposition
+_PLACE_NEEDS_PREP = {("safi",), ("us",), ("america",), ("england",), ("sale",), ("casa",), ("turkey",), ("rome",)}
+_LOC_PREPS = {"in", "from", "at", "near", "to", "for", "au", "aux", "en", "à", "dans", "chez", "pour", "fi", "f", "l",
+              "ila", "mn", "men", "bei", "aus", "nach", "available", "sold", "based", "within", "inside", "around",
+              "nearby", "de", "du", "في", "ب", "ل", "dyal", "dial", "ship", "shipping", "ships", "deliver",
+              "delivered", "delivery", "livraison", "livrer", "vers", "desde", "para", "hacia", "closest", "nearest"}
+_LOC_WORDS = _LOC_PREPS | set("""
+the a an my our your their its it they them there here this that these those one ones and or but then so also only just
+please pls plz thanks thank you do does did can could would will should is are am be been im i'm i we me us my
+live lives living located based ship shipping ships shipped deliver delivers delivered delivering delivery sold sale
+available availability avail stock stores store shop shops offers offer prices price items item products product
+local locally country city town region area what whats what's about how any anywhere somewhere let's lets go
+want need wanna get buy find search look looking show give see check yes ok okay
+le la les l' un une des est il elle vous tu on disponible dispo livrez expediez expédiez vendu ou et je j' veux
+wach wash kayn kayna kaynin 3ndkom tweslo twsl tsift tsiftou w b d dyal dial bghit bghina mazal chi
+el los las lo para hay tienen envian envían
+ich wir sie ihr der die das ein eine und oder gibt es
+""".split())
+_LOC_WORDS -= {"it's"}
+_LOC_WORDS |= {"من", "الى", "إلى", "هل", "يوجد", "متوفر", "متاح", "توصيل", "في"}
+
+
+@dataclass
+class PlaceHit:
+    start: int  # char span of the place (and the location wrapper words right before it) in the message
+    end: int
+    place_start: int
+    place_end: int
+    iso: str | None
+    city: str | None
+    display: str
+
+
+def _spans(text: str) -> list[tuple[int, int, str]]:
+    return [(m.start(), m.end(), m.group(0).strip("'-+").lower().replace("’", "'"))
+            for m in _PLACE_TOKEN.finditer(text)]
+
+
+def _find_places(text: str) -> tuple[list[tuple[int, int, str]], list[PlaceHit]]:
+    toks = _spans(text)
+    hits: list[PlaceHit] = []
+    i = 0
+    while i < len(toks):
+        found = None
+        for size in (4, 3, 2, 1):
+            key = tuple(t[2] for t in toks[i:i + size])
+            if len(key) == size and key in _PLACE_INDEX:
+                found = (size, key)
+                break
+        if not found:
+            i += 1
+            continue
+        size, key = found
+        if key in _PLACE_NEEDS_PREP and not (i and toks[i - 1][2] in _LOC_PREPS):
+            i += 1
+            continue
+        iso, city, display = _PLACE_INDEX[key]
+        j = i
+        while j > 0 and toks[j - 1][2] in _LOC_WORDS and (toks[j - 1][2] in _LOC_PREPS or j - 1 < i):
+            j -= 1
+        # only the wrapper words directly in front (up to 4): "do you ship to", "available in", "pour le"
+        j = max(j, i - 4)
+        hits.append(PlaceHit(toks[j][0], toks[i + size - 1][1], toks[i][0], toks[i + size - 1][1], iso, city, display))
+        i += size
+    return toks, hits
+
+
+def _location_of(hits: list[PlaceHit]) -> dict | None:
+    if not hits:
+        return None
+    city = next((h.city for h in hits if h.city), None)
+    iso = next((h.iso for h in hits if h.iso), None)
+    country = next((h.display for h in hits if not h.city), None)
+    if city and country:
+        text = f"{city}, {country}"
+    else:
+        text = city or country or ""
+    return {"country": iso, "city": city, "text": text}
+
+
+def extract_location(message: str) -> dict | None:
+    """The place named in a message ({country: ISO, city, text}) or None. A bare place word counts only after a
+    location preposition or at the very end ("Dacia Logan Morocco"): "us" / "safi" need the preposition."""
+    if not message or not message.strip():
+        return None
+    toks, hits = _find_places(message)
+    keep = []
+    for h in hits:
+        in_front = message[h.start:h.place_start].strip()
+        at_end = not message[h.place_end:].strip(" .!?,;")
+        if in_front or at_end or h.place_start == h.start:
+            keep.append(h)
+    return _location_of(keep)
+
+
+def is_location_only(message: str) -> dict | None:
+    """The place ({country, city, text}) when the message is nothing but a location phrase ("In Morocco", "from
+    Casablanca", "do you ship to Morocco?", "pour le Maroc"); None as soon as any other word (a product) is in it."""
+    if not message or not message.strip():
+        return None
+    toks, hits = _find_places(message)
+    if not hits:
+        return None
+    covered = [False] * len(toks)
+    for k, (s, _e, word) in enumerate(toks):
+        if any(h.place_start <= s < h.place_end for h in hits) or word in _LOC_WORDS:
+            covered[k] = True
+    if not all(covered):
+        return None
+    return _location_of(hits)
+
+
+def strip_location(message: str) -> str:
+    """The message without its place wording ("iphone 15 case in Morocco" -> "iphone 15 case")."""
+    toks, hits = _find_places(message)
+    if not hits:
+        return message
+    out = message
+    for h in sorted(hits, key=lambda h: h.start, reverse=True):
+        out = out[:h.start] + " " + out[h.end:]
+    return re.sub(r"\s+", " ", out).strip(" ,.;:!?-")

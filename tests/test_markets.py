@@ -144,7 +144,7 @@ def test_exploration_picks_one_least_recently_checked_due_candidate():
 def test_generic_device_job_for_onboarded_store():
     p = prov("jumia_ma", "MA", search_url_template="https://www.jumia.ma/catalog/?q={q}", domain="jumia.ma")
     job = device_fetch.build_job(p, {"country": "MA", "currency": "MAD", "locale": "fr"}, "search", query="phone x")
-    assert job["extractor"] == "generic" and job["allowed_host"] == "jumia.ma"
+    assert job["extractor"] == "jumia_search" and job["allowed_host"] == "jumia.ma"  # the Jumia family extractor
     assert job["url"] == "https://www.jumia.ma/catalog/?q=phone+x"
     assert device_fetch.supported(p) and not device_fetch.supported(prov("x", "MA"))
 

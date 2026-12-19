@@ -20,7 +20,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 
-from app.core import dialogue, llm, smalltalk
+from app.core import convo, dialogue, llm, smalltalk
 from app.core import lang as lang_mod
 from app.core.context import ConversationContext
 from app.core.schemas import FollowUp, Intent, ScheduleDraft
@@ -45,7 +45,9 @@ Every turn, return ONLY one JSON object (no prose around it):
             "title": "<short product title for the card, in the user's language>",
             "category": "electronics|fashion|home|beauty|sports|toys|grocery|other|null",
             "budget_max": <number or null>, "currency": "<ISO code>",
-            "must_have": ["<feature>"], "brands": ["<brand>"], "exclude_brands": ["<brand>"]},
+            "must_have": ["<feature>"], "brands": ["<brand>"], "exclude_brands": ["<brand>"],
+            "location": null | {"country": "<ISO 3166-1 alpha-2 or null>", "city": "<or null>",
+                                "text": "<place as shown to the user, e.g. Morocco>"}},
  "followup": null | {"type": "refine|best|compare|cheapest|top_rated|fastest|detail|feature|price|stock|delivery|
                       track|rated|feedback",
                      "refs": [<1-based ranks of the results the user means>], "feature": "<or null>",
@@ -58,6 +60,25 @@ Every turn, return ONLY one JSON object (no prose around it):
                                  "query": "<concrete English product phrase>"}], "step": 1 | 2},
  "memory": {"name": "<user's name if they just told you, else null>", "country": "<or null>",
             "likes": ["<things they just said they like/prefer>"]}}
+
+READ THE WHOLE CONVERSATION FIRST (the "Conversation state" line + every previous message), then decide what the
+new message is. Never answer fast without understanding what the user actually wants:
+- A message that is only a PLACE or a QUALIFIER refines the CURRENT product; it is never a new product. "In
+  Morocco", "from Casablanca", "available in Morocco", "do you ship to Germany", "pour le Maroc" after "a phone case
+  for my Pixel 9 Pro" means: the same phone case for the Pixel 9 Pro, available in Morocco -> kind=research,
+  followup.type="refine", change="location", the SAME intent.query, intent.location={"country":"MA","text":"Morocco"}.
+  A country, a city or a region is NEVER a product and never part of intent.query. With no current product ("In
+  Morocco" as the first message) ask which product they want (kind=chat), mentioning the place.
+- Qualifiers (colour, size, capacity, "cheaper", "under 200 MAD", new / used, "original", a brand, "with warranty")
+  merge into the current product the same way (budget_max / must_have / brands in the FULL merged intent).
+- A message that names its own product (brand, model, category noun) starts a NEW product, even when short, and a
+  place next to it ("iphone 15 case in Morocco") goes to intent.location.
+- If your last message was a research offer: "yes / ok / go / search / do it / yalla / wakha / oui / d'accord"
+  accepts it and "no / not now / cancel / la / non" declines it (the app handles those words itself; you will
+  rarely see them). Answers to your own clarifying question belong to that question.
+- Ask at most ONE question per message, and reflect the user's own constraints back in one short sentence (product +
+  constraints + place), never quote their raw words as the product ("Looks like you're shopping for in morocco" is
+  a bug).
 
 Is it a product? (decide this FIRST, on every message)
 - intent.product=true only for a PHYSICAL product (or product category / brand / model / vehicle) a person can buy.
@@ -177,6 +198,7 @@ def _context_message(ctx: ConversationContext, currency: str, country: str | Non
     state = dialogue.llm_state_line(ctx.history)
     if state:
         lines.append("Dialogue state: " + state)
+    lines.append("Conversation state: " + convo.llm_line(convo.build_state(ctx, country)))
     recent = [h["content"] for h in ctx.history if h.get("role") == "assistant" and h.get("content")][-3:]
     if recent:
         lines.append("Your last replies (do NOT repeat them): " + json.dumps(recent, ensure_ascii=False)[:1500])
@@ -202,6 +224,20 @@ def _clean_list(v, limit: int, size: int = 60) -> list[str]:
         if isinstance(x, str) and x.strip() and len(x.strip()) <= size and x.strip() not in out:
             out.append(x.strip())
     return out[:limit]
+
+
+def _clean_location(v) -> dict | None:
+    """intent.location from the model: {country: ISO2, city, text}; anything else is dropped."""
+    if not isinstance(v, dict):
+        return None
+    country = v.get("country")
+    country = country.strip().upper() if isinstance(country, str) and len(country.strip()) == 2 else None
+    city = v.get("city").strip()[:60] if isinstance(v.get("city"), str) and v["city"].strip() else None
+    text = v.get("text").strip()[:80] if isinstance(v.get("text"), str) and v["text"].strip() else ""
+    if not (country or city or text) or str(text).lower() in ("null", "none"):
+        return None
+    return {"country": country, "city": city if (city or "").lower() not in ("null", "none") else None,
+            "text": text or city or ""}
 
 
 def _clean_memory(v) -> dict:
@@ -244,6 +280,9 @@ def parse_turn(data: dict, ctx: ConversationContext, currency: str, message: str
     def make_intent(k: str) -> Intent:
         fields = {key: raw.get(key) for key in ("query", "category", "budget_max", "currency", "must_have", "brands",
                                                 "exclude_brands") if raw.get(key) not in (None, "")}
+        loc = _clean_location(raw.get("location"))
+        if loc:
+            fields["location"] = loc
         for key in ("must_have", "brands", "exclude_brands"):
             fields[key] = _clean_list(fields.get(key), 8)
         fields.setdefault("currency", currency)

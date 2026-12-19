@@ -66,6 +66,7 @@ class Turn:
     mode: str = "exact"  # exact | skip | default | free (how the phrase was chosen)
     term: str = ""
     language: str = "en"
+    location: dict | None = None  # a place the user gave while the clarification was open ({country, city, text})
 
 
 # ------------------------------------------------------------------ state kept in the conversation
@@ -403,7 +404,8 @@ def _offer(term_key: str, query: str, mode: str, collected: dict, lang: str, cur
     variants = [v.replace("{budget}", bstr) for v in OFFER[mode][lang]]
     text = variants[len(st.asked_texts) % len(variants)]  # {what} is filled by the caller (cleaned title)
     return Turn(action="offer", content=text, request=query, budget_max=budget, currency=collected.get("currency"),
-                must_have=list(must_have or collected.get("must_have") or []), mode=mode, term=term_key, language=lang)
+                must_have=list(must_have or collected.get("must_have") or []), mode=mode, term=term_key, language=lang,
+                location=collected.get("location") if isinstance(collected.get("location"), dict) else None)
 
 
 # ------------------------------------------------------------------ parsing a reply

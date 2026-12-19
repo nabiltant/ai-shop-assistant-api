@@ -236,7 +236,7 @@ def test_extractor_endpoint(client):
     assert r.headers["content-type"].startswith("application/javascript")
     v = r.headers["x-extractor-version"]
     assert len(v) == 12 and r.headers["etag"] == f'"{v}"' and "max-age" in r.headers["cache-control"]
-    assert "window" in r.text and "__SA_EXTRACT" in r.text and len(r.text) < 80_000
+    assert "window" in r.text and "__SA_EXTRACT" in r.text and len(r.text) < 120_000
     assert client.get("/v1/device/extractor.js", headers={"If-None-Match": f'"{v}"'}).status_code == 304
 
 

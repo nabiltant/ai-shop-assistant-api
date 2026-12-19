@@ -150,6 +150,36 @@ SEARCH_EXTRACTOR = {"amazon": "amazon_search", "aliexpress": "aliexpress_search"
                     "steam": "steam_search", "craigslist": "generic", "generic": "generic"}
 
 
+# Store families whose search page has a dedicated extractor in app/device/extractor.js (family -> extractor id).
+# Stores of the onboarding are `generic` jobs; the host picks the best extractor for them (`extractor_for_host`),
+# and the generic extractor itself recognises Magento / PrestaShop / WooCommerce / Shopify / Jumia markup anyway.
+STORE_EXTRACTORS = {"jumia": "jumia_search", "avito": "avito_search", "decathlon": "decathlon_search",
+                    "sephora": "sephora_search", "zara": "zara_search", "magento": "magento_search",
+                    "prestashop": "prestashop_search", "shopify": "shopify_search",
+                    "woocommerce": "woocommerce_search"}
+STORE_HOSTS: tuple[tuple[str, re.Pattern], ...] = (
+    ("jumia", re.compile(r"(^|\.)jumia\.[a-z.]+$")),
+    ("avito", re.compile(r"(^|\.)avito\.ma$")),
+    ("decathlon", re.compile(r"(^|\.)decathlon\.[a-z.]+$")),
+    ("sephora", re.compile(r"(^|\.)sephora\.[a-z.]+$")),
+    ("zara", re.compile(r"(^|\.)zara\.com$")),
+    ("magento", re.compile(r"(^|\.)(electroplanet\.ma|kitea\.com|bricoma\.ma|marjane\.ma|hmall\.ma|jarir\.com|"
+                           r"xcite\.com|2b\.com\.eg|mytek\.tn|incredible\.co\.za|harveynorman\.ie)$")),
+    ("prestashop", re.compile(r"(^|\.)(tunisianet\.com\.tn)$")),
+)
+
+
+def store_family(host: str | None) -> str | None:
+    """The platform / store family of a host with a dedicated phone extractor (jumia, magento, avito ...), else None."""
+    h = _bare(host)
+    return next((fam for fam, rx in STORE_HOSTS if rx.search(h)), None)
+
+
+def extractor_for_host(host: str | None) -> str:
+    """Extractor id for a store host: its family extractor, else the generic one (which detects platforms itself)."""
+    return STORE_EXTRACTORS.get(store_family(host) or "", "generic")
+
+
 def family_of(provider: dict | None) -> str | None:
     p = provider or {}
     fam = FAMILY_BY_ID.get(str(p.get("id") or ""))
@@ -496,7 +526,8 @@ def _build_job(provider: dict, profile: dict, kind: str = "search", *, query: st
         host = (urlparse(url).hostname or "").lower().removeprefix("www.") if url else ""
         if not url or not host:
             return None
-        return _job(provider, kind, url, host, ext, country, canonical_currency(fam, host, provider, country), lang)
+        return _job(provider, kind, url, host, extractor_for_host(host), country,
+                    canonical_currency(fam, host, provider, country), lang)
     if fam == "craigslist":
         if country not in ("US", "CA"):
             return None

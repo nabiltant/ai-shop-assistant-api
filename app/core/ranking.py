@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 
 from app.config import get_settings
 from app.core import fx, relevance
+from app.core.regions import intent_location
 from app.core.schemas import Intent
 
 log = logging.getLogger(__name__)
@@ -73,6 +74,8 @@ class Ranked:
     relevance: float = 1.0          # 0..1 match with the user's query (app/core/relevance.py)
     tier: int = 1                   # 1 = exact match, 2 = close match (same base model, other variant)
     relevance_reason: str = ""      # why it matched / what was missing (logged, useful in tests)
+    compat: str | None = None       # "fit" | "spam": accessory-for-a-device queries (relevance.compat_check)
+    loc: int = 0                    # location constraint: 2 local store, 1 verified shipping, 0 unknown
 
     @property
     def store_count(self) -> int:
@@ -197,6 +200,28 @@ def _dedupe(rows: list[Ranked]) -> list[Ranked]:
 
 UNPRICED_FACTOR = 0.6  # score multiplier for a listing whose price is not known yet
 UNKNOWN_SHIP_FACTOR = 0.92  # score multiplier for an offer nobody confirmed ships to the user (never hidden)
+# Location constraint ("in Morocco", Intent.location): stores OF that country come first, offers verified to ship
+# there next, unknown ones last (never hidden). Without a location none of this applies.
+LOC_LOCAL_BOOST, LOC_VERIFIED_BOOST, LOC_UNKNOWN_FACTOR = 1.15, 1.08, 0.85
+
+
+def loc_rank(offer: dict | None, country: str | None, provider: dict | None) -> int:
+    """2 = the offer's store is a store OF `country`, 1 = verified to ship there (ships_to[country].ok), 0 = unknown."""
+    c = (country or "").strip().upper()
+    if not offer or not c:
+        return 0
+    if ((provider or {}).get("country") or "").strip().upper() == c:
+        return 2
+    entry = offer.get("ships_to", {}).get(c) if isinstance(offer.get("ships_to"), dict) else None
+    entry = entry.get("ok") if isinstance(entry, dict) else entry
+    return 1 if entry is True else 0
+
+
+def best_offer_near(offers: list[dict], country: str | None, providers: dict[str, dict]) -> dict | None:
+    """The cheapest offer among the best location tier (local stores, then verified ones), else the cheapest."""
+    top = max((loc_rank(o, country, providers.get(o.get("provider_id"))) for o in offers), default=0)
+    pool = [o for o in offers if loc_rank(o, country, providers.get(o.get("provider_id"))) == top] if top else offers
+    return best_offer(pool) or best_offer(offers)
 
 
 def ship_state(offer: dict, country: str | None, provider: dict | None = None) -> bool | None:
@@ -227,13 +252,19 @@ def drop_unshippable(products: list[dict], offers_by_product: dict[str, list[dic
 
 
 def rank(products: list[dict], offers_by_product: dict[str, list[dict]], providers: dict[str, dict],
-         intent: Intent, currency: str | None = None, country: str | None = None) -> list[Ranked]:
+         intent: Intent, currency: str | None = None, country: str | None = None,
+         location: dict | None = None) -> list[Ranked]:
     """Relevance gate + deterministic score, capped at `result_cap()` (<= 10) products.
 
     `currency` = the user's currency: the texts (reason) are written in it; prices are compared in EUR.
     `country` = the user's country: offers known not to ship there are dropped, unknown ones rank lower.
+    `location` = the resolved Intent.location ({"country": "MA", ...}, regions.resolve_location): when present
+    (or on the intent) its country is the shopping country and LOCAL stores / verified shippers rank first.
     """
     rows: list[Ranked] = []
+    loc = location or intent_location(intent)
+    if loc:
+        country = loc["country"]
     products, offers_by_product = drop_unshippable(products, offers_by_product, providers, country)
     if intent.exclude_brands:  # "other brands" / "not Sony" (keep everything if nothing else is left)
         excluded = {b.lower() for b in intent.exclude_brands}
@@ -248,10 +279,16 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
             log.debug("relevance: dropped %r (%.2f, %s)", (p.get("title") or "")[:80], v.score, v.reason)
             continue
         offers = offers_by_product.get(p["id"], [])
-        rows.append(Ranked(product=p, best_offer=best_offer(offers) or unpriced_offer(offers), score=0,
+        best = (best_offer_near(offers, country, providers) if loc else best_offer(offers)) or unpriced_offer(offers)
+        rows.append(Ranked(product=p, best_offer=best, score=0,
                            offer_count=len(offers),
                            store_ids={o.get("provider_id") for o in offers},
                            relevance=v.score, relevance_reason=v.reason, tier=v.tier or 1))
+        rows[-1].compat = v.compat
+    if any(r.compat == "fit" and r.tier == 1 for r in rows):
+        # "case for pixel 9 pro": universal keyword-stuffed listings (many models / brands) only fill when no clean
+        # listing of the exact model exists
+        rows = [r for r in rows if r.compat != "spam"]
     if not rows:
         return []
 
@@ -282,6 +319,11 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
         if country and r.best_offer and ship_state(r.best_offer, country,
                                                    providers.get(r.best_offer.get("provider_id"))) is None:
             r.score = round(r.score * UNKNOWN_SHIP_FACTOR, 2)  # shipping unverified: lower, never hidden
+        if loc and r.best_offer:
+            lr = loc_rank(r.best_offer, country, providers.get(r.best_offer.get("provider_id")))
+            r.loc = lr
+            r.score = round(r.score * (LOC_LOCAL_BOOST if lr == 2 else LOC_VERIFIED_BOOST if lr == 1
+                                       else LOC_UNKNOWN_FACTOR), 2)
         if lp is None:
             r.score = round(r.score * UNPRICED_FACTOR, 2)  # no price read yet: shown ("Price on request"), last
 
@@ -289,7 +331,7 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
     # Relevance band first, score second: a weak match can never outrank a strong one. In 'specific' mode the
     # product offered by the most stores comes first, so the user compares the SAME product's prices.
     specific = intent_mode(intent) == "specific"
-    rows.sort(key=lambda x: (x.tier == 1, _band(x.relevance), _has_price(x),
+    rows.sort(key=lambda x: (x.tier == 1, _band(x.relevance), _has_price(x), x.loc,
                              x.store_count if specific else 0, x.score), reverse=True)
     if not specific:
         rows = _spread_over_stores(rows)
@@ -318,7 +360,7 @@ def _spread_over_stores(rows: list[Ranked], penalty: float = 6.0) -> list[Ranked
         return rows
     left, out, used = list(rows), [], Counter()
     while left:
-        best = max(left, key=lambda r: (r.tier == 1, _band(r.relevance), _has_price(r),
+        best = max(left, key=lambda r: (r.tier == 1, _band(r.relevance), _has_price(r), r.loc,
                                         r.score - penalty * used[_store_of(r)]))
         left.remove(best)
         used[_store_of(best)] += 1

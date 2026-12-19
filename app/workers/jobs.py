@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from app.agent import hermes_budget, onboard
 from app.agent import setup as agent_setup
 from app.config import get_settings
-from app.core import agent, dialogue, followup, fx, matching, ranking, smalltalk, writer
+from app.core import agent, convo, dialogue, followup, fx, matching, offers, ranking, smalltalk, writer
 from app.core import context as context_mod
 from app.core import intent as intent_mod
 from app.core import lang as lang_mod
@@ -19,9 +19,10 @@ from app.core import product_lexicon as lex
 from app.core.executors.base import TaskSpec
 from app.core.orchestrator import execute, run_search
 from app.core.schedule_time import next_for_row
-from app.core.schemas import Intent
+from app.core.schemas import FollowUp, Intent, Location
 from app.db import repo
 from app.db.postgrest import db, eq, gte, in_, is_, lt
+from app.workers import queue as queue_mod
 from app.workers.notifier import notify_and_push
 
 log = logging.getLogger(__name__)
@@ -58,6 +59,25 @@ async def process_chat_turn(
             await _write_refresh_offer(ctx, country, assistant_message_id)
             return
 
+        # the whole conversation decides what this message is (app/core/convo.py): a typed yes / no to the pending
+        # offer, a place with no product ("In Morocco"), a bare "yes" with nothing pending ...
+        state = convo.build_state(ctx, country)
+        route = convo.classify(message, state)
+        reply_lang = smalltalk.reply_language(message)
+        if route.role in ("accept", "decline"):
+            await _typed_offer_reply(route.role, state, user_id, assistant_message_id, reply_lang)
+            return
+        if route.role == "orphan_accept":
+            text = convo.orphan_yes_reply(reply_lang, ctx.history)
+            quick = followup.followup_quick_replies() if ctx.has_results else writer.quick_replies(currency)
+            await writer.set_message(assistant_message_id, status="complete", content=text,
+                                     metadata={"type": "chat", "quick_replies": quick})
+            return
+        if route.role == "location" and route.location:
+            await _write_location_turn(route.location, state, ctx, country, currency, reply_lang,
+                                       assistant_message_id)
+            return
+
         if get_settings().llm_enabled:
             try:
                 turn = await agent.run_turn(message, ctx, currency=currency, country=country, memory=known)
@@ -80,6 +100,8 @@ async def process_chat_turn(
 
         # "I'm Nabil and I want argan oil": the introduction is remembered, the rest is the request
         request = smalltalk.strip_intro(message) if facts.get("name") and product_ask else message
+        if route.location and route.rest:  # "iphone 15 case in Morocco": the place is a constraint, not the product
+            request = lex.strip_location(request) or request
         # the dialogue manager: vague words ("oil") and broad ones ("laptop") are asked about before any research,
         # and the user's answer to such a question is resolved here (app/core/dialogue.py)
         dlg = dialogue.handle(request, ctx.history, language=smalltalk.reply_language(request), name=known.get("name"),
@@ -92,7 +114,7 @@ async def process_chat_turn(
         if resolved:
             request = resolved.request
         intent = await intent_mod.parse(request, history=ctx.history, currency=currency, country=country,
-                                        context=None if resolved else ctx, use_llm=False)
+                                        context=None if (resolved or route.new_product) else ctx, use_llm=False)
         language = resolved.language if resolved else (intent.language or lang_mod.detect(request))
         if resolved:
             intent = _resolved_intent(intent, resolved, request, currency, country, language)
@@ -138,6 +160,7 @@ async def process_chat_turn(
 
         intent.kind = "research"
         intent.language = language
+        _attach_location(intent, route.location or resolved_location(resolved), state)
         if intent.followup and intent.followup.type == "refine" and base:
             # refinement of the previous research / offer: same product, changed budget / brands / features
             intent.query = intent.query or base.query
@@ -145,6 +168,7 @@ async def process_chat_turn(
             content, metadata = writer.research_offer(intent, intent_mod.offer_title(intent.query), what,
                                                       content=followup.refine_text(intent, what),
                                                       history=ctx.history)
+            await _supersede_pending(state, assistant_message_id)  # "black" after the offer: the old offer is replaced
         else:
             if await _reuse_research(conversation_id, intent, assistant_message_id):
                 return  # this product was already researched in this conversation
@@ -164,6 +188,89 @@ async def process_chat_turn(
         log.exception("chat turn failed")
         await writer.set_message(assistant_message_id, status="error",
                                  content="Sorry, I couldn't process that. Please try again.")
+
+
+def resolved_location(turn: "dialogue.Turn | None") -> dict | None:
+    return turn.location if turn is not None and turn.location else None
+
+
+def _attach_location(intent: Intent, loc: dict | None, state: convo.ConversationState) -> None:
+    """The place of this request: named in the message, collected in a clarification, or given earlier when the
+    assistant had asked for the product ("In Morocco" ... "phone case")."""
+    place = loc or (state.carry_location if intent.location is None else None)
+    if place and not intent.location:
+        try:
+            intent.location = Location.model_validate(place)
+        except ValueError:
+            pass
+
+
+async def _supersede_pending(state: convo.ConversationState, new_message_id: str) -> None:
+    if state.pending_offer and state.pending_offer.get("message_id"):
+        try:
+            await offers.supersede(state.pending_offer["message_id"], new_message_id)
+        except Exception:  # noqa: BLE001 - cosmetic: the old offer just stays pending
+            log.exception("superseding the previous offer failed")
+
+
+async def _typed_offer_reply(role: str, state: convo.ConversationState, user_id: str, assistant_message_id: str,
+                             language: str) -> None:
+    """The user typed "yes" / "yalla" / "search now" (or "no" / "not now") under a pending research offer: same effect
+    as tapping the button (app/core/offers.py), and the offer can never be started twice."""
+    lang = language if language in convo.LANGS else "en"
+    try:
+        msg = await offers.pending_offer_message(state.pending_offer["message_id"], user_id) \
+            if state.pending_offer else None
+        if msg is None:  # answered meanwhile (button, other device): never start it twice
+            await writer.set_message(assistant_message_id, status="complete", content=convo.NOT_PENDING[lang][0],
+                                     metadata={"type": "chat", "quick_replies": writer.quick_replies("EUR")})
+            return
+        if role == "accept":
+            await offers.accept(msg, user_id, queue_mod.enqueue, answer_message_id=assistant_message_id)
+        else:
+            await offers.decline(msg, user_id, reply_message_id=assistant_message_id)
+    except offers.OfferError as e:
+        text = (convo.LIMIT_TEXT[lang][0] if e.status == 429
+                else "Sorry, I couldn't start that search. Please try again.")
+        await writer.set_message(assistant_message_id, status="complete", content=text,
+                                 metadata={"type": "chat", "quick_replies": []})
+
+
+async def _write_location_turn(loc_data: dict, state: convo.ConversationState, ctx: context_mod.ConversationContext,
+                               country: str | None, currency: str, language: str, assistant_message_id: str) -> None:
+    """A message that is only a place ("In Morocco"): a constraint of the current product, never a product.
+      * a clarifying question is waiting -> remember the place and ask it again;
+      * a current product -> a refined research offer (same product + the place, `offer.refines == "location"`);
+      * no product yet -> ask which product, keep the place for the next message."""
+    lang = language if language in convo.LANGS else "en"
+    loc = Location.model_validate(loc_data)
+    pending_clarify = ctx.history[-1].get("clarify") if ctx.history and ctx.history[-1].get("role") == "assistant" \
+        else None
+    if isinstance(pending_clarify, dict) and pending_clarify.get("term"):
+        c = {**pending_clarify, "collected": {**(pending_clarify.get("collected") or {}), "location": loc_data}}
+        quick = [o["label"] for o in c.get("options") or []] + [(c.get("skip") or {}).get("label")]
+        text = convo.CLARIFY_NOTE[lang][0].format(place=convo.place_name(loc_data, lang)) + str(
+            c.get("question") or ctx.history[-1].get("content") or "")
+        await writer.set_message(assistant_message_id, status="complete", content=text,
+                                 metadata={"type": "chat", "guidance": "clarify", "clarify": c,
+                                           "quick_replies": [q for q in quick if q][:10]})
+        return
+    base = ctx.base_intent
+    if base is not None and base.query.strip():
+        intent = base.model_copy(deep=True)
+        intent.kind, intent.country, intent.language, intent.location = "research", country, language, loc
+        intent.followup = FollowUp(type="refine", change="location")
+        what = intent_mod.pretty(intent.query)
+        content, metadata = writer.research_offer(
+            intent, intent_mod.offer_title(intent.query), what,
+            content=convo.location_offer_text(what, loc, lang, ctx.history))
+        await writer.set_message(assistant_message_id, status="complete", content=content, metadata=metadata)
+        await _supersede_pending(state, assistant_message_id)
+        return
+    text, quick = convo.need_product_reply(loc_data, lang, ctx.history)
+    await writer.set_message(assistant_message_id, status="complete", content=text,
+                             metadata={"type": "chat", "guidance": "need_product", "location": loc_data,
+                                       "quick_replies": quick})
 
 
 async def _maybe_onboard(profile: dict, currency: str) -> None:
@@ -351,6 +458,21 @@ async def _write_agent_turn(turn: agent.AgentTurn, ctx: context_mod.Conversation
         return
     if turn.kind == "research" and intent:
         intent.country = profile.get("country")
+        state = convo.build_state(ctx, intent.country)
+        msg_loc = lex.extract_location(message)
+        # safety nets on the model's output (same rules as the rule-based path): a place is never the product, and
+        # an empty product phrase never falls back to the user's sentence
+        only_place = lex.is_location_only(intent.query) or (lex.is_location_only(message) and msg_loc) or None
+        if only_place or lex.extract_product(intent.query).verdict == "empty":
+            if only_place or msg_loc:
+                await _write_location_turn(only_place or msg_loc, state, ctx, intent.country, currency,
+                                           turn.language if turn.language in convo.LANGS else "en",
+                                           assistant_message_id)
+            else:
+                await _write_guidance(lex.Analysis("discover", lex.Extraction(verdict="discovery")), ctx, profile,
+                                      intent.language or "en", assistant_message_id)
+            return
+        _attach_location(intent, msg_loc, state)
         if not (intent.followup and intent.followup.type == "refine"):  # safety net: a bare vague word is asked
             vague = dialogue.vague_query(intent.query, ctx.history)
             if vague.action == "ask":
@@ -372,6 +494,8 @@ async def _write_agent_turn(turn: agent.AgentTurn, ctx: context_mod.Conversation
         if turn.corrected_from:
             metadata["offer"]["corrected_from"] = turn.corrected_from
         await writer.set_message(assistant_message_id, status="complete", content=reply, metadata=metadata)
+        if intent.followup and intent.followup.type == "refine":
+            await _supersede_pending(state, assistant_message_id)
         return
     if turn.kind == "answer" and intent and ctx.results:
         _, metadata = followup.answer(intent, ctx, currency)  # keeps e.g. the track action of the rule path

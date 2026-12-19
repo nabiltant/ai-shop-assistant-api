@@ -239,7 +239,16 @@ class FollowUp(BaseModel):
     type: FollowUpType
     refs: list[int] = Field(default_factory=list)
     feature: str | None = None
-    change: str | None = None  # refine: cheaper | budget | brands | exclude | must_have | more | premium
+    change: str | None = None  # refine: cheaper | budget | brands | exclude | must_have | more | premium | location
+
+
+class Location(BaseModel):
+    """Where the user wants the product to be available ("In Morocco", "near Casablanca"): a CONSTRAINT of the
+    research, never a product. `country` is an ISO 3166-1 alpha-2 code, `text` a display name."""
+
+    country: str | None = None
+    city: str | None = None
+    text: str = ""
 
 
 class Intent(BaseModel):
@@ -253,6 +262,7 @@ class Intent(BaseModel):
     exclude_brands: list[str] = Field(default_factory=list)
     country: str | None = None
     language: str | None = None  # user's language ("en", "fr", "ar", ...): answers are written in it
+    location: Location | None = None  # additive: where the product must be available (a constraint, not a product)
     mode: QueryMode = "broad"  # additive: set by app/core/relevance.query_mode (see app/core/ranking)
     schedule: ScheduleDraft | None = None
     followup: FollowUp | None = Field(default=None, exclude=True)  # never stored with the intent

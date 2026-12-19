@@ -636,6 +636,38 @@ API logs one warning and keeps using `regions.py`.
 (300000 GLOBAL Hermes tokens per rolling 24 h, all countries and runs; an estimate - `ONBOARD_SCOUT_ESTIMATE_TOKENS` 40000 / `ONBOARD_CALL_ESTIMATE_TOKENS` 60000 - is reserved atomically before EVERY Hermes call, real tokens are accounted after; `ONBOARD_MAX_TOKENS_PER_RUN` 150000; one onboarding run at a time; `ONBOARD_COUNTRIES=false` is a kill switch; `GET /v1/admin/markets` shows `budget` used/reserved/remaining/by_country and `why_not_active` per market), `ONBOARD_CONCURRENCY` (2, max 2),
 `ONBOARD_REFRESH_DAYS` (30), `ONBOARD_MAX_STORES_LISTED` (25), `MARKETS_TICK_BATCH` (6 re-checks per tick).
 
+**Local stores the server cannot load (HTTP 403 from the data-centre IP).** The user's phone is a real local IP, so
+`markets.reprobe_via_device(country)` re-probes `blocked` / `dead` / unproven markets of a country through the phone of a
+user OF THAT COUNTRY (never another country's): two `search` jobs with the store's canned category queries, judged by
+relevance and by >= 3 distinct priced product urls, recorded with `via='device'` (per-path counters). Success:
+`blocked`/`dead` -> `testing` (a thinner result stays blocked + `needs_extractor`), then the normal machine promotes it
+to `active` after 3 relevant results. A 403 on the phone too keeps `blocked` with the exponential backoff; a phone that
+never answers records nothing. Triggers: `markets_tick` (cron, batch 6, only when such a phone is online) and the START
+of a search (`SearchRun._local_probe_targets`: up to 2 local markets never tried on a phone, in parallel, never delaying
+the answer; their products show only when the market is `active` and passes the relevance gate).
+
+**Store-family extractors** (`app/device/extractor.js`, ids in `device_fetch.STORE_EXTRACTORS`, family tag via
+`known_stores.family`): `jumia_search` (`article.prd`, `a.core`, `h3.name`, `div.prc`, `div.old`, `img.img[data-src]`),
+`magento_search` (`li.product-item`, `.product-item-link`, `[data-price-type=finalPrice] .price`, `.old-price`,
+`img.product-image-photo`; electroplanet / kitea / bricoma / marjane / hmall), `prestashop_search`
+(`article.product-miniature`, `.product-title a`, `.price`, `.regular-price`), `shopify_search` (`.product-card`,
+`/products/` links), `woocommerce_search` (`li.product`, `.woocommerce-loop-product__title`, `.price ins/del`),
+`avito_search` (listing links `/fr/.../*.htm` + "DH" price text), `decathlon_search`, `sephora_search`, `zara_search`;
+every one falls back to embedded JSON state (`__NEXT_DATA__`, `__NUXT__`, `__INITIAL_STATE__`, JSON scripts), JSON-LD
+and the generic extractor, which now also recognises Magento / PrestaShop / WooCommerce / Shopify / Jumia markup and
+waits for the cards (not just the first JSON-LD block). Node tests: `tests/test_store_families.py` +
+`tests/js/fake_dom.js`.
+
+**Location constraint** ("in Morocco", "in Casablanca"; `Intent.location {country, city?, text}`, read defensively):
+its country replaces the profile country for store selection, shipping checks and ranking (the phone is not used for a
+place it is not in); ranking prefers offers from stores of that country (x1.15), then verified `ships_to[country]`
+(x1.08), unknown last (x0.85, never hidden), and picks the local offer of a product sold by several stores.
+
+**Accessory compatibility** (`relevance.compat_check`): "<accessory> for <device model>" queries ("phone case for pixel
+9 pro") parse the target model (family + number + variant words); a title must list EXACTLY that model (Pixel 9 Pro !=
+Pixel 9 Pro XL != Pixel 9, "9/9 Pro" lists both); other variants of the number are dropped, a title listing >= 5 models
+or >= 3 phone brands is universal spam: a close (tier 2) match only, and dropped when a clean exact-fit listing exists.
+
 **Admin** (`X-Admin-Key`): `GET /v1/admin/markets?country=MA` lists the markets that serve that country (its own +
 global) with status / via / counters, and the onboarding rows; `POST /v1/admin/markets/onboard {"country": "MA"}`
 forces a discovery run (202; `queued:false` when one is already pending or running). Store docs:

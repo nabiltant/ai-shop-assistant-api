@@ -11,9 +11,13 @@ Status machine (thresholds are module constants):
   active --DEGRADE_AFTER fails in a row--> degraded --BLOCK_AFTER fails in a row--> blocked --DEAD_AFTER--> dead
   candidate / testing --EXPLORE_BLOCK_AFTER fails in a row--> blocked
   degraded --1 ok--> active        blocked / dead --1 ok--> degraded (probation)
+  blocked / dead --1 ok through the user's phone with >= PROMOTE_MIN_PRODUCTS priced products--> testing
+A market the SERVER cannot load (403 / bot check from the data-centre IP) is re-probed through a phone of that
+country (`reprobe_via_device`, called by markets_tick and, for never-tried local stores, at the start of a search).
 A failed check waits BACKOFF_BASE_S * 2^(fails-1) (max BACKOFF_MAX_S = 7 days) before the next one.
 """
 
+import asyncio
 import logging
 import random
 import time
@@ -474,7 +478,13 @@ def apply_result(row: dict, outcome: str, *, items: int = 0, relevance_score: fl
         elif status == DEGRADED:
             status = ACTIVE
         elif status in (BLOCKED, DEAD):
-            status = DEGRADED
+            # the server was refused but the user's own phone loaded real products (>= PROMOTE_MIN_PRODUCTS distinct
+            # priced urls): straight to `testing`, so the promotion machine (3 relevant results) takes over
+            # (a thinner phone result moves nothing: a search page / one stray card is not a working store)
+            if via in ("device", "both"):
+                status = TESTING if (products or 0) >= PROMOTE_MIN_PRODUCTS else status
+            else:
+                status = DEGRADED
         cur = row.get("via") or "none"
         if via == "both":
             u["via"] = "both"
@@ -649,6 +659,92 @@ async def probe_server(provider: dict, query: str, country: str | None, timeout_
         if it:
             items.append(it)
     return Probe(items=items, state="ok" if items else "empty")
+
+
+# --------------------------------------------------------------------------- device re-probe
+DEVICE_REPROBE_STATUSES = (BLOCKED, DEAD, CANDIDATE, TESTING)
+DEVICE_REPROBE_BATCH = 6
+DEVICE_PROBE_CONCURRENCY = 3
+
+
+def device_counts(row: dict) -> tuple[int, int]:
+    """(device_ok_count, device_fail_count) of a market row (0, 0 when the per-path columns do not exist)."""
+    return int(row.get("device_ok_count") or 0), int(row.get("device_fail_count") or 0)
+
+
+def device_untried(row: dict) -> bool:
+    return sum(device_counts(row)) == 0
+
+
+def device_reprobe_targets(rows: list[dict], providers: dict[str, dict], country: str, now: datetime, *,
+                           only_untried: bool = False, exclude: set[str] | frozenset[str] = frozenset(),
+                           limit: int = DEVICE_REPROBE_BATCH) -> list[tuple[dict, dict]]:
+    """(provider, market row) pairs of the user's own country the SERVER cannot judge (blocked / dead / not yet
+    proven) and that are due: they are worth a try through a phone of that country. A market already proven on a
+    phone (`via` device / both, active / degraded) is left to the normal health machine, a store the phone has no
+    job for is skipped.
+    Never-tried-on-a-phone markets first, then the least recently checked. `only_untried`: the opportunistic
+    start-of-search probe (device_ok_count + device_fail_count == 0)."""
+    c = cc(country)
+    out = []
+    for r in rows:
+        p = providers.get(r.get("provider_id"))
+        if not p or r["provider_id"] in exclude or cc(r.get("country")) != c or r.get("country") == GLOBAL:
+            continue
+        if r.get("status") not in DEVICE_REPROBE_STATUSES or r.get("ships_to_country") is False:
+            continue
+        proven_on_phone = r.get("via") in ("device", "both") and r.get("status") not in (BLOCKED, DEAD, TESTING)
+        if not p.get("is_enabled", True) or proven_on_phone:
+            continue
+        if only_untried and not device_untried(r):
+            continue
+        due = repo._parse_ts(r.get("next_check_at"))
+        if due and due > now:
+            continue
+        prov = {**p, "search_url_template": r.get("search_url_template") or p.get("search_url_template")}
+        if not device_fetch.supported(prov):
+            continue
+        out.append((not device_untried(r), str(r.get("last_checked_at") or ""), prov, r))
+    out.sort(key=lambda x: (x[0], x[1]))
+    return [(p, r) for _, _, p, r in out[:limit]]
+
+
+async def reprobe_via_device(country: str | None, *, limit: int = DEVICE_REPROBE_BATCH,
+                             profile: dict | None = None, rows: list[dict] | None = None) -> dict:
+    """Re-probe the markets of `country` that the server cannot load, through the phone of a user OF THAT COUNTRY that
+    is online (never a phone of another country: the page would be localized / blocked for the wrong place).
+
+    Per market: two `search` jobs with the store's canned category queries; each result is judged (>= 3 distinct
+    priced product urls + relevance) and recorded per path (`via='device'`). Success: via=device, blocked / dead ->
+    testing (-> active after PROMOTE_SUCCESSES relevant results); 403 / bot check on the phone too: stays `blocked`
+    with the exponential backoff; a phone that never answered is not recorded at all. Returns
+    {"country", "probed", "ok", "skipped"}. Never raises."""
+    from app.agent import onboard  # local import: onboard imports this module
+
+    out = {"country": cc(country), "probed": 0, "ok": 0, "skipped": 0}
+    try:
+        c = cc(country)
+        if not available() or not c or c == GLOBAL:
+            return out
+        profile = profile or await onboard.device_profile(c)
+        if not profile or not device_fetch.device_available(profile) or device_fetch.user_country(profile) != c:
+            return out  # no phone of this country online
+        rows = rows if rows is not None else await country_rows(c)
+        provs = {p["id"]: p for p in await repo.providers()}
+        targets = device_reprobe_targets(rows, provs, c, _now(), limit=limit)
+        sem = asyncio.Semaphore(DEVICE_PROBE_CONCURRENCY)
+
+        async def one(prov: dict, row: dict) -> None:
+            async with sem:
+                res = await onboard.reprobe_device_market(prov, row, profile)
+            out["probed"] += int(res is not None)
+            out["ok"] += int(res == "ok")
+            out["skipped"] += int(res is None)
+
+        await asyncio.gather(*(one(p, r) for p, r in targets), return_exceptions=True)
+    except Exception:  # noqa: BLE001 - background bookkeeping
+        log.exception("device re-probe of %s failed", country)
+    return out
 
 
 # --------------------------------------------------------------------------- scheduling
