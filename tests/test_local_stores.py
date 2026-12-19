@@ -353,3 +353,11 @@ async def test_heartbeat_reprobes_due_local_markets_once_per_window(fake, monkey
     assert res and res["ok"] == 1 and calls
     assert await markets.reprobe_on_heartbeat(phone()) is None  # rate limited: one run per country per window
     assert await markets.reprobe_on_heartbeat(phone("")) is None  # no country: nothing to probe
+
+
+def test_canned_queries_follow_the_categories_of_the_notes_with_or_without_a_tag():
+    cats = markets.market_categories
+    assert cats({"notes": "onboarding MA: sports, fashion"}).strip() == "sports, fashion"
+    assert cats({"notes": "onboarding MA [local]: electronics, home"}).strip() == "electronics, home"
+    assert markets.canned_queries("MA", "sports") == ["ballon de football", "tapis de yoga"]
+    assert markets.canned_queries("MA", cats({"notes": "x"})) == ["téléphone portable", "écouteurs"]

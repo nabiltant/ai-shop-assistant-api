@@ -588,7 +588,11 @@ CATEGORY_QUERIES = {  # category keyword in the market notes / provider -> two c
     "pet": ("dog food", "cat litter"), "gaming": ("gaming mouse", "controller"), "general": ("phone", "headphones"),
 }
 LOCAL_QUERIES = {"fr": {"smartphone": "smartphone", "laptop": "ordinateur portable", "phone": "téléphone portable",
-                        "headphones": "écouteurs"},
+                        "headphones": "écouteurs", "sneakers": "baskets", "pillow": "oreiller", "lamp": "lampe",
+                        "perfume": "parfum", "shampoo": "shampooing", "football": "ballon de football",
+                        "yoga mat": "tapis de yoga", "drill": "perceuse", "screwdriver": "tournevis",
+                        "microwave": "micro-ondes", "vacuum cleaner": "aspirateur", "novel": "roman",
+                        "sandals": "sandales", "desk": "bureau", "office chair": "chaise de bureau"},
                  "es": {"smartphone": "smartphone", "laptop": "portátil", "phone": "teléfono móvil",
                         "headphones": "auriculares"},
                  "de": {"smartphone": "Smartphone", "laptop": "Laptop", "phone": "Handy", "headphones": "Kopfhörer"}}
@@ -606,7 +610,11 @@ def canned_queries(country: str | None, categories: str | None = None) -> list[s
 
 def market_categories(row: dict | None) -> str:
     """The categories Hermes listed for the store (kept in the notes: 'onboarding MA [local]: electronics, home')."""
-    return str((row or {}).get("notes") or "").partition("]:")[2]
+    notes = str((row or {}).get("notes") or "")
+    if "]:" in notes:
+        return notes.partition("]:")[2]
+    # "onboarding MA: sports, fashion" (no [local] tag): the categories follow the first colon
+    return notes.partition(":")[2] if notes.startswith("onboarding") else ""
 
 
 @dataclass
