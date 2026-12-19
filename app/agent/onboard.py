@@ -251,9 +251,48 @@ def parse_stores(data, country: str, max_n: int) -> list[dict]:
             "categories": ", ".join(str(c) for c in (st.get("categories") or [])[:6]
                                     if isinstance(c, str))[:200],
         })
+        out[-1]["local_only"] = bool(st.get("local_only")) or regions.is_local_only(dom, out[-1]["categories"])
         if len(out) >= max_n:
             break
     return out
+
+
+def placement(country: str, st: dict, prov: dict | None = None, language: str | None = None) -> dict | None:
+    """Where a discovered / known store may be registered for `country` (the central LOCAL / AFFINITY rule), or None
+    when it must NOT be registered at all. Returns {"mcountry", "kind", "tier", "home"}:
+
+    * the store's HOME country comes from the scout (`home`), the existing provider row, the classifieds table or the
+      domain TLD (`.de` -> DE); `.com`-style domains have none;
+    * a LOCAL row is only legal when the home is the user's country (or an alias, e.g. AT -> DE) or unknown;
+    * a store of another country is never local: it is an AFFINITY store (kind global, a row of THIS country) when
+      its home is one of the country's AFFINITY families, a retailer (not classifieds) and not known to refuse the
+      country; otherwise it is dropped (a Moroccan shopper never gets kleinanzeigen.de, leboncoin.fr, amazon.de ...);
+    * classifieds / used-goods sites (`local_only`) exist for their home country only: never affinity, never global;
+    * a global marketplace (no home) is a `*` row."""
+    country = cc(country)
+    tier = st.get("tier") or st["kind"]
+    dom = st["domain"]
+    cats = st.get("categories") or ""
+    lo = bool(st.get("local_only")) or regions.is_local_only(dom, cats)
+    home = regions.store_home(dom, (prov or {}).get("country"), st.get("home"))
+    homes = regions.home_countries(country)
+    if st.get("ships") is False:
+        return None
+    if home is None or home in homes:
+        if lo and tier == "global":
+            return None  # a classifieds site is never a global store
+        if tier == "local" or lo:
+            return {"mcountry": country, "kind": "local", "tier": "local", "home": home or country}
+        if tier == "global" or st["kind"] == "global":
+            return {"mcountry": "*", "kind": "global", "tier": "global", "home": None}
+        if tier == "affinity":  # no home known (noon.com for a Gulf country): a global row of this country
+            return {"mcountry": country, "kind": "global", "tier": "affinity", "home": None}
+        return {"mcountry": country, "kind": "local", "tier": "local", "home": home or country}
+    # a store of ANOTHER country
+    if lo or not regions.affinity_allowed(country, dom, (prov or {}).get("country"), home=st.get("home"),
+                                          categories=cats, language=language):
+        return None
+    return {"mcountry": country, "kind": "global", "tier": "affinity", "home": home}
 
 
 async def register_stores(country: str, stores: list[dict]) -> int:
@@ -267,13 +306,18 @@ async def register_stores(country: str, stores: list[dict]) -> int:
     have = {(r["provider_id"], r["country"]): r for r in rows}
     added = 0
     for st in stores:
-        tier = st.get("tier") or st["kind"]
         # affinity stores (amazon.fr for Morocco) are stores of ANOTHER country: their market row belongs to the
-        # user's country (kind 'global': not a store OF this country), so health / shipping are tracked per country
+        # user's country (kind 'global': not a store OF this country), so health / shipping are tracked per country.
+        # A store whose home country is not the user's is NEVER registered as a local one (see `placement`).
         prov = by_dom.get(st["domain"])
-        has_home = bool(st.get("home") or (prov and prov.get("country")))
-        mcountry = country if tier == "affinity" and has_home else ("*" if st["kind"] == "global" else country)
-        if prov and prov.get("country") and cc(prov["country"]) != mcountry and tier != "affinity":
+        plan = placement(country, st, prov)
+        if plan is None:
+            log.info("onboarding %s: %s not registered (foreign / classifieds store, or no shipping)", country,
+                     st["domain"])
+            continue
+        mcountry, tier = plan["mcountry"], plan["tier"]
+        kind = plan["kind"]
+        if prov and prov.get("country") and kind == "global" and tier == "global":
             continue  # amazon.de listed as "global" for MA: the DE store stays a DE store (links are localized)
         if not prov:
             pid = agent_setup._slug(st["domain"])
@@ -282,7 +326,7 @@ async def register_stores(country: str, stores: list[dict]) -> int:
             ids.add(pid)
             await db.insert("providers", {
                 "id": pid, "name": st["name"], "domain": st["domain"],
-                "country": (st.get("home") if tier == "affinity" else None) if st["kind"] == "global" else country,
+                "country": country if kind == "local" else (plan["home"] if tier == "affinity" else None),
                 "priority": 60, "is_enabled": True,
                 "needs_proxy": True, "setup_status": "pending"}, returning=False)
             prov = {"id": pid, "domain": st["domain"]}
@@ -296,8 +340,8 @@ async def register_stores(country: str, stores: list[dict]) -> int:
                                                             "country": eq(mcountry)})
             continue
         await db.insert("provider_markets", {
-            "provider_id": prov["id"], "country": mcountry, "kind": st["kind"],
-            "priority": 70 if st["kind"] == "global" else 50, "status": "candidate", "via": "none",
+            "provider_id": prov["id"], "country": mcountry, "kind": kind,
+            "priority": 70 if kind == "global" else 50, "status": "candidate", "via": "none",
             "ships_to_country": st["ships"], "search_url_template": st["template"],
             "notes": f"onboarding {country} [{tier}]: {st['categories']}"[:300]},
             upsert=True, on_conflict="provider_id,country", ignore_duplicates=True, returning=False)
@@ -317,6 +361,7 @@ class Verdict:
     error: str | None = None
     titles: list[str] = field(default_factory=list)
     kind: str = "error"  # ok | blocked | dead | extractor (products, none relevant) | empty | error
+    products: int = 0  # DISTINCT product urls with a price (search pages never count): promotion needs >= 3
 
 
 async def device_search(provider: dict, profile: dict, query: str) -> list[dict] | None:
@@ -368,6 +413,7 @@ async def probe(provider: dict, country: str | None, profile: dict | None, query
     best = max(items_by_path.values(), key=len)
     v.titles = [str(i.get("title") or "") for i in best]
     v.items = len(best)
+    v.products = len({str(i.get("url")) for i in best if i.get("url") and i.get("price") is not None})
     n_ok, v.relevance = markets.relevance_stats(v.titles, query)
     v.ok = n_ok > 0
     v.kind = "ok" if v.ok else "extractor"
@@ -404,7 +450,7 @@ async def _apply_probe(provider: dict, row: dict, v: Verdict) -> dict | None:
         outcome, hint = "fail", v.kind if v.kind in ("blocked", "dead") else None
     return await markets.record_market_result(
         provider["id"], row["country"], outcome, items=v.items, relevance=v.relevance,
-        error=v.error, via=v.via, hint=hint)
+        error=v.error, via=v.via, hint=hint, products=v.products if v.ok else None)
 
 
 # --------------------------------------------------------------------------- the job
@@ -580,8 +626,10 @@ async def _onboard(country: str, run: hermes_budget.Run, ignore_budget: bool = F
                 stop_budget = True
                 return
             via = "both" if v.via in ("device", "both") else "server"
-            if status == "active":
+            if status == "active" and v.products >= markets.PROMOTE_MIN_PRODUCTS:
                 await _promote(provider, row, "active", via)
+            elif status == "active":  # too few real priced products: a search page never proves a store
+                await _promote(provider, row, "testing", via)
             elif status == "partial":
                 await _promote(provider, row, "testing", via)
 
@@ -655,10 +703,14 @@ async def recheck_market(row: dict, provider: dict) -> str | None:
 
 async def markets_tick() -> dict:
     """Cron (every 15 min): re-check due markets (a few per run), then resume / refresh due onboardings."""
-    out = {"checked": 0, "ok": 0, "onboard_queued": 0}
+    out = {"checked": 0, "ok": 0, "onboard_queued": 0, "foreign_locals": 0}
     if not markets.available():
         return out
     s = get_settings()
+    try:  # a foreign store registered as a LOCAL one (kleinanzeigen_de for Morocco) is demoted / removed
+        out["foreign_locals"] = len(await markets.audit_foreign_locals())
+    except Exception:  # noqa: BLE001
+        log.exception("market audit failed")
     due = await markets.due_markets(s.markets_tick_batch * 3)
     provs = {p["id"]: p for p in await repo.providers()}
     for row in due:

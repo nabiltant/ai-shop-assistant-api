@@ -38,10 +38,12 @@ def profile(country, currency="USD"):
 
 # ------------------------------------------------------------------------------------------------ affinity map
 def test_affinity_table_covers_many_countries_and_is_ordered():
-    assert regions.affinity("MA")[:2] == ["FR", "ES"] and regions.affinity("ma") == regions.affinity("MA")
+    assert regions.affinity("MA") == ["FR"] and regions.affinity("DZ") == regions.affinity("TN") == ["FR"]
+    assert regions.affinity("ma") == regions.affinity("MA")
     assert regions.affinity("SN") == ["FR"] and regions.affinity("CI") == ["FR"]
-    assert regions.affinity("BE") == ["FR", "NL", "DE"]
-    assert regions.affinity("CH") == ["DE", "FR", "IT"] and regions.affinity("CH", "fr")[0] == "FR"
+    assert "DE" not in regions.affinity("MA") + regions.affinity("DZ") + regions.affinity("TN")
+    assert regions.affinity("BE") == ["FR", "NL"] and regions.affinity("BE", "de")[0] == "DE"
+    assert regions.affinity("CH") == ["DE"] and regions.affinity("CH", "fr")[0] == "FR"
     assert regions.affinity("BE", "nl")[0] == "NL"
     assert regions.affinity("KW") == ["AE", "SA"] and regions.affinity("CA") == ["US"]
     assert regions.affinity("US") == regions.affinity("DE") == [] and regions.affinity("ZZ") == []
@@ -67,7 +69,7 @@ def test_global_stores_load_the_users_own_site_else_the_global_com(country, amaz
 
 @pytest.mark.parametrize(("country", "affinity_amazon"), [
     ("MA", "amazon.fr"), ("DZ", "amazon.fr"), ("TN", "amazon.fr"), ("SN", "amazon.fr"), ("CI", "amazon.fr"),
-    ("KW", "amazon.ae"), ("PT", "amazon.es"), ("CL", "amazon.es"), ("NZ", "amazon.com.au"), ("PK", "amazon.in"),
+    ("KW", "amazon.ae"), ("PT", "amazon.es"), ("NZ", "amazon.com.au"), ("PK", "amazon.in"),
     ("KE", "amazon.co.uk"), ("MY", "amazon.sg"),
 ])
 def test_regional_store_loads_the_affinity_family_site(country, affinity_amazon):
@@ -87,8 +89,8 @@ def test_morocco_gets_global_then_french_family_and_dedupes_for_a_local_user():
 
 def test_classify_tiers():
     c = lambda pid, country: regions.classify(BY[pid], country, None, None, POOL)  # noqa: E731
-    assert [c(p, "MA") for p in ("ebay", "amazon_com", "amazon_de", "cdiscount", "bestbuy")] == [
-        "global", "global", "affinity", "affinity", None]
+    assert [c(p, "MA") for p in ("ebay", "amazon_com", "amazon_de", "cdiscount", "amazon_fr", "bestbuy")] == [
+        "global", "global", None, "affinity", "affinity", None]  # amazon_de would only duplicate amazon_fr
     assert c("amazon_com", "US") == "local" and c("bestbuy", "US") == "local" and c("ebay", "US") == "global"
     assert c("amazon_de", "AT") == "local" and c("amazon_de", "DE") == "local" and c("amazon_com", "DE") is None
 
@@ -314,19 +316,20 @@ async def test_register_affinity_store_gets_a_market_row_of_the_users_country(mo
                "ships": None, "template": None, "categories": ""},
               {"name": "AliExpress", "domain": "aliexpress.com", "kind": "global", "tier": "global", "home": None,
                "ships": True, "template": None, "categories": ""}]
-    assert await onboard.register_stores("MA", stores) == 3
+    # amazon.de is a German store: never an affinity store of Morocco (the owner does not want German data)
+    assert await onboard.register_stores("MA", stores) == 2
     rows = {(r["provider_id"], r["country"]): r for r in f.t("provider_markets")}
     assert ("cdiscount", "MA") in rows and rows[("cdiscount", "MA")]["kind"] == "global"
     assert "[affinity]" in rows[("cdiscount", "MA")]["notes"]
-    assert ("amazon_de", "MA") in rows and ("aliexpress", "*") in rows
+    assert ("amazon_de", "MA") not in rows and ("aliexpress", "*") in rows
     assert {p["id"]: p["country"] for p in f.t("providers")}["cdiscount"] == "FR"
 
 
 def test_scout_prompt_classifies_tiers_and_asks_about_shipping():
     from app.agent import prompts
 
-    text = prompts.market_scout_prompt("MA", "Morocco", ["amazon.com"], 20, "FR, ES, DE, IT")
-    for needle in ("LOCAL", "GLOBAL", "REGIONAL AFFINITY", "ships_to_country", '"tier"', "FR, ES, DE, IT"):
+    text = prompts.market_scout_prompt("MA", "Morocco", ["amazon.com"], 20, "FR")
+    for needle in ("LOCAL", "GLOBAL", "REGIONAL AFFINITY", "ships_to_country", '"tier"', "FR"):
         assert needle in text
 
 

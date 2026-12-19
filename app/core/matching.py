@@ -1,11 +1,16 @@
 """Product dedupe across stores + catalog upserts."""
 
+import logging
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
+from app.config import get_settings
+from app.core import fx
 from app.core.regions import cc, store_currency
 from app.core.schemas import DiscoverItem, clean_images
 from app.db.postgrest import db, eq
+
+log = logging.getLogger(__name__)
 
 _NOISE = re.compile(r"\b(new|neu|nouveau|2024|2025|2026|edition|version|with|mit|avec|and|und|et|the|for|für|pour)\b")
 
@@ -90,6 +95,8 @@ async def upsert_item(item: DiscoverItem, provider: dict, currency: str,
         }
         if item.currency_source:
             values["currency_source"] = db_currency_source(item.currency_source)
+        if "meta" not in _missing_cols and is_price_verify_store(provider):
+            await _keep_verified_price(values, product["id"], provider["id"], item.url)
         if country and item.ships_to_user is not None and "ships_to" not in _missing_cols:
             ships = await merged_ships(product["id"], provider["id"], item.url, country, item.ships_to_user,
                                        item.shipping_text)
@@ -124,10 +131,11 @@ def offer_currency(item: DiscoverItem, provider: dict, currency: str) -> str | N
     return currency
 
 
-# Optional offer columns: currency_source (20261218000100_device_fetch_resident.sql) and ships_to
-# (20261222000000_shipping_docs.sql). Without the migration the API keeps working: the first write PostgREST rejects
+# Optional offer columns: currency_source (20261218000100_device_fetch_resident.sql), ships_to
+# (20261222000000_shipping_docs.sql) and meta (20261224000000_price_verification.sql). Without the migration the API
+# keeps working: the first write PostgREST rejects
 # drops the column and it is not sent again.
-OPTIONAL_OFFER_COLS = ("currency_source", "ships_to")
+OPTIONAL_OFFER_COLS = ("currency_source", "ships_to", "meta")
 _missing_cols: set[str] = set()
 
 
@@ -136,9 +144,133 @@ def _strip(values: dict) -> dict:
 
 
 def _note_missing(e: Exception) -> bool:
-    new = {c for c in OPTIONAL_OFFER_COLS if c in str(e)} - _missing_cols
+    msg = str(e)
+    new = {c for c in OPTIONAL_OFFER_COLS if re.search(rf"\b{c}\b", msg)} - _missing_cols
     _missing_cols.update(new)
     return bool(new)
+
+
+# ---------------------------------------------------------------------------------------- price verification
+# Marketplaces with several prices per product (SKU / colour / bundle): the search card shows one price, the product
+# page the DEFAULT SKU's. The page is what the user sees when opening the offer, so a verified page price wins over a
+# listing price that differs by more than `price_verify_tolerance` (after fx). The old listing value stays in
+# `offers.meta.price_listing`; a verified price is sticky for VERIFIED_TTL (a later search of the same product must
+# not write the stale card price over it again).
+VERIFIED_TTL = timedelta(hours=12)
+_CERTAIN_SOURCES = ("page", "meta", "symbol", "host")  # a real reading of the page (never 'requested' / unknown)
+
+
+def _roots(domain: str | None) -> set[str]:
+    parts = (domain or "").lower().removeprefix("www.").split(".")
+    return {x for x in parts[:-1] if x}
+
+
+def is_price_verify_store(provider: dict | None, market_notes: str | None = None) -> bool:
+    """PRICE_VERIFY_STORES (AliExpress, Alibaba, Temu, Shein, Banggood by default; provider ids / domain roots) +
+    stores whose market notes say they are a generic marketplace (not Amazon / eBay: their cards are exact)."""
+    s = get_settings()
+    if not s.price_verify or not provider:
+        return False
+    listed = {x.strip().lower() for x in s.price_verify_stores.split(",") if x.strip()}
+    pid = str(provider.get("id") or "").lower()
+    roots = _roots(provider.get("domain"))
+    if pid in listed or pid.split("_")[0] in listed or roots & listed:
+        return True
+    notes = (market_notes or "").lower()
+    return bool(s.price_verify_marketplaces and "marketplace" in notes and not pid.startswith(("amazon", "ebay"))
+                and not roots & {"amazon", "ebay"})
+
+
+def _fresh(ts: str | None, now: datetime | None = None) -> bool:
+    try:
+        t = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return (now or datetime.now(UTC)) - t < VERIFIED_TTL
+
+
+def verified_recently(offer: dict) -> bool:
+    meta = offer.get("meta") if isinstance(offer.get("meta"), dict) else {}
+    return bool(meta.get("price_verified_at") and _fresh(meta["price_verified_at"]))
+
+
+async def _keep_verified_price(values: dict, product_id: str, provider_id: str, url: str) -> None:
+    """The listing price must not overwrite a page price that was verified a moment ago (in place on `values`)."""
+    try:
+        row = await db.select_one("offers", columns="meta", filters={
+            "product_id": eq(product_id), "provider_id": eq(provider_id), "url": eq(url)})
+    except Exception as e:  # noqa: BLE001
+        if not _note_missing(e):
+            log.warning("verified price lookup failed: %s", e)
+        return
+    meta = (row or {}).get("meta")
+    if not isinstance(meta, dict) or meta.get("verify") != "overwritten" or not _fresh(meta.get("price_verified_at")):
+        return
+    page = meta.get("price_page") or {}
+    if page.get("price") is not None and page.get("currency"):
+        values["price"], values["currency"] = page["price"], page["currency"]
+        values["currency_source"] = db_currency_source(page.get("source"))
+
+
+def judge_price(listing: tuple[float | None, str | None], page: tuple[float | None, str | None],
+                tolerance: float) -> tuple[str, float | None]:
+    """('overwrite' | 'keep' | 'skip', relative difference after fx). The page price needs a real currency; a
+    missing / unconvertible listing price is simply replaced by the page price."""
+    p_price, p_cur = page
+    if p_price is None or not p_cur or p_price <= 0:
+        return "skip", None
+    l_price, l_cur = listing
+    if l_price is None or not l_cur or l_price <= 0:
+        return "overwrite", None
+    a, b = fx.to_eur(l_price, l_cur), fx.to_eur(p_price, p_cur)
+    if not a or not b:
+        return "overwrite", None
+    diff = abs(b - a) / a
+    return ("overwrite" if diff > tolerance else "keep"), round(diff, 4)
+
+
+async def apply_verified_price(offer: dict, page: dict, *, tolerance: float | None = None,
+                               country: str | None = None) -> dict:
+    """Compare the price the PRODUCT PAGE shows (read by the user's own phone, `page` = a cleaned device item) with the
+    offer's listing price and write the verdict. Over `tolerance` (default PRICE_VERIFY_TOLERANCE, 25 %) after fx the
+    offer price / currency become the page's (`meta.price_listing` keeps the old value, the mismatch is logged); under
+    it the listing price stays. Either way `meta.price_verified_at`, `meta.price_page` and the SKU range
+    (`price_min` / `price_max`, same currency as the page price) are stored. A page price without a real currency
+    (never 'requested' / unknown) is ignored: a verified price is never labelled with a guessed currency.
+    Returns {action: overwritten | kept | skipped, diff, price, currency}."""
+    tol = get_settings().price_verify_tolerance if tolerance is None else tolerance
+    price, cur = page.get("price"), page.get("currency")
+    if page.get("currency_source") not in _CERTAIN_SOURCES:
+        return {"action": "skipped", "reason": "page currency not read from the page"}
+    verdict, diff = judge_price((offer.get("price"), offer.get("currency")), (price, cur), tol)
+    if verdict == "skip":
+        return {"action": "skipped", "reason": "no page price"}
+    now = _now()
+    old = offer.get("meta") if isinstance(offer.get("meta"), dict) else {}
+    meta = {**old, "price_verified_at": now,
+            "price_page": {"price": price, "currency": cur, "source": page.get("currency_source")},
+            "verify": "overwritten" if verdict == "overwrite" else "kept"}
+    for k in ("price_min", "price_max"):
+        if page.get(k) is not None:
+            meta[k] = page[k]
+    if page.get("price_min") is not None or page.get("price_max") is not None:
+        meta["price_range_currency"] = cur
+    values: dict = {"meta": meta, "last_checked_at": now}
+    if verdict == "overwrite":
+        meta["price_listing"] = {"price": offer.get("price"), "currency": offer.get("currency"),
+                                 "source": offer.get("currency_source")}
+        values |= {"price": price, "currency": cur, "currency_source": db_currency_source(page.get("currency_source"))}
+        if page.get("original_price") is not None:
+            values["original_price"] = page["original_price"]
+        log.warning("price mismatch on %s: listing %s %s vs page %s %s (diff %s): page price wins",
+                    str(offer.get("url"))[:100], offer.get("price"), offer.get("currency"), price, cur,
+                    f"{diff:.0%}" if diff is not None else "n/a")
+    if offer.get("id"):
+        await _update_offer(values, offer["id"])
+    if country and page.get("ships_to_user") is not None and offer.get("id"):
+        await record_shipping(offer["id"], country, page["ships_to_user"], page.get("shipping_text"))
+    return {"action": "overwritten" if verdict == "overwrite" else "kept", "diff": diff, "price": price,
+            "currency": cur}
 
 
 def ships_entry(ships: bool, text: str | None = None) -> dict:

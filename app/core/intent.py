@@ -229,10 +229,45 @@ _BRANDS = [
     "Suunto", "Jabra", "Skullcandy", "Soundcore", "Ugreen", "Baseus", "Belkin", "TP-Link", "Netgear", "AVM",
     "Fritzbox", "Epson", "Brother", "Xbox", "PlayStation",
 ]
+# more brands (data only): peripherals / PC / gaming / audio / phones / cameras / network / tools / kitchen / beauty /
+# fashion / sports / baby. A brand missing here is still detected as "Brand Model" (see relevance.query_brand).
+_BRANDS_MORE = """
+Keychron|Ducky|Akko|Leopold|Varmilo|Glorious|Redragon|Royal Kludge|Anne Pro|NuPhy|Wooting|Epomaker|Cherry|Roccat|
+Mad Catz|Cooler Master|Lian Li|NZXT|be quiet!|Thermaltake|Noctua|Arctic|Deepcool|Fractal Design|Seasonic|Zalman|
+ASRock|EVGA|Sapphire|PowerColor|XFX|PNY|Palit|Gainward|Inno3D|Gamdias|Trust|Genius|A4Tech|Rapoo|Hama|Targus|Wacom|
+Huion|XP-Pen|BenQ|ViewSonic|AOC|Iiyama|Eizo|Alienware|Predator|Nitro|Toshiba|Fujitsu|Medion|Chuwi|
+Teclast|Lexar|Corsair|Patriot|G.Skill|TeamGroup|ADATA|Transcend|Verbatim|Redmi|Poco|Tecno|Infinix|
+Itel|ZTE|Nubia|Fairphone|Blackview|Ulefone|Doogee|Oukitel|Cubot|Umidigi|Meizu|Sharp|Alcatel|Wiko|Condor|Iris|
+Beyerdynamic|AKG|1More|QCY|Haylou|Edifier|Harman Kardon|Bowers & Wilkins|Focal|Yamaha|Denon|Pioneer|Onkyo|
+Technics|FiiO|Moondrop|Tozo|Ultimate Ears|Tribit|Creative|Behringer|Focusrite|Rode|Blue Yeti|
+Fifine|Maono|Insta360|Flywoo|Autel|Parrot|Eachine|iFlight|BetaFPV|SJCAM|Akaso|Tapo|Reolink|Hikvision|Dahua|Ezviz|
+Imou|Eufy|Wyze|Ubiquiti|Mikrotik|D-Link|Tenda|Mercusys|Zyxel|Linksys|Cisco|Aruba|Aukey|Romoss|Choetech|Spigen|
+Otterbox|Torras|Totu|DeWalt|Makita|Milwaukee|Black+Decker|Einhell|Metabo|Hilti|Ryobi|Hikoki|Karcher|Parkside|Worx|
+Festool|Ingco|Stihl|Husqvarna|Dremel|Fluke|Leatherman|Gedore|Wera|Knipex|Moulinex|Russell Hobbs|Kenwood|Krups|
+Magimix|Cuisinart|Instant Pot|Breville|Beko|Whirlpool|Candy|Haier|Hoover|Electrolux|AEG|Zanussi|Indesit|Arcelik|
+Vestel|Brandt|Midea|Gree|Daikin|Shark|Dreame|Narwal|Bissell|Vileda|Tupperware|Zwilling|WMF|Fissler|Le Creuset|
+Lodge|Pyrex|Duralex|Luminarc|Opinel|Victorinox|Joseph Joseph|Brabantia|Calor|Severin|Maybelline|Loreal|NYX|MAC|
+Revlon|Rimmel|Catrice|Sephora|The Ordinary|CeraVe|La Roche-Posay|Vichy|Bioderma|Avene|Eucerin|Neutrogena|Olay|Dove|
+Pantene|Head & Shoulders|Wella|Schwarzkopf|Kerastase|Moroccanoil|GHD|BaByliss|Colgate|Sensodyne|Lacoste|Hugo Boss|
+Davidoff|Paco Rabanne|Versace|Armani|Yves Saint Laurent|Fila|H&M|Mango|Bershka|Pull&Bear|Stradivarius|
+Massimo Dutti|Kappa|Umbro|Lee|Wrangler|Diesel|Guess|Michael Kors|Ralph Lauren|Gant|Timberland|Dr. Martens|Clarks|
+UGG|Mizuno|Brooks|Saucony|Merrell|Berghaus|Fjallraven|Eastpak|Samsonite|American Tourister|Delsey|Tumi|Longchamp|
+Furla|Wilson|Babolat|Yonex|Spalding|Decathlon|Domyos|Quechua|Kalenji|Kipsta|Btwin|Rockrider|Trek|Specialized|
+Cannondale|Coros|Amazfit|Zwift|Peloton|NordicTrack|Bowflex|Technogym|Gymshark|Optimum Nutrition|MyProtein|
+Muscletech|Dymatize|Fisher-Price|Barbie|Hot Wheels|Nerf|Funko|Bandai|Ravensburger|Clementoni|VTech|Chicco|Graco|
+Maxi-Cosi|Joie|Bugaboo|Cybex|Pampers|Huggies|Nuk|Avent|Tommee Tippee|Medela|
+"""
+_BRANDS += [b.strip() for b in _BRANDS_MORE.replace("\n", "").split("|") if b.strip()]
 _BRAND_LOOKUP = {b.lower(): b for b in _BRANDS}
 _AMBIGUOUS_BRANDS = {"nothing", "tile", "ninja", "polar", "omega", "honor", "vivo", "stanley", "brother", "apple",
                      "beats", "converse", "columbia", "puma", "google", "microsoft", "weber", "swatch", "vans",
-                     "kindle", "tommy hilfiger", "on running", "intel", "amd"}
+                     "kindle", "tommy hilfiger", "on running", "intel", "amd",
+                     # ordinary words that are also brands: only a brand next to a category / model
+                     "cherry", "arctic", "sapphire", "glorious", "marshall", "leopold", "poco", "focal", "shark",
+                     "trek", "specialized", "wilson", "lee", "wrangler", "diesel", "guess", "mango", "trust", "genius",
+                     "creative", "nitro", "predator", "iris", "mac", "dove", "candy", "sage", "head", "total",
+                     "nuk", "joie", "gree", "calor", "fila", "kappa", "umbro", "blue yeti", "lodge",
+                     "gant", "wera", "tapo", "decathlon", "hama", "medion", "condor", "sharp", "windows"}
 # product lines -> brand (also strong product signals)
 _LINES = {
     "iphone": "Apple", "ipad": "Apple", "macbook": "Apple", "imac": "Apple", "airpods": "Apple", "airpod": "Apple",

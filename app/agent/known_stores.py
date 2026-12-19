@@ -6,6 +6,8 @@ stores are handled by the "*" markets. Only domains that are known to exist are 
 makes the probe fail (the market then ends up blocked, nothing is shown to users).
 """
 
+from app.core import regions
+
 # (name, domain, search_url_template, categories)
 _S = tuple[str, str, str, str]
 
@@ -290,9 +292,15 @@ KNOWN: dict[str, list[_S]] = {
 
 def known_stores(country: str, max_n: int = 25) -> list[dict]:
     """The fallback stores of one country in the shape `onboard.parse_stores` returns (all local, ships unknown
-    except True: they are the country's own stores)."""
+    except True: they are the country's own stores). Every entry is checked against the LOCAL rule
+    (`regions.local_allowed`: its home country must be this country), and classifieds / used-goods sites carry
+    `local_only: True` (home country only, never affinity / global: avito.ma, leboncoin.fr, kleinanzeigen.de ...)."""
     out = []
-    for name, domain, tpl, cats in KNOWN.get((country or "").upper(), [])[:max_n]:
-        out.append({"name": name, "domain": domain, "kind": "local", "ships": True, "template": tpl,
-                    "categories": cats})
+    c = (country or "").upper()
+    for name, domain, tpl, cats in KNOWN.get(c, [])[:max_n]:
+        if not regions.local_allowed(c, domain, categories=cats):
+            continue  # a foreign store in this country's list: never registered as a local one
+        out.append({"name": name, "domain": domain, "kind": "local", "tier": "local", "ships": True,
+                    "template": tpl, "categories": cats, "home": None,
+                    "local_only": regions.is_local_only(domain, cats)})
     return out

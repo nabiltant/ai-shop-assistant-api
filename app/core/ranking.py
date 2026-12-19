@@ -3,8 +3,9 @@
 Relevance first: every candidate goes through `app/core/relevance.py` and is DROPPED when it doesn't really
 match what the user asked for (accessories, magazines, other models, other brands). What survives is scored
 with relevance as the dominant term, so a weakly matching product can never outrank a strongly matching one,
-and at most `MAX_RESULTS` (10) products are ever returned for a search. For a named model, EXACT matches
-(tier 1) always come before CLOSE ones (tier 2: same base model, other variant); broad searches spread the top 10
+and at most `MAX_RESULTS` (10) products are ever returned for a search. A named product (specific mode) only ever
+returns the SAME product (tier 1, the product offered by most stores first; nothing exact = no results, no similar
+products); CLOSE matches (tier 2) exist for broad queries only, after the exact ones. Broad searches spread the top 10
 over several stores instead of showing one store's listings only.
 """
 

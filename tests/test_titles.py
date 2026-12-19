@@ -57,9 +57,10 @@ def test_store_query_is_shortened_for_long_titles_but_not_for_models():
     assert relevance.store_query("wireless headphones") == "wireless headphones"
 
 
-def test_spec_values_are_soft_but_differences_make_close():
+def test_spec_values_are_soft_a_named_model_keeps_its_capacity_variants():
+    # same model, other capacity: a labelled VARIANT of the same product (tier 1), never "close"
     v = relevance.judge("Samsung Galaxy S24 128GB", "samsung galaxy s24 256gb", mode="specific")
-    assert v.ok and v.tier == relevance.TIER_CLOSE and "capacity" in v.reason
+    assert v.ok and v.tier == relevance.TIER_EXACT and "capacity" in (v.variant or "")
     v = relevance.judge("Samsung Galaxy S24", "samsung galaxy s24 256gb", mode="specific")
     assert v.ok and v.tier == relevance.TIER_EXACT
     assert not relevance.judge("Samsung Galaxy S23 256GB", "samsung galaxy s24 256gb", mode="specific").ok

@@ -85,6 +85,19 @@ class Settings(BaseSettings):
     widen_page_stores: int = 4  # stores whose next result page is fetched
     widen_min_raw_items: int = 6  # a store "returned many" when it gave at least this many raw items
     widen_variant_stores: int = 2  # stores that retry with a query variant
+    # Price verification: marketplaces with several prices per product (SKU / colour / bundle: AliExpress, Alibaba,
+    # Temu, Shein, Banggood + any store whose market is a generic "marketplace") show one price on the search card and
+    # another on the product page. After the first answer the phone reads the product page of the top results from
+    # these stores (<= price_verify_max, price_verify_parallel at a time, price_verify_budget_s in total) and the price
+    # the PAGE shows (what the user sees when opening it) replaces a listing price that differs by more than
+    # price_verify_tolerance (after fx). The old value is kept in offers.meta.price_listing.
+    price_verify: bool = True
+    price_verify_stores: str = "aliexpress,alibaba,temu,shein,banggood"  # provider ids / domain roots
+    price_verify_marketplaces: bool = True  # also every store whose market notes say "marketplace" (not Amazon / eBay)
+    price_verify_max: int = 10
+    price_verify_parallel: int = 3
+    price_verify_tolerance: float = 0.25
+    price_verify_budget_s: float = 30.0
     # split: one parallel agent task per field (fastest, more tokens) | combined: one task per product page
     enrich_mode: Literal["split", "combined"] = "split"
     global_concurrency: int = 64

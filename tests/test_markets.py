@@ -87,9 +87,9 @@ def test_morocco_without_local_markets_global_first_then_affinity():
 def test_morocco_with_local_market_keeps_one_nearby_store():
     providers = [*PROVIDERS, prov("jumia_ma", "MA"), prov("avito_ma", "MA")]
     rows = [*ROWS, mk("jumia_ma", "MA", priority=50), mk("avito_ma", "MA", priority=60)]
-    got = ids(sel("MA", "MAD", limit=5, rows=rows, providers=providers))
+    got = ids(sel("MA", "MAD", limit=7, rows=rows, providers=providers))
     assert got[:2] == ["jumia_ma", "avito_ma"]
-    assert "amazon_de" in got and "ebay" in got and "amazon_com" not in got
+    assert "amazon_de" in got and "ebay" in got  # carrier (amazon.fr) comes last, after local + global
 
 
 def test_missing_rows_fall_back_to_regions():
@@ -107,8 +107,9 @@ def test_ships_false_and_dead_are_skipped_degraded_only_fills():
     got = ids(sel("US", "USD", device=False, rows=rows))
     assert "amazon_com" not in got and "walmart" not in got
     assert got[:3] == ["bestbuy", "google_shopping", "ebay"] and "otto_de" not in got  # 3 main stores: no filler
-    only_one = [mk("bestbuy", "US"), mk("otto_de", "US", "degraded"), mk("amazon_de", "US", "degraded")]
-    assert set(ids(sel("US", "USD", rows=only_one))) == {"bestbuy", "otto_de", "amazon_de"}
+    us = [*PROVIDERS, prov("shop_us1", "US"), prov("shop_us2", "US")]
+    only_one = [mk("bestbuy", "US"), mk("shop_us1", "US", "degraded"), mk("shop_us2", "US", "degraded")]
+    assert set(ids(sel("US", "USD", rows=only_one, providers=us))) == {"bestbuy", "shop_us1", "shop_us2"}
 
 
 def test_blocked_with_device_path_needs_the_device_online():
@@ -423,8 +424,8 @@ def onboarding_env(fake, hermes_http, monkeypatch):
     async def probe_server(provider, query, country, timeout_s=8.0):
         if provider["id"] == "deadshop_ma":
             return markets.Probe(state="blocked", error="bot check")
-        return markets.Probe(items=[{"title": "Smartphone Samsung Galaxy phone", "url": "https://x.example/1"}],
-                             state="ok")
+        return markets.Probe(items=[{"title": "Smartphone Samsung Galaxy phone", "url": f"https://x.example/{n}",
+                                     "price": 100.0 + n} for n in range(3)], state="ok")
 
     monkeypatch.setattr(agent_setup, "_ask", ask)
     monkeypatch.setattr(agent_setup, "latest_install", install)

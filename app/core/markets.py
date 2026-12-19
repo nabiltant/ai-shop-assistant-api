@@ -29,7 +29,18 @@ from app.core import device_fetch, relevance
 from app.core.executors import page_images
 from app.core.http import client
 from app.core.proxy import proxy_url
-from app.core.regions import BIG_LOCAL, GLOBAL, cc, classify, pick_providers, shopping_region
+from app.core.regions import (
+    BIG_LOCAL,
+    GLOBAL,
+    affinity,
+    cc,
+    classify,
+    is_local_only,
+    local_violation,
+    pick_providers,
+    shopping_region,
+    store_home,
+)
 from app.db import repo
 from app.db.postgrest import db, eq, in_, lt
 
@@ -39,6 +50,7 @@ ACTIVE, DEGRADED, BLOCKED, DEAD, CANDIDATE, TESTING = "active", "degraded", "blo
 
 PROMOTE_SUCCESSES = 3
 PROMOTE_MIN_RELEVANCE = 0.6
+PROMOTE_MIN_PRODUCTS = 3  # distinct PRODUCT urls with a price a result must show before testing -> active
 DEGRADE_AFTER = 3
 BLOCK_AFTER = 6
 EXPLORE_BLOCK_AFTER = 4
@@ -203,6 +215,63 @@ def _order(row: dict, p: dict) -> tuple:
     return (row.get("priority") if row.get("priority") is not None else 100, p.get("priority") or 100, p["id"])
 
 
+def row_violation(row: dict, provider: dict | None) -> str | None:
+    """Why this market row breaks the LOCAL rule (None = fine): a `local` row of country X is only legal for a store
+    whose home country is X or one of X's aliases (regions.local_violation); classifieds are home-only. Global ('*')
+    and affinity (kind 'global') rows are not checked here."""
+    country = row.get("country")
+    if not provider or country in (None, "", GLOBAL) or row.get("kind") != "local":
+        return None
+    return local_violation(country, provider.get("domain"), provider.get("country"),
+                           categories=market_categories(row))
+
+
+async def audit_foreign_locals(fix: bool = True) -> list[dict]:
+    """Find (and with `fix` repair) every `local` market row that breaks the LOCAL rule: a foreign store registered as
+    a store of the user's country (production: kleinanzeigen_de / leboncoin_fr as local stores of Morocco). A
+    non-classifieds store whose home country is one of the country's AFFINITY families is demoted to an affinity row
+    (kind 'global', `[affinity]` in the notes, its provider gets its real country); anything else is deleted. Returns
+    one dict per violation {provider_id, country, domain, home, reason, action}. Never raises; [] without tables."""
+    if not available():
+        return []
+    try:
+        rows = await db.select("provider_markets", filters={"kind": eq("local")})
+        provs = {p["id"]: p for p in await db.select("providers", columns="id,domain,country")}
+    except Exception as e:  # noqa: BLE001
+        _mark_down(e)
+        return []
+    out: list[dict] = []
+    for r in rows:
+        p = provs.get(r["provider_id"])
+        reason = row_violation(r, p)
+        if not reason or not p:
+            continue
+        home = store_home(p.get("domain"))  # the domain says where it really lives (not the bad provider row)
+        classifieds = is_local_only(p.get("domain"), market_categories(r))
+        demote = bool(home and not classifieds and home in affinity(r["country"]))
+        entry = {"provider_id": r["provider_id"], "country": r["country"], "domain": p.get("domain"),
+                 "home": home, "reason": reason, "action": "demote" if demote else "delete"}
+        out.append(entry)
+        if not fix:
+            continue
+        try:
+            keys = {"provider_id": eq(r["provider_id"]), "country": eq(r["country"])}
+            if home and cc(p.get("country")) != home:
+                await db.update("providers", {"country": home}, {"id": eq(p["id"])})  # it is a store of `home`
+            if demote:
+                notes = str(r.get("notes") or "")
+                await db.update("provider_markets", {"kind": "global", "notes": (
+                    f"{notes} [affinity] demoted from local: {reason}")[:300]}, keys)
+            else:
+                await db.delete("provider_markets", keys)
+            log.warning("market audit: %s %s/%s: %s", entry["action"], r["provider_id"], r["country"], reason)
+        except Exception as e:  # noqa: BLE001
+            log.warning("market audit of %s/%s failed: %s", r["provider_id"], r["country"], e)
+    if out and fix:
+        _cache.clear()
+    return out
+
+
 def pick_explore(providers_by_id: dict[str, dict], rows: list[dict], chosen: set[str], region: str,
                  device: bool, now: datetime, rng: random.Random) -> tuple[dict, dict] | None:
     """The one candidate / testing market to probe on this search: due for a check, loadable somehow, and the
@@ -249,7 +318,8 @@ def select_markets(providers: list[dict], rows: list[dict] | None, country: str 
     region = shopping_region(country, currency) or ""
     by_id = {p["id"]: p for p in providers}
     mine = [r for r in rows if r["provider_id"] in by_id and (cc(r.get("country")) == region and region
-                                                               or r.get("country") == GLOBAL)]
+                                                               or r.get("country") == GLOBAL)
+            and not row_violation(r, by_id[r["provider_id"]])]  # never a foreign store as a LOCAL one
     local_rows: dict[str, dict] = {}
     global_rows: dict[str, dict] = {}
     aff_rows: dict[str, dict] = {}  # stores of ANOTHER country registered for this one (amazon.fr for Morocco)
@@ -287,6 +357,10 @@ def select_markets(providers: list[dict], rows: list[dict] | None, country: str 
             near_all.append((p, None))
     near_all = aff_main + near_all
     near = near_all if not local_main else near_all[:1]
+    # affinity stores whose shipping to this country is not CONFIRMED (market row ships_to_country is not true, or
+    # no row at all) are fillers of last resort: they come after the local / global stores, never in reserved slots
+    confirmed = [(p, r) for p, r in near if r and r.get("ships_to_country") is True]
+    unconfirmed = [(p, r) for p, r in near if not (r and r.get("ships_to_country") is True)]
     global_all = global_main + extra_global
 
     primary: list[tuple[dict, dict | None, str]] = []
@@ -294,12 +368,13 @@ def select_markets(providers: list[dict], rows: list[dict] | None, country: str 
         for kind, item in zip(("local", "global"), pair, strict=True):
             if item is not None and not any(c[0]["id"] == item[0]["id"] for c in primary):
                 primary.append((item[0], item[1], kind))
-    aff = [(p, r, "near") for p, r in near]
+    aff = [(p, r, "near") for p, r in confirmed]
+    last = [(p, r, "near") for p, r in unconfirmed]
     reserve = min(len(aff), limit // 3)
     if region in BIG_LOCAL:
         reserve = min(reserve, 1)
     take = max(limit - reserve, 0)
-    chosen = primary[:take] + aff + primary[take:]  # affinity fills the reserved slots, then any slot left
+    chosen = primary[:take] + aff + primary[take:] + last  # confirmed affinity fills the reserved slots
     chosen = chosen[:limit]
     for p, r in filler:
         if len(chosen) >= min(limit, MIN_SELECTED):
@@ -353,11 +428,13 @@ def _other_path_works(row: dict, failed: str) -> bool:
 
 def apply_result(row: dict, outcome: str, *, items: int = 0, relevance_score: float | None = None,
                  error: str | None = None, via: str | None = None, now: datetime | None = None,
-                 hint: str | None = None) -> dict:
+                 hint: str | None = None, products: int | None = None) -> dict:
     """Column updates for one result (pure). `outcome`: "ok" (relevant products came back), "fail" (nothing
     usable), "neutral" (products came back but none fit this query: only the averages / check time move) or
     "extractor" (products come back for the canned queries but none is relevant: our extraction does not fit this
     store; `needs_extractor` goes into the notes, the status is NOT touched, so it is never promoted).
+    `products` = how many DISTINCT product urls with a price the result showed (search pages never count): below
+    PROMOTE_MIN_PRODUCTS a `testing` market is not promoted to `active` (None = not known, e.g. API-anything checks).
     `hint` refines a failure: "blocked" (403 / bot check: candidate / testing -> blocked at once, with backoff) or
     "dead" (ConnectError / DNS: dead after ONBOARD_DEAD_AFTER_ERRORS failures in a row)."""
     now = now or _now()
@@ -391,7 +468,8 @@ def apply_result(row: dict, outcome: str, *, items: int = 0, relevance_score: fl
             u["notes"] = notes.replace(f"[{NEEDS_EXTRACTOR}]", "").strip()
         if status == CANDIDATE:
             status = TESTING
-        if status == TESTING and succ >= PROMOTE_SUCCESSES and (rel or 0) >= PROMOTE_MIN_RELEVANCE:
+        if (status == TESTING and succ >= PROMOTE_SUCCESSES and (rel or 0) >= PROMOTE_MIN_RELEVANCE
+                and (products is None or products >= PROMOTE_MIN_PRODUCTS)):
             status = ACTIVE
         elif status == DEGRADED:
             status = ACTIVE
@@ -442,7 +520,8 @@ def apply_result(row: dict, outcome: str, *, items: int = 0, relevance_score: fl
 
 async def record_market_result(provider_id: str, country: str, outcome: str, items: int = 0,
                                relevance: float | None = None, error: str | None = None,
-                               via: str | None = None, hint: str | None = None) -> dict | None:
+                               via: str | None = None, hint: str | None = None,
+                               products: int | None = None) -> dict | None:
     """Update the market row of (store, country) after a search / probe. Returns the new row (None when there is
     no such row or the tables are unavailable). Never raises: health bookkeeping must not break a search.
     Read-modify-write without a lock: two results landing in the same millisecond may lose one count, which only
@@ -455,7 +534,7 @@ async def record_market_result(provider_id: str, country: str, outcome: str, ite
         if not row:
             return None
         values = apply_result(row, outcome, items=items, relevance_score=relevance, error=error, via=via,
-                              hint=hint)
+                              hint=hint, products=products)
         await db.update("provider_markets", values, {"provider_id": eq(provider_id), "country": eq(country)})
         _cache.clear()
         if values.get("status", row.get("status")) != row.get("status"):
@@ -564,9 +643,9 @@ async def probe_server(provider: dict, query: str, country: str | None, timeout_
         return Probe(state="error", error=f"HTTP {r.status_code}")
     host = (urlparse(final).hostname or "").lower()
     items = []
-    for raw in device_fetch.parse_html(page, final):
+    for raw in device_fetch.parse_html(page, final, search_url=url):
         it = device_fetch.clean_item(raw, base=final, allowed_host=host, page_currency=None,
-                                     page_currency_source=None)
+                                     page_currency_source=None, search_url=url)
         if it:
             items.append(it)
     return Probe(items=items, state="ok" if items else "empty")

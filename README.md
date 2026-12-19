@@ -291,14 +291,12 @@ in this priority order:
 
 | Country | Affinity families after local + global (`regions.AFFINITY`) |
 |---|---|
-| MA | FR, ES, DE, IT |
-| DZ | FR, ES, DE |
-| TN | FR, IT, DE |
+| MA / DZ / TN | FR only (no DE / ES / IT: the owner does not want German data for Moroccans) |
 | SN CI CM ML BF NE TG BJ GN MG CD CG GA DJ MR TD CF KM BI RW HT | FR |
-| BE | FR, NL, DE (language `nl`: NL, FR, DE; `de`: DE, NL, FR) |
-| CH | DE, FR, IT (language `fr`: FR, DE, IT; `it`: IT, DE, FR) |
+| BE | FR, NL (language `nl`: NL, FR; `de`: DE, FR) |
+| CH | DE (language `fr`: FR; `it`: IT) |
 | DE AT LI FR GB IE ES IT US BR JP AU AE TR IN SG RU LU | none (local stores dominate; AT / LI -> DE, IE -> GB, LU -> FR + DE are local aliases) |
-| NL | DE, BE |
+| NL | BE |
 | SE / NO / DK / FI / IS | DE (SE), SE + DE (NO), DE + SE (DK), SE + DE (FI), DE + GB (IS) |
 | PL / EE / LV / LT | DE (+ PL for the Baltics) |
 | CZ SK HU RO BG HR SI RS BA MK AL ME XK | DE, PL |
@@ -324,6 +322,24 @@ in this priority order:
 | NG GH KE UG TZ ZM ZW ET NA BW MU | GB, AE |
 | KZ / UZ | TR, AE |
 | any other country | none (local + global only; euro-area countries not listed: DE, FR) |
+
+**Home-country rules** (`regions.local_allowed` / `affinity_allowed` / `LOCAL_ONLY`, enforced in `onboard.placement`,
+`known_stores`, `markets.select_markets` and the `markets_tick` audit `markets.audit_foreign_locals`; violations listed by
+`GET /v1/admin/markets/violations`, repaired by `POST /v1/admin/markets/audit`): a LOCAL market row of country X needs a
+store whose home country (scout `home_country`, provider country, TLD) is X or an alias; classifieds / used-goods sites
+(avito, leboncoin, kleinanzeigen, olx, ...) are home-country only, never affinity or global; affinity = same-language /
+close-trade shipping RETAILERS only; affinity stores whose shipping is not confirmed (`ships_to_country` not true) are
+fillers of last resort. `amazon_de` for a Moroccan user is a carrier loaded as amazon.fr (`site_used` on the job).
+
+**Search pages are not products**: `extractor.js` generic / `device_fetch.clean_item` drop the store's own search page
+(title "Résultats de recherche pour ...", search URLs, the job URL itself); promotion to `active` needs >= 3 distinct
+priced product URLs.
+
+**Price verification** (`PRICE_VERIFY*` settings, `matching.apply_verified_price`, `offers.meta`): for AliExpress,
+Alibaba, Temu, Shein, Banggood (+ generic marketplaces) the phone reads the product page of the top results after the first
+answer; the page's default-SKU price (what the user sees) replaces a listing price that differs by more than 25 % after
+fx, the old value is kept in `meta.price_listing`, the SKU range in `meta.price_min/price_max`. AliExpress prices without
+a readable currency stay unpriced (no `requested` fallback). The store may still show another price for another SKU.
 
 **Which Amazon / eBay site a job loads** (`regions.amazon_host` / `ebay_host`, used by `device_fetch.build_job`):
 the user's own site when the country has one (US amazon.com, CA .ca, GB .co.uk, DE / AT / CH .de, FR / MC / LU .fr,

@@ -127,7 +127,11 @@ _GENERIC = {"product", "products", "stuff", "things", "thing", "items", "item", 
             "devices", "device", "ideas", "idea", "suggestions", "recommendations", "options", "produit", "produits",
             "produkte", "productos", "منتجات", "منتج"}
 # brands that are also ordinary words: not a product signal on their own
-_WORDY_BRANDS = {"nothing", "tile", "ninja", "polar", "honor", "brother", "stanley", "vans"}
+_WORDY_BRANDS = {"nothing", "tile", "ninja", "polar", "honor", "brother", "stanley", "vans", "cherry", "arctic",
+                 "sapphire", "glorious", "marshall", "leopold", "poco", "focal", "shark", "trek", "specialized",
+                 "wilson", "lee", "wrangler", "diesel", "guess", "mango", "trust", "genius", "creative", "nitro",
+                 "predator", "iris", "mac", "dove", "candy", "head", "nuk", "joie", "gree", "calor", "fila", "kappa",
+                 "umbro", "lodge", "gant", "wera", "tapo", "decathlon", "hama", "medion", "condor", "sharp"}
 
 # ---- wrappers (stripped from the start of the message, longest first)
 _REQUEST_LEADS_TXT = [
@@ -152,6 +156,12 @@ _REQUEST_LEADS_TXT = [
     "montre-moi", "ich suche", "ich brauche", "ich möchte", "ich moechte", "kaufen", "busco", "quiero",
     "necesito", "comprar", "bghit", "bghina", "baghi", "bghit nchri", "3tini", "3ndkom", "wach kayn", "fin kayn",
     "chhal taman", "ابغي", "اريد", "ابحث عن", "بغيت", "اشتري",
+    "do research on", "do research about", "do a research on", "do a research about", "research about", "research on",
+    "research", "search about", "search on", "look up", "look into", "find information about", "find info about",
+    "info about", "information about", "tell me more about", "what do you think about", "what do you think of",
+    "what about", "how about", "reviews of", "review of", "opinion about", "opinion on", "compare prices of",
+    "compare price of", "check price of", "check the price of", "check", "can you check", "can you research",
+    "search broader",
 ]
 _SOFT_LEADS_TXT = [
     "what is", "what are", "what's", "whats", "which are", "which is", "tell me about", "tell me", "show", "get",
@@ -169,7 +179,10 @@ _NOISE = {"only", "just", "please", "pls", "plz", "any", "some", "the", "a", "an
           "kindly", "thanks", "thank", "you", "me", "my", "its", "it", "one", "ones", "or", "and", "also", "that",
           "this", "those", "these", "for", "sale", "on", "with", "of", "to", "is", "are", "be", "do", "does",
           "can", "get", "want", "need", "looking", "find", "shop", "store", "stores", "website", "websites", "site",
-          "sites", "prices", "price", "delivery", "delivered", "shipped", "shipping", "buy", "purchase", "order"}
+          "sites", "prices", "price", "delivery", "delivered", "shipped", "shipping", "buy", "purchase", "order",
+          # conversational wrappers that survive in the middle of a sentence ("... research about ...")
+          "research", "researching", "about", "info", "infos", "information", "informations", "details", "review",
+          "reviews", "opinion", "opinions", "thoughts", "think", "know", "tell", "check", "checking", "broader"}
 _PREPS = {"in", "from", "at", "near", "to", "au", "aux", "en", "à", "a", "dans", "chez", "bei", "aus", "nach",
           "available", "sale", "for", "based", "sold", "delivered", "shipped", "ships", "ship", "shipping",
           "inside", "within", "across", "around", "de", "du", "d'", "في", "ب"}
@@ -425,7 +438,9 @@ def _correct(toks: list[str], orig: list[str], extra: set[str]) -> tuple[list[st
         base = t[:-1] if plural else t
         cutoff = 0.82 if len(base) >= 6 else 0.86
         best = None
-        for cand in difflib.get_close_matches(base, _TARGETS, n=3, cutoff=cutoff):
+        # "Keychron C2": an unknown word right before a model id is most likely a brand nobody listed, not a typo
+        brand_model = i + 1 < len(toks) and bool(_MODEL_LIKE.match(toks[i + 1]))
+        for cand in difflib.get_close_matches(base, _TARGETS, n=3, cutoff=0.9 if brand_model else cutoff):
             if cand[0] == base[0] or difflib.SequenceMatcher(None, base, cand).ratio() >= 0.9:
                 best = cand
                 break
@@ -473,6 +488,11 @@ def _signals(toks: list[str]) -> dict:
         elif t in intent_mod._AMBIGUOUS:
             weak = True
     brands = [intent_mod._BRAND_LOOKUP[t] for t in toks if t in intent_mod._BRAND_LOOKUP and t not in _WORDY_BRANDS]
+    for n in (3, 2):  # multi-word brands: "royal kludge", "cooler master", "new balance"
+        for k in range(len(toks) - n + 1):
+            key = " ".join(toks[k:k + n])
+            if key in intent_mod._BRAND_LOOKUP and key not in intent_mod._AMBIGUOUS_BRANDS:
+                brands.append(intent_mod._BRAND_LOOKUP[key])
     brands += [intent_mod._LINES[t] for t in toks if t in intent_mod._LINES]
     models = [t for t in toks if _MODEL_LIKE.match(t) and not intent_mod._NOT_MODEL.match(t)
               and not _YEAR.match(t)]
@@ -481,14 +501,20 @@ def _signals(toks: list[str]) -> dict:
             "numbers": [t for t in toks if t.isdigit() and len(t) >= 3 and not _YEAR.match(t)]}
 
 
-def _title(phrase: str, kind: str, sig: dict) -> str:
+def _title(phrase: str, kind: str, sig: dict, typed: str = "") -> str:
+    """The card title. When the user typed the name with capitals ("Keychron C2 Pro 8K Wired Mechanical Keyboard")
+    their casing is kept; a lower-case message gets the usual pretty-printing."""
     toks = phrase.split()
     if kind == "vehicle":
         return " ".join(w.upper() if (re.search(r"\d", w) and len(w) <= 4) else w.capitalize() for w in toks)
     ident = toks
+    cased = typed.split()
+    if len(cased) == len(toks) and any(w[1:] != w[1:].lower() or w[:1].isupper() for w in cased[1:]) \
+            and not typed.isupper():
+        ident = cased
     # "gtx 1060 ti gpu" -> "GTX 1060 Ti": the trailing category noun is not part of the product's identity
-    if len(ident) > 2 and ident[-1] in _GPU_CATEGORY_NOUNS and (sig["models"] or sig["numbers"]):
-        while ident and ident[-1] in _GPU_CATEGORY_NOUNS:
+    if len(ident) > 2 and ident[-1].lower() in _GPU_CATEGORY_NOUNS and (sig["models"] or sig["numbers"]):
+        while ident and ident[-1].lower() in _GPU_CATEGORY_NOUNS:
             ident = ident[:-1]
     return intent_mod.offer_title(" ".join(ident) or phrase)
 
@@ -503,10 +529,14 @@ def extract_product(message: str, history: list[dict] | None = None, language: s
         text = intent_mod._strip_budget(text)
     if any(p.search(text) for p in _DISCOVERY_RE):
         return Extraction(kind="discovery", verdict="discovery", confidence=0.9, reason="discovery request")
+    wrapped = relevance.strip_wrappers(text)  # "Do research about X" / "what do you think of X" -> "X"
+    wrapper_removed = wrapped != text
+    text = wrapped
     if language in ("fr", "de", "es"):
         text = intent_mod._FILLER_I18N.sub(" ", text)
     toks, orig = _tokenize(text)
     toks, orig, requested = _strip_leads(toks, orig)
+    requested = requested or wrapper_removed
     toks, orig, hints = _strip_places_and_noise(toks, orig)
     toks, orig = _trim_edges(toks, orig)
     toks, orig, again = _strip_leads(toks, orig)
@@ -525,6 +555,9 @@ def extract_product(message: str, history: list[dict] | None = None, language: s
     sig = _signals(toks)
     phrase = " ".join(toks)
     brands = list(dict.fromkeys(b for b in sig["brands"] if b))
+    if not brands and sig["models"] and language in ("en", "fr", "de", "es", "ary", "ar"):
+        for alt in relevance.query_brand(phrase)[:1]:  # "Keychron C2 Pro": a brand no list knows, named before a model
+            brands.append(intent_mod.pretty(" ".join(alt)))
     vbrand, vmodel = sig["vehicle"]
     ex = Extraction(phrase=phrase, corrected_from=corrected_from, requested=requested, hints=hints)
 
@@ -554,7 +587,7 @@ def extract_product(message: str, history: list[dict] | None = None, language: s
         ex.single = True
     ex.brands = brands
     if ex.verdict in ("yes", "uncertain"):
-        ex.title = _title(phrase, ex.kind, sig)
+        ex.title = _title(phrase, ex.kind, sig, " ".join(orig))
     return ex
 
 

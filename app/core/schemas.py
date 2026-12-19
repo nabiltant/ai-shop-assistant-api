@@ -164,21 +164,42 @@ def parse_stock(v: Any) -> bool | None:
     return None
 
 
-_SYMBOLS = {"€": "EUR", "$": "USD", "£": "GBP", "¥": "JPY", "₹": "INR", "CHF": "CHF"}
+_SYMBOLS = {"US$": "USD", "CA$": "CAD", "AU$": "AUD", "NZ$": "NZD", "HK$": "HKD", "R$": "BRL", "S$": "SGD",
+            "€": "EUR", "$": "USD", "£": "GBP", "¥": "JPY", "₹": "INR", "CHF": "CHF", "د.م": "MAD", "درهم": "MAD"}
+# words / abbreviations a shop writes next to a price ("DH41.76", "41,76 Dhs", "Dirham")
+_WORDS = ((re.compile(r"(?<![A-Za-z])dhs?(?![A-Za-z])|(?<![A-Za-z])dirhams?(?![A-Za-z])", re.IGNORECASE), "MAD"),)
+_ISO = {"EUR", "USD", "GBP", "MAD", "CHF", "AED", "SAR", "EGP", "INR", "CAD", "AUD", "PLN", "SEK", "NOK", "DKK",
+        "TRY", "JPY", "DZD", "TND", "BRL", "MXN", "CNY", "KRW", "SGD", "HKD", "NZD", "ZAR", "CZK", "HUF", "RON",
+        "QAR", "KWD", "ILS", "RUB", "NGN", "KES", "BHD", "OMR", "JOD", "LBP", "THB", "MYR", "IDR", "PHP"}
 
 
 def parse_currency(v: Any) -> str | None:
-    """'EUR (from € symbol)' -> 'EUR', '€' -> 'EUR', garbled/unknown -> None (caller falls back)."""
+    """'EUR (from € symbol)' -> 'EUR', '€' -> 'EUR', 'DH41.76' / '41.76DH' / 'MAD41.76' -> 'MAD', 'US$37.49' ->
+    'USD', garbled/unknown -> None (caller falls back). Codes and words may be glued to the number."""
     if not v:
         return None
     t = str(v)
-    m = re.search(r"\b([A-Z]{3})\b", t)
-    if m:
-        return m.group(1)
+    codes = re.findall(r"(?<![A-Za-z])([A-Z]{3})(?![A-Za-z])", t)  # glued to digits is fine: MAD41.76, 41.76MAD
+    for c in codes:
+        if c in _ISO:
+            return c
+    for sym in ("US$", "CA$", "AU$", "NZ$", "HK$", "R$", "S$"):  # before the bare dollar sign
+        if sym in t:
+            return _SYMBOLS[sym]
+    t2 = re.sub(r"\b(US|CA|AU|NZ|HK|SG|C|A|S)\s?\$", lambda m: {"US": "US$", "CA": "CA$", "C": "CA$", "AU": "AU$",
+                                                                "A": "AU$", "NZ": "NZ$", "HK": "HK$", "SG": "S$",
+                                                                "S": "S$"}[m.group(1)], t)
+    if t2 != t:
+        for sym in ("US$", "CA$", "AU$", "NZ$", "HK$", "S$"):
+            if sym in t2:
+                return _SYMBOLS[sym]
+    for rx, code in _WORDS:
+        if rx.search(t):
+            return code
     for sym, code in _SYMBOLS.items():
         if sym in t:
             return code
-    return None
+    return codes[0] if codes else None
 
 
 Count = Annotated[int | None, BeforeValidator(parse_count)]

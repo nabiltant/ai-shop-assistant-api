@@ -250,10 +250,16 @@ AMAZON_NATIVE = {"amazon.com": "USD", "amazon.co.uk": "GBP", "amazon.de": "EUR",
                  "amazon.com.mx": "MXN", "amazon.com.br": "BRL", "amazon.sg": "SGD", "amazon.pl": "PLN",
                  "amazon.se": "SEK"}
 ALI_CURRENCY = "USD"  # AliExpress honours `c_tp`; USD is readable everywhere and in the static fx table
-# families whose job currency is a real request / certain native currency, so it is a safe fallback for a price
-# the page did not label (Google Shopping and the generic extractor only EXPECT one: no guessing for them)
-REQUESTED_FALLBACK = {"amazon", "aliexpress", "ebay", "walmart", "bestbuy", "mediamarkt", "otto", "nike", "steam",
-                      "craigslist"}
+# families whose job currency is a certain native currency (a single-currency site), so it is a safe fallback for a
+# price the page did not label. NOT amazon / ebay / aliexpress: they may ignore the currency cookie (Amazon i18n-prefs,
+# AliExpress c_tp serve a Moroccan phone DH / MAD whatever we ask), so "the currency we requested" would label a MAD
+# number USD (production: 41.76 MAD shown as 37.49 USD = 385 MAD). amazon / ebay keep the HOST-native fallback
+# (amazon.fr -> EUR), AliExpress none at all (STRICT_CURRENCY_FAMILIES). Google Shopping and the generic extractor
+# only EXPECT a currency: no guessing for them either.
+REQUESTED_FALLBACK = {"walmart", "bestbuy", "mediamarkt", "otto", "nike", "steam", "craigslist"}
+# multi-currency marketplaces that serve the visitor's own currency whatever the job asked: a price without a
+# readable currency of its own is kept UNPRICED (the product page is read for it instead), never guessed
+STRICT_CURRENCY_FAMILIES = {"aliexpress"}
 
 
 def _bare(host: str | None) -> str:
@@ -362,7 +368,10 @@ def _job(provider: dict, kind: str, url: str, host: str, extractor: str, country
     20261218000100_device_fetch_resident.sql): `create_jobs` drops them when the DB doesn't have them yet."""
     job = {"provider_id": provider.get("id"), "kind": kind, "url": url, "allowed_host": host,
            "extractor": extractor, "country": country, "currency": currency, "language": language,
-           "cookies": cookies or [], "headers": {"Accept-Language": accept_language(language, country)}}
+           "cookies": cookies or [], "headers": {"Accept-Language": accept_language(language, country)},
+           # the site that is REALLY loaded (amazon.fr for a Moroccan user of the `amazon_de` store): logs / docs
+           # label the market by it, never by the provider's registered country
+           "site_used": host}
     ua = (get_settings().device_fetch_user_agent or "").strip()
     if ua:  # empty by default: the app's own WebView UA is a real phone UA, a wrong one changes the page layout
         job["user_agent"] = ua
@@ -572,9 +581,10 @@ def plan_search(providers: list[dict], profile: dict, currency: str, limit: int,
     return out, jobs
 
 
-# Columns added by 20261218000100_device_fetch_resident.sql. Until that migration is applied the API still works:
+# Columns added by 20261218000100_device_fetch_resident.sql (+ site_used: 20261224000000_price_verification.sql).
+# Until that migration is applied the API still works:
 # the first insert / update that PostgREST rejects drops them and they are not sent again.
-OPTIONAL_COLUMNS = ("headers", "user_agent", "page_currency_source")
+OPTIONAL_COLUMNS = ("headers", "user_agent", "page_currency_source", "site_used")
 _no_optional = False
 
 
@@ -852,19 +862,76 @@ def _ships(raw: dict) -> bool | None:
     return v if isinstance(v, bool) else None
 
 
+# ------------------------------------------------------------------------------------- search pages are no products
+# A store's own search page ("Résultats de recherche pour « go pro camera » | Bricoma") has JSON-LD / og tags like a
+# product page; the generic extractors used to return it as ONE product and the junk was even promoted. Both the
+# phone (extractor.js) and this API drop it: by title, by URL shape and by being the very page the job loaded.
+SEARCH_TITLE = re.compile(
+    r"r[ée]sultats? (?:de (?:la )?recherche|pour)|search results?|results? for\b|suchergebnis|ergebnisse (?:für|fuer)|"
+    r"resultados? de (?:la )?b[úu]squeda|resultados para|risultati (?:della |di )?ricerca|zoekresultaten|"
+    r"wyniki wyszukiwania|arama sonu[cç]lar|s[öo]k(?:resultat|ning)|you searched for|vous avez recherch[ée]|"
+    r"nous avons trouv[ée] \d+|recherche\s*:|\u0646\u062a\u0627\u0626\u062c \u0627\u0644\u0628\u062d\u062b|"
+    r"\u0627\u0644\u0628\u062d\u062b \u0639\u0646", re.IGNORECASE)
+_SEARCH_SEGMENT = re.compile(r"(?:^|/)(?:catalogsearch/result|search|recherche|suche|buscar|cerca|zoeken|szukaj|"
+                             r"arama|ara|sok|resultats|wholesale-[^/]*|results?)(?:/|$|\.html?$)", re.IGNORECASE)
+_SEARCH_ROUTE = re.compile(r"route=product/search|controller=search|[?&]s=[^&]+&post_type=product", re.IGNORECASE)
+
+
+def looks_like_search_title(title: str | None) -> bool:
+    return bool(title and SEARCH_TITLE.search(title))
+
+
+def _page_key(url: str | None) -> str:
+    """host + path + query without fragment / www / trailing slash / tracking params (page identity)."""
+    try:
+        u = urlparse(url or "")
+    except ValueError:
+        return ""
+    q = "&".join(sorted(p for p in u.query.split("&") if p and not p.lower().startswith(("utm_", "ref", "fbclid"))))
+    return f"{(u.hostname or '').lower().removeprefix('www.')}{u.path.rstrip('/')}?{q}"
+
+
+def same_page(url: str | None, other: str | None) -> bool:
+    return bool(url and other and _page_key(url) == _page_key(other))
+
+
+def is_search_url(url: str | None) -> bool:
+    """A search / listing page URL by its shape (`/catalogsearch/result/`, `/search`, `/recherche`, `/suche`,
+    `route=product/search` ...). Google Shopping product URLs carry `q=` and are not judged here."""
+    try:
+        u = urlparse(url or "")
+    except ValueError:
+        return False
+    if family_of_host(u.hostname) == "google":
+        return False
+    return bool(_SEARCH_SEGMENT.search(u.path) or _SEARCH_ROUTE.search(u.query or "") or u.path.rstrip("/") == "/s")
+
+
+def is_search_page_item(title: str | None, url: str | None, *, search_url: str | None = None) -> bool:
+    """True when this "item" is really a search / listing page (so it must be dropped). `search_url` is the page a
+    search / test job loaded (None for product jobs: their item IS the page)."""
+    if looks_like_search_title(title):
+        return True
+    if search_url is None:
+        return False
+    return same_page(url, search_url) or is_search_url(url)
+
+
 def finish_currency(it: dict, *, page_currency: str | None = None, page_source: str | None = None,
-                    host_cur: str | None = None, requested: str | None = None) -> dict:
+                    host_cur: str | None = None, requested: str | None = None, strict: bool = False) -> dict:
     """Currency fallback chain for an item whose price has no readable currency (in place, returns `it`):
     1. the page-level currency the page itself reported (`page_currency`, source page / meta / symbol),
     2. the HOST-native currency of a single-currency store site (amazon.fr -> EUR; source 'host'),
     3. the canonical currency REQUESTED in the job (source 'requested'; only for store families whose job asks
        for a deterministic currency, never the user's one),
     else the listing is kept and its price is dropped (`price: null`): a price in an unknown currency is worse
-    than none."""
+    than none. `strict` (AliExpress): no fallback at all, the price needs a currency of its own."""
     if it.get("currency") or it.get("price") is None:
         return it
     cur = src = None
-    if page_currency and re.fullmatch(r"[A-Z]{3}", page_currency):
+    if strict:
+        pass
+    elif page_currency and re.fullmatch(r"[A-Z]{3}", page_currency):
         cur, src = page_currency, (page_source if page_source in PAGE_SOURCES else "page")
     elif host_cur:
         cur, src = host_cur, "host"
@@ -882,10 +949,11 @@ def finish_currency(it: dict, *, page_currency: str | None = None, page_source: 
 
 def clean_item(raw: Any, *, base: str, allowed_host: str, page_currency: str | None,
                page_currency_source: str | None = None, finalize: bool = True,
-               requested_currency: str | None = None) -> dict | None:
+               requested_currency: str | None = None, search_url: str | None = None) -> dict | None:
     """One item from the phone -> a DiscoverItem-compatible dict, or None when it must be dropped.
     `finalize` applies the currency fallback chain (`finish_currency`); validate_result passes False and applies it
-    after reading the page-level currency from all the items."""
+    after reading the page-level currency from all the items. `search_url` = the page a search / test job loaded:
+    items that ARE that page (or any search page / a title like "Résultats de recherche pour ...") are dropped."""
     if not isinstance(raw, dict):
         return None
     title = _str(raw.get("title"), 300)
@@ -896,6 +964,8 @@ def clean_item(raw: Any, *, base: str, allowed_host: str, page_currency: str | N
         return None
     if _MEDIA_URL.search(url):  # movies / series / e-books / audio: this app sells physical products only
         return None
+    if is_search_page_item(title, url, search_url=search_url):
+        return None  # the store's own search page is not a product
     currency, currency_source = _currency_of(raw, page_currency, page_currency_source)
     price = _num(raw.get("price"))
     if raw.get("price") not in (None, "") and price is None:
@@ -926,12 +996,18 @@ def clean_item(raw: Any, *, base: str, allowed_host: str, page_currency: str | N
         "merchant_url": _abs(raw.get("merchant_url"), base) or merchant_url(url), "brand": _str(raw.get("brand"), 120),
         "model": _str(raw.get("model"), 120), "gtin": gtin if gtin and re.fullmatch(r"\d{8,14}", gtin) else None,
         "specs": specs, "description": _str(raw.get("description"), 2000),
+        # AliExpress product pages: the price range across SKUs (same currency as `price`), None elsewhere
+        "price_min": _num(raw.get("price_min")), "price_max": _num(raw.get("price_max")),
     }
+    for k in ("price_min", "price_max"):
+        if out[k] is not None and not _sane_price(out[k], currency):
+            out[k] = None
     if finalize:
         fam = family_of_host(allowed_host)
         finish_currency(out, page_currency=page_currency, page_source=page_currency_source,
                         host_cur=host_currency(_host(url)) or host_currency(allowed_host),
-                        requested=requested_currency if fam in REQUESTED_FALLBACK else None)
+                        requested=requested_currency if fam in REQUESTED_FALLBACK else None,
+                        strict=fam in STRICT_CURRENCY_FAMILIES)
     return out
 
 
@@ -950,14 +1026,15 @@ def validate_result(job: dict, body: dict, *, max_items: int = 60) -> tuple[dict
     base = final_url or job["url"]
     raw_items = body.get("items") if isinstance(body.get("items"), list) else []
     html = body.get("html") if isinstance(body.get("html"), str) else None
+    search_url = job.get("url") if job.get("kind") != "product" else None  # a search page is never a product
     if ok and not blocked and not raw_items and html and len(html) <= MAX_HTML:
-        raw_items = parse_html(html, base)
+        raw_items = parse_html(html, base, search_url=search_url)
     items: list[dict] = []
     seen: set[str] = set()
     if ok and not blocked:
         for raw in raw_items[: max_items * 2]:
             it = clean_item(raw, base=base, allowed_host=job["allowed_host"], page_currency=page_currency,
-                            page_currency_source=page_source or None, finalize=False)
+                            page_currency_source=page_source or None, finalize=False, search_url=search_url)
             if it and it["url"] not in seen:
                 seen.add(it["url"])
                 items.append(it)
@@ -976,7 +1053,7 @@ def validate_result(job: dict, body: dict, *, max_items: int = 60) -> tuple[dict
     for it in items:
         finish_currency(it, page_currency=page_currency, page_source=page_source or None,
                         host_cur=host_currency(_host(it["url"])) or host_currency(job["allowed_host"]),
-                        requested=requested)
+                        requested=requested, strict=fam in STRICT_CURRENCY_FAMILIES)
 
     def _int(v: Any, hi: int) -> int | None:
         return max(0, min(int(v), hi)) if isinstance(v, int | float) and not isinstance(v, bool) else None
@@ -1056,9 +1133,10 @@ _META_TITLE = re.compile(r"""<meta\b[^>]*property\s*=\s*["']og:title["'][^>]*con
                          re.IGNORECASE)
 
 
-def parse_html(html: str, base_url: str) -> list[dict]:
+def parse_html(html: str, base_url: str, search_url: str | None = None) -> list[dict]:
     """Server-side fallback when the phone sent the page instead of items: JSON-LD Product / ItemList, then og:*
-    meta for a single product page."""
+    meta for a single product page. `search_url` (the page a search job loaded): the og fallback is skipped for a
+    search / listing page (its og:title is "Résultats de recherche pour ...", not a product)."""
     out: list[dict] = []
     for block in _LD_JSON.findall(html):
         try:
@@ -1071,6 +1149,10 @@ def parse_html(html: str, base_url: str) -> list[dict]:
     if not m:
         return []
     import html as html_mod
+
+    if search_url is not None and (same_page(base_url, search_url) or is_search_url(base_url)
+                                   or looks_like_search_title(html_mod.unescape(m.group(1)))):
+        return []  # a search page, not a product
 
     images = [n for x in _meta_images(html) if (n := normalize(x, base_url))]
     price = _META_PRICE.search(html)

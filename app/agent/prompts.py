@@ -226,6 +226,15 @@ Every store belongs to exactly ONE tier for {country_name} (in this priority ord
    Austria / Switzerland, noon.com / amazon.ae for the Gulf, amazon.in for South Asia). kind = "global",
    tier = "affinity" (they are registered as global markets because they are not stores OF {country_name}).
 {hint}
+HARD RULES (our code re-checks them and drops anything that breaks them):
+- LOCAL means the store's HOME country is {country_name} (its domain / company is from {country_name}). A store of
+  another country is NEVER "local": no German, French, Spanish, Italian ... site may be listed as local for
+  {country_name}, whatever its popularity.
+- Classifieds / used-goods / local-pickup sites (Avito, Leboncoin, Kleinanzeigen, OLX, Wallapop, Subito, Marktplaats,
+  Gumtree, Craigslist, Facebook Marketplace ...) are listed ONLY for their own home country, never for a neighbour and
+  never as global or affinity stores.
+- AFFINITY stores must be big RETAILERS (not classifieds) of one of the listed store families that really deliver to
+  {country_name}; give their `home_country` (ISO-2). Do not invent families: only the ones named above.
 For EVERY store say whether it ships to {country_name}: ships_to_country = true / false / null (null = unknown). A
 store that does not ship there must not be listed at all (false is only for a store you are unsure about).
 Exclude: stock-photo / image sites, trading or crypto platforms, coupon-only sites, price-comparison sites that sell
@@ -238,7 +247,8 @@ the answer compact.
 Result JSON:
 {{"stores": [
   {{"name": "<store name>", "domain": "<registrable domain, e.g. jumia.ma>", "kind": "local" or "global",
-    "tier": "local" or "global" or "affinity", "ships_to_country": true, "search_url": "https://<domain>/...{{q}}...",
+    "tier": "local" or "global" or "affinity", "home_country": "<ISO-2 country the store is from, omit for .com>",
+    "ships_to_country": true, "search_url": "https://<domain>/...{{q}}...",
     "language": "<ISO-2 language>", "currency": "<ISO-3 currency>", "categories": ["electronics", "classifieds"],
     "confidence": 0.0 to 1.0 (how sure you are the store exists, sells physical goods and this URL pattern works)}}
 ]}}"""

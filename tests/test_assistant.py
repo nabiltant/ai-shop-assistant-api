@@ -317,15 +317,15 @@ PROVS = [
 
 
 @pytest.mark.parametrize(("country", "currency", "expected"), [
-    # MA: no local store -> GLOBAL (AliExpress, eBay, the .com Amazon) first, then the affinity families FR, ES, DE
-    ("MA", "MAD", ["aliexpress", "ebay", "amazon_com", "amazon_fr", "cdiscount", "amazon_es", "amazon_de"]),
-    (None, "MAD", ["aliexpress", "ebay", "amazon_com", "amazon_fr", "cdiscount", "amazon_es", "amazon_de"]),
-    ("DZ", "EUR", ["aliexpress", "ebay", "amazon_com", "amazon_fr", "cdiscount", "amazon_es", "amazon_de"]),
-    ("TN", None, ["aliexpress", "ebay", "amazon_com", "amazon_fr", "cdiscount", "amazon_de"]),
+    # MA: no local store -> GLOBAL (AliExpress, eBay, the .com Amazon) first, then the FR family ONLY (no ES / DE)
+    ("MA", "MAD", ["aliexpress", "ebay", "amazon_com", "amazon_fr", "cdiscount"]),
+    (None, "MAD", ["aliexpress", "ebay", "amazon_com", "amazon_fr", "cdiscount"]),
+    ("DZ", "EUR", ["aliexpress", "ebay", "amazon_com", "amazon_fr", "cdiscount"]),
+    ("TN", None, ["aliexpress", "ebay", "amazon_com", "amazon_fr", "cdiscount"]),
     ("EG", "EGP", ["aliexpress", "ebay", "amazon_com", "amazon_ae"]),
     ("DE", "EUR", ["amazon_de", "aliexpress", "ebay"]),
     ("AT", "EUR", ["amazon_de", "aliexpress", "ebay"]),
-    ("BE", "EUR", ["aliexpress", "ebay", "amazon_com", "amazon_fr", "cdiscount", "amazon_de"]),
+    ("BE", "EUR", ["aliexpress", "ebay", "amazon_com", "amazon_fr", "cdiscount"]),
     ("GB", "GBP", ["amazon_uk", "aliexpress", "ebay"]),
     ("SA", "SAR", ["aliexpress", "ebay", "amazon_com", "amazon_ae"]),  # Gulf: AE family = affinity
     ("JP", "JPY", ["aliexpress", "ebay", "amazon_com"]),

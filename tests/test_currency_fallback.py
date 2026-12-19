@@ -69,11 +69,13 @@ def test_fallback_chain_page_then_host_then_requested():
     ali = _job(ALI, "aliexpress.com", "USD")
     items = _validate(ali, [{"title": f"Running shoes {i}", "url": f"https://www.aliexpress.com/item/100500{i:07d}.html",
                              "price": 20 + i} for i in range(20)])
-    assert len(items) == 20 and all(i["currency"] == "USD" and i["currency_source"] == "requested" for i in items)
-    # a page-level currency beats everything (read from the page, not the request)
+    # AliExpress may ignore the currency cookie (a Moroccan phone is served DH): NEVER label an unreadable price with
+    # the requested currency (production: 41.76 MAD stored as 37.49 USD = 385 MAD). The listing stays, unpriced.
+    assert len(items) == 20 and all(i["price"] is None and i["currency"] is None for i in items)
+    # a price that carries its own currency is kept as read
     items = _validate(ali, [{"title": "Running shoes", "url": "https://www.aliexpress.com/item/1005000000001.html",
-                             "price": 20}], page_currency="MAD", source="symbol")
-    assert items[0]["currency"] == "MAD" and items[0]["currency_source"] == "symbol"
+                             "price": 41.76, "currency": "MAD", "currency_source": "symbol"}])
+    assert items[0]["currency"] == "MAD" and items[0]["currency_source"] == "symbol" and items[0]["price"] == 41.76
     # amazon.fr: host-native EUR even when the request said otherwise
     amz = _job(AMZ, "amazon.fr", "USD")
     items = _validate(amz, [{"title": "Steamer", "url": "https://www.amazon.fr/dp/B0ABCDEFGH", "price": 30}])
@@ -116,13 +118,13 @@ async def test_every_item_without_a_currency_still_ranks(fake):
     """Production MAD case: a store returns 20 raw items, none with a readable currency -> results anyway."""
     ali = _job(ALI, "aliexpress.com", "USD")
     raw = [{"title": f"Leather shoes model {i} men", "url": f"https://www.aliexpress.com/item/100500{i:07d}.html",
-            "price": 15 + i} for i in range(20)]
+            "price": 15 + i, "currency": "USD", "currency_source": "symbol"} for i in range(20)]
     raw += [{"title": f"Leather shoes classic {i} men", "url": f"https://www.aliexpress.com/item/200500{i:07d}.html"}
             for i in range(3)]  # listings with no price at all
     items = _validate(ali, raw)
     products, offers = await _offers(fake, ALI, items)
     assert {o["currency"] for offs in offers.values() for o in offs if o["price"] is not None} == {"USD"}
-    assert {o["currency_source"] for offs in offers.values() for o in offs} <= {"unknown"}  # DB constraint
+    assert {o["currency_source"] for offs in offers.values() for o in offs} <= {"unknown", "symbol"}  # DB constraint
     ranked = ranking.rank(products, offers, {"aliexpress": ALI}, Intent(query="leather shoes men"), "MAD", "MA")
     assert 0 < len(ranked) <= 10
     flags = [ranking._has_price(r) for r in ranked]

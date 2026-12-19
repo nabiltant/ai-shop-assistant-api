@@ -14,7 +14,7 @@ BRANDS = ["EVGA", "MSI", "ZOTAC", "Gigabyte", "Asus", "Palit", "PNY", "Sapphire"
 
 def real(i: int, tag: str) -> dict:
     brand = BRANDS[i % len(BRANDS)]
-    return {"title": f"{brand} GeForce GTX 1060 {tag}{i} 6GB Graphics Card",
+    return {"title": f"{brand} GeForce GTX 1060 Ti {tag}{i} 6GB Graphics Card",
             "url": f"https://shop.example/p/{tag}-{i}", "price": 150.0 + i, "currency": "EUR"}
 
 
@@ -69,8 +69,8 @@ async def test_second_wave_adds_pages_stores_and_variants_until_ten(wide, monkey
     assert sorted(r["rank"] for r in rows) == list(range(1, 11))
     assert search["status"] == "completed" and search["progress"] == 100
     meta = msg["metadata"]
-    assert meta["result_count"] == 10 and meta["widened"] is True and meta["close_count"] == 10
-    assert "10 products" in msg["content"] and "couldn't find an exact" in msg["content"]
+    assert meta["result_count"] == 10 and meta["widened"] is True and meta["close_count"] == 0
+    assert "10 products" in msg["content"] and "closest" not in msg["content"]
     progress = [v["progress"] for t, v in wide.updates if t == "searches" and "progress" in v]
     assert progress == sorted(progress)  # the progress bar never goes backwards
     done = [v for t, v in wide.updates if t == "searches" and v.get("status") == "completed"]
@@ -152,8 +152,9 @@ async def test_nothing_matched_everywhere_says_what_was_tried(wide, monkeypatch)
     assert not wide.t("search_results")
     meta = msg["metadata"]
     assert meta["result_count"] == 0 and meta["tried"]["listings"] >= 6
-    assert meta["quick_replies"] == ["Find gtx 1060", "Find graphics card"]
-    assert "Nothing matched well" in msg["content"] and "listings" in msg["content"]
+    assert meta["quick_replies"] == ["Search broader: graphics card", "Try another product"]  # no similar models
+    assert "I couldn't find **GTX 1060 Ti**" in msg["content"] and "listings" in msg["content"]
+    assert "different product" in msg["content"] and "closest" not in msg["content"]
     assert search["status"] == "completed"
 
 

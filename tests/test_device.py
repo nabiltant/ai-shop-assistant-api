@@ -473,9 +473,14 @@ def test_clean_item_never_invents_a_currency():
     it = df.clean_item({"title": "Argan oil", "url": "https://www.amazon.fr/dp/B0ABCDEFGH", "price": 45.9},
                        page_currency=None, **kw)
     assert it["price"] == 45.9 and it["currency"] == "EUR" and it["currency_source"] == "host"
-    # a multi-currency store: the canonical currency the job requested
+    # AliExpress (may ignore the currency cookie): the requested currency is NOT a fallback, the price is dropped
     it = df.clean_item({"title": "Argan oil", "url": "https://www.aliexpress.com/item/1005001234567.html",
                         "price": 4.5}, base="https://www.aliexpress.com/w/x.html", allowed_host="aliexpress.com",
+                       page_currency=None, requested_currency="USD")
+    assert it["price"] is None and it["currency"] is None
+    # Steam (the job asks a certain regional currency): the requested currency is a safe fallback
+    it = df.clean_item({"title": "Argan oil", "url": "https://store.steampowered.com/app/1", "price": 4.5},
+                       base="https://store.steampowered.com/search/?term=x", allowed_host="store.steampowered.com",
                        page_currency=None, requested_currency="USD")
     assert it["currency"] == "USD" and it["currency_source"] == "requested"
     # nothing at all (generic store, no request): the listing stays, the price goes

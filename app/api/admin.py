@@ -120,6 +120,28 @@ async def list_markets(country: str | None = Query(default=None, min_length=2, m
                     "why_not_active, last_error and notes explain why a store is not promoted"}
 
 
+@router.get("/markets/violations")
+async def market_violations() -> dict:
+    """LOCAL market rows that break the home-country rule (a foreign store registered as a local store of a country:
+    kleinanzeigen_de / leboncoin_fr for Morocco). Read only; `POST /markets/audit` repairs them (markets_tick does it
+    every 15 minutes anyway: classifieds are deleted, other foreign stores demoted to affinity rows)."""
+    if not markets.available():
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "provider_markets tables are not available")
+    found = await markets.audit_foreign_locals(fix=False)
+    return {"count": len(found), "violations": found,
+            "rule": "a local row of country X needs a store whose home country (provider country / TLD / classifieds "
+                    "table) is X or one of its aliases; classifieds are home-country only"}
+
+
+@router.post("/markets/audit")
+async def market_audit() -> dict:
+    """Repair the violations listed by GET /markets/violations (delete / demote to affinity); returns what was done."""
+    if not markets.available():
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "provider_markets tables are not available")
+    done = await markets.audit_foreign_locals(fix=True)
+    return {"fixed": len(done), "actions": done}
+
+
 @router.post("/markets/onboard", status_code=status.HTTP_202_ACCEPTED)
 async def onboard_country(body: OnboardRequest) -> dict:
     """Queue a discovery run for one country. `force` bypasses the cooldown (a finished / failed / pending row

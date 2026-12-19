@@ -167,6 +167,10 @@ class SearchRun:
         self._unreadable = 0
         self._recovered = 0
         self._max_pct = 0
+        # price verification (matching.apply_verified_price): offers whose product page was read / is being read
+        self._verify_planned: set[str] = set()
+        self._verify_jobs = 0
+        self._price_changed = False
         self._qwords = set(relevance.content_tokens(self.intent.query)) | {
             relevance.normalize(m) for m in self.intent.must_have}
         if market_rows:
@@ -442,13 +446,15 @@ class SearchRun:
         st = self._store_stats.get(spec.provider["id"]) or {"items": 0, "ok": 0}
         n, ok = st["items"], st["ok"]
         outcome = "ok" if ok else ("fail" if not n else "neutral")  # irrelevant products: no verdict on the store
+        products = len(st.get("urls") or ())  # distinct priced product urls (search pages never get this far)
         if ok >= UNPRICED_MIN_ITEMS and not st.get("priced"):
             # relevant products but not one price (Google Shopping in a country where its cards carry none):
             # useless for a price comparison, so the market is demoted like any other failing one, per country
             outcome = "fail"
         await markets_mod.record_market_result(
             spec.provider["id"], row["country"], outcome, items=n, relevance=(ok / n if n else None),
-            error=("no priced products" if outcome == "fail" and n else None if n else "no products"), via=via)
+            error=("no priced products" if outcome == "fail" and n else None if n else "no products"), via=via,
+            products=products if outcome == "ok" else None)
 
     async def _explore(self, provider: dict, row: dict, query: str) -> None:
         """Exploration slot: probe ONE candidate / testing store of the user's country in parallel with the real
@@ -470,7 +476,8 @@ class SearchRun:
         outcome = "ok" if good else ("neutral" if clean else "fail")
         await markets_mod.record_market_result(
             provider["id"], row["country"], outcome, items=len(clean),
-            relevance=(len(good) / len(clean) if clean else None), error=error or "no products", via=via)
+            relevance=(len(good) / len(clean) if clean else None), error=error or "no products", via=via,
+            products=len({i.url for i in good if i.price is not None and i.url}) if good else None)
 
     async def _explore_fetch(self, provider: dict, query: str) -> tuple[list[dict], str | None, str | None]:
         s = self.settings
@@ -515,10 +522,12 @@ class SearchRun:
             counts["ok"] += int(relevant)
             self._raw_total += 1
             if self.selection and pid in self.selection.rows:  # market health bookkeeping
-                st = self._store_stats.setdefault(pid, {"items": 0, "ok": 0, "priced": 0})
+                st = self._store_stats.setdefault(pid, {"items": 0, "ok": 0, "priced": 0, "urls": set()})
                 st["items"] += 1
                 st["ok"] += int(relevant)
                 st["priced"] = st.get("priced", 0) + int(relevant and item.price is not None)
+                if relevant and item.price is not None and item.url:
+                    st.setdefault("urls", set()).add(item.url)
             if not relevant:
                 return
             try:
@@ -833,6 +842,7 @@ class SearchRun:
                     plans.append((p, o, job))
                     price_reads += int(needs_price)
                     self._images_planned.add(p["id"])
+                    self._verify_planned.add(o["id"])  # this page is read now: no second verification job for it
                     break
         return plans
 
@@ -864,7 +874,12 @@ class SearchRun:
             if not item:
                 missed.append(product["id"])
                 return
-            await apply_device_product(item, product_id=product["id"], offer_id=offer["id"], country=self.country)
+            prov = self.providers_by_id.get(offer.get("provider_id"))
+            verify = bool(prov) and matching.is_price_verify_store(prov, self._market_notes(prov))
+            if verify:  # the page price (what the user sees) is checked against the listing price
+                await self._apply_verified(offer, item)
+            await apply_device_product(item, product_id=product["id"], offer_id=offer["id"], country=self.country,
+                                       skip_price=verify)
             self._schedule_rank()
             if len(item.get("images") or []) < cache.MIN_IMAGES:
                 missed.append(product["id"])  # the page gave few photos: let the server fill (it re-checks)
@@ -876,6 +891,88 @@ class SearchRun:
             for pid in missed:
                 self._images_planned.discard(pid)
             await self.fill_images(missed)
+
+    # ---- price verification: the page price (default SKU, what the user sees) beats a card price
+    def _market_notes(self, provider: dict) -> str:
+        row = self.selection.rows.get(provider["id"]) if self.selection else None
+        return str((row or {}).get("notes") or "")
+
+    async def _apply_verified(self, offer: dict, item: dict) -> dict:
+        """Judge one page read against its offer (matching.apply_verified_price); remembers the offer as verified."""
+        self._verify_planned.add(offer["id"])
+        try:
+            res = await matching.apply_verified_price(offer, item, country=self.country)
+        except Exception:  # noqa: BLE001 - verification is a bonus
+            log.exception("price verification failed for offer %s", offer.get("id"))
+            return {"action": "skipped"}
+        if res.get("action") == "overwritten":
+            self._price_changed = True
+        return res
+
+    async def verify_prices(self, ranked: list[ranking.Ranked] | None = None) -> int:
+        """For the top results whose store is in PRICE_VERIFY_STORES (+ marketplaces), the phone reads the product page
+        (same session / region the user will see) and the page price replaces a listing price that differs by more than
+        PRICE_VERIFY_TOLERANCE after fx (matching.apply_verified_price). At most PRICE_VERIFY_MAX jobs per search,
+        PRICE_VERIFY_PARALLEL at a time, PRICE_VERIFY_BUDGET_S in total; runs AFTER the first answer. Returns how many
+        pages were read. Never raises."""
+        s = self.settings
+        if not (self.device and s.price_verify and self.product_ids):
+            return 0
+        t0 = time.monotonic()
+        try:
+            ranked = ranked or await self.write_results()
+            _, offers = await repo.products_with_offers([r.product["id"] for r in ranked])
+        except Exception:  # noqa: BLE001
+            log.exception("price verification: loading offers failed")
+            return 0
+        plans: list[tuple[dict, dict]] = []
+        for r in ranked:
+            best_id = (r.best_offer or {}).get("id")
+            for o in sorted(offers.get(r.product["id"], []), key=lambda x: x.get("id") != best_id):
+                prov = self.providers_by_id.get(o.get("provider_id"))
+                if (not prov or not o.get("url") or o["id"] in self._verify_planned or matching.verified_recently(o)
+                        or not matching.is_price_verify_store(prov, self._market_notes(prov))):
+                    continue
+                job = device_fetch.build_job(prov, self.profile, "product", url=o["url"])
+                if job and self._verify_jobs + len(plans) < s.price_verify_max:
+                    plans.append((o, job))
+                    self._verify_planned.add(o["id"])
+        if not plans:
+            return 0
+        self._verify_jobs += len(plans)
+        sem = asyncio.Semaphore(max(1, s.price_verify_parallel))
+        end_at = t0 + s.price_verify_budget_s
+        read = 0
+
+        async def one(offer: dict, job: dict) -> None:
+            nonlocal read
+            async with sem:
+                left = end_at - time.monotonic()
+                if left <= 1.0:
+                    return
+                try:
+                    rows = await device_fetch.create_jobs(self.user_id, self.search_id, [job], s.device_fetch_job_ttl_s)
+                except Exception:  # noqa: BLE001
+                    log.exception("creating price verification job failed")
+                    return
+                job_id = rows[0]["id"]
+                waiter = device_fetch.JobWaiter([job_id], min(s.device_fetch_wait_s, left), s.device_fetch_poll_s)
+                runner = asyncio.create_task(waiter.run())
+                try:
+                    row = await waiter.wait(job_id)
+                    payload = await device_fetch.take_result(job_id) if row and row.get("status") == "done" else None
+                finally:
+                    await asyncio.gather(runner, return_exceptions=True)
+                item = ((payload or {}).get("items") or [None])[0]
+                if not item:
+                    return
+                read += 1
+                res = await self._apply_verified(offer, item)
+                if res.get("action") != "skipped":
+                    self._schedule_rank()
+
+        await asyncio.gather(*(one(o, j) for o, j in plans), return_exceptions=True)
+        return read
 
     # ---- photos: every top product should end with a gallery (up to 12 images merged across its offers)
     async def fill_images(self, product_ids: list[str] | None = None) -> None:
@@ -1041,6 +1138,8 @@ class SearchRun:
             await asyncio.wait(waiting, timeout=self.settings.widen_budget_s + extra)
             ranked = await self.write_results()
         await self._answer(ranked)
+        if self.device and self.settings.price_verify and ranked:  # never before the first answer
+            self._track(asyncio.create_task(self.verify_prices(ranked)), self._enrich_tasks)
 
         pending = {t for t in (*self._enrich_tasks, *self._discover_tasks, *self._widen_tasks) if not t.done()}
         if pending:
@@ -1054,8 +1153,10 @@ class SearchRun:
             await asyncio.gather(*self._widen_tasks, return_exceptions=True)
         if self._short_queue:  # listings queued by stragglers after the first recovery pass
             await self.recover_titles()
+        if self.device and self.settings.price_verify:  # products the wider search added (bounded by the same cap)
+            await self.verify_prices()
         final = await self.write_results()
-        if {r.product["id"] for r in final} != self._answered_ids:
+        if {r.product["id"] for r in final} != self._answered_ids or self._price_changed:
             await self._answer(final)  # stragglers / the wider search changed the cards: counters and text follow
 
         tokens = await _tokens_used(self.search_id)
@@ -1064,11 +1165,12 @@ class SearchRun:
 
 
 async def apply_device_product(item: dict, *, product_id: str, offer_id: str | None,
-                               country: str | None = None) -> None:
+                               country: str | None = None, skip_price: bool = False) -> None:
     """A product page read by the phone (already validated) -> price / photos / specs / rating on the catalog.
     The item always has a currency when it has a price (page -> host-native -> canonical requested, see
-    device_fetch.finish_currency); a price-less item leaves the offer as it is."""
-    if item.get("price") is not None and offer_id and item.get("currency"):
+    device_fetch.finish_currency); a price-less item leaves the offer as it is. `skip_price`: the price was already
+    judged by `matching.apply_verified_price` (marketplaces with several SKU prices)."""
+    if not skip_price and item.get("price") is not None and offer_id and item.get("currency"):
         await matching.apply_enrichment("price", {k: item.get(k) for k in (
             "price", "original_price", "currency", "currency_source", "in_stock", "delivery_eta")},
             product_id=product_id, offer_id=offer_id)

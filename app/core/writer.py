@@ -104,13 +104,38 @@ def _plural(n: int, one: str, many: str | None = None) -> str:
     return f"{n} {one if n == 1 else (many or one + 's')}"
 
 
+def _is_specific_query(query: str) -> bool:
+    from app.core import relevance
+
+    return relevance.query_mode(query, None) == "specific"
+
+
+def specific_not_found_text(query: str, tried: dict | None = None) -> str:
+    """A named product that no store has: said plainly, nothing else is shown (no similar products)."""
+    from app.core import relevance
+
+    tried = tried or {}
+    label = relevance.identity_label(query)
+    text = (f"I couldn't find **{label}** in the stores available for your location. "
+            "I'd rather show nothing than a different product.")
+    listings, stores = int(tried.get("listings") or 0), int(tried.get("stores") or 0)
+    if listings:
+        where = f" from {_plural(stores, 'trusted store')}" if stores else ""
+        text += f" I checked {_plural(listings, 'listing')}{where} and none of them was exactly that product."
+    return text + " Want me to search the brand more broadly, or try another product?"
+
+
 def no_match_text(query: str, tried: dict | None = None) -> str:
-    """Honest "nothing matched": what was tried (never a store name) and two concrete things to try next."""
+    """Honest "nothing matched": what was tried (never a store name) and two concrete things to try next.
+    A named product (brand + model) gets the "couldn't find THAT product" text: similar products are never offered."""
     tried = tried or {}
     listings, stores = int(tried.get("listings") or 0), int(tried.get("stores") or 0)
     looked = ""
     unreadable = int(tried.get("unreadable") or 0)
-    if listings and unreadable >= 2 and unreadable * 2 >= listings:
+    unreadable_most = bool(listings and unreadable >= 2 and unreadable * 2 >= listings)
+    if _is_specific_query(query) and not unreadable_most:
+        return specific_not_found_text(query, tried)
+    if unreadable_most:
         # most listings had no readable title ("adidas"): never claim they were "not that product"
         return (f"I couldn't read the listings properly for “{query}”: {unreadable} of {listings} had no usable "
                 "title, so I held them back instead of guessing. Please try again in a moment, or describe the "
@@ -131,9 +156,13 @@ def no_match_text(query: str, tried: dict | None = None) -> str:
 
 
 def no_match_quick_replies(query: str, country: str | None = None) -> list[str]:
-    """Two concrete searches (different words / broader category) as one-tap replies."""
+    """Two one-tap replies. A named product: a broader search on the same brand / category, or another product (never
+    a similar model). Otherwise two concrete searches (different words / broader category)."""
     from app.core import relevance
 
+    if _is_specific_query(query):
+        broader = relevance.broader_query(query)
+        return [f"Search broader: {broader}" if broader else "Search broader", "Try another product"]
     return [f"Find {x}" for x in relevance.suggest_queries(query, country)[:2]]
 
 

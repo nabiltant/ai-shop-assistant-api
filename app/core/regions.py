@@ -6,7 +6,8 @@ STORE TIERS (every country, same rule; README "Store tiers and the affinity map"
   2. GLOBAL   international `.com` marketplaces (providers.country is null: AliExpress, eBay, Google Shopping, ...
               plus amazon.com for countries without an Amazon site of their own);
   3. AFFINITY stores of the "store families" close to the country: AFFINITY maps country -> ordered families
-              (Morocco -> FR, ES, DE, IT: the French sites are focused on France but serve francophone countries).
+              (Morocco -> FR only: the French sites are focused on France but serve francophone countries; never
+              German / Spanish / Italian data for a Moroccan, never classifieds, see LOCAL_ONLY / local_allowed).
   `preferences()` returns [own, *aliases, "*", *affinity] (+ the LAST_RESORT tail); `classify()` says which tier
   a store belongs to for a user; `amazon_host()` / `ebay_host()` pick the site a user's job loads.
 
@@ -25,6 +26,9 @@ pick_providers also reserves slots so one region cannot take all of
 `limit`.
 Keep this table in sync with the README ("Stores per user").
 """
+
+import re
+from urllib.parse import urlparse
 
 GLOBAL = "*"
 ANY = "ANY"
@@ -63,43 +67,55 @@ _EAST_EU = ["CZ", "SK", "HU", "RO", "BG", "HR", "SI", "RS", "BA", "MK", "AL", "M
 
 # AFFINITY: country -> store families (a family = the home country of a store group: "FR" = amazon.fr, ebay.fr,
 # cdiscount, fnac ...) that serve this country AFTER its local stores and the global ones, closest first.
+#
+# CONSERVATIVE RULES (the owner does not want a Moroccan shopper to get German data):
+#   * only the SAME-LANGUAGE / close-trade partner of a country, never "whatever ships nearby";
+#   * EU / EEA members may use the big EU neighbours (single market: same VAT, delivery zone and currency), a
+#     non-EU country only its same-language partner (Maghreb / francophone Africa -> FR only, Gulf -> AE / SA ...);
+#   * only SHIPPING retailers (amazon.fr, cdiscount, fnac, ebay.fr ...) and only when they ship to the user's
+#     country (`ships_to_country` / `offers.ships_to`); unknown shipping = filler of last resort (select_markets);
+#   * never classifieds / used-goods / local-pickup sites (avito, leboncoin, kleinanzeigen, olx ...): they are
+#     home-country only, see `LOCAL_ONLY` and `local_allowed`.
 # Countries with big local stores of their own (US, DE, FR, GB, ES, IT, CA, AU, IN, JP, BR, MX, TR, AE, SA ...)
 # have an empty / tiny list: local stores dominate there. Keep in sync with the README.
 AFFINITY: dict[str, list[str]] = {
-    # North Africa / francophone world -> the French family
-    "MA": ["FR", "ES", "DE", "IT"], "DZ": ["FR", "ES", "DE"], "TN": ["FR", "IT", "DE"],
+    # North Africa / francophone world -> the French family ONLY (no DE / ES / IT for Morocco, Algeria, Tunisia)
+    "MA": ["FR"], "DZ": ["FR"], "TN": ["FR"],
     **dict.fromkeys(_FR_AFRICA, ["FR"]),
-    "BE": ["FR", "NL", "DE"], "CH": ["DE", "FR", "IT"],
-    # DACH / Benelux / Nordics / Baltics / Central + Eastern Europe
-    "DE": [], "AT": [], "LI": [], "NL": ["DE", "BE"], "FR": [], "LU": [],
-    "SE": ["DE"], "NO": ["SE", "DE"], "DK": ["DE", "SE"], "FI": ["SE", "DE"], "IS": ["DE", "GB"],
-    "EE": ["DE", "PL"], "LV": ["DE", "PL"], "LT": ["DE", "PL"], "PL": ["DE"],
-    **dict.fromkeys(_EAST_EU, ["DE", "PL"]), "UA": ["PL", "DE"], "GR": ["DE", "IT"], "CY": ["GR", "GB", "DE"],
+    "BE": ["FR", "NL"], "CH": ["DE"],
+    # DACH / Benelux / Nordics / Baltics / Central + Eastern Europe (EU members: the big EU neighbour)
+    "DE": [], "AT": [], "LI": [], "NL": ["BE"], "FR": [], "LU": [],
+    "SE": [], "NO": ["SE", "DK"], "DK": ["SE", "NO"], "FI": ["SE"], "IS": ["DK", "GB"],
+    "EE": ["FI", "DE"], "LV": ["DE", "PL"], "LT": ["DE", "PL"], "PL": ["DE"],
+    **dict.fromkeys(["CZ", "SK", "HU", "RO", "BG", "HR", "SI"], ["DE", "PL"]),
+    # non-EU Balkans: no neighbouring family is "their" family: local + global stores only
+    **dict.fromkeys(["RS", "BA", "MK", "AL", "ME", "XK"], []),
+    "UA": ["PL"], "GR": ["DE"], "CY": ["GR", "GB"],
     "MT": ["IT", "GB"], "SM": ["IT"], "VA": ["IT"],
     # UK / Ireland
     "GB": [], "IE": [],
     # Iberia / Latin America
-    "ES": [], "PT": ["ES"], "AD": ["ES", "FR"], "MX": ["US", "ES"], "BR": [],
-    **dict.fromkeys(_LATAM, ["ES", "US"]),
+    "ES": [], "PT": ["ES"], "AD": ["ES", "FR"], "MX": ["US"], "BR": [],
+    **dict.fromkeys(_LATAM, ["US", "ES"]),
     # Italy
     "IT": [],
     # North America
     "US": [], "CA": ["US"], "PR": ["US"],
     # Gulf / Middle East
     "AE": [], "SA": ["AE"], **dict.fromkeys(_GULF, ["AE", "SA"]), "EG": ["AE", "SA"],
-    **dict.fromkeys(_LEVANT, ["AE", "SA"]), "TR": [], "IL": ["US", "GB"],
+    **dict.fromkeys(_LEVANT, ["AE", "SA"]), "TR": [], "IL": ["US"],
     # South / South-East / East Asia, Oceania
-    "IN": [], **dict.fromkeys(_SOUTH_ASIA, ["IN", "AE"]), "SG": [], **dict.fromkeys(_SEA, ["SG"]),
-    "HK": ["SG", "JP"], "TW": ["JP", "SG"], "JP": [], "KR": ["JP"], "AU": [], "NZ": ["AU"], "FJ": ["AU"],
+    "IN": [], **dict.fromkeys(_SOUTH_ASIA, ["IN"]), "SG": [], **dict.fromkeys(_SEA, ["SG"]),
+    "HK": ["SG"], "TW": ["JP"], "JP": [], "KR": ["JP"], "AU": [], "NZ": ["AU"], "FJ": ["AU"],
     "PG": ["AU"],
     # Sub-Saharan Africa (anglophone) / CIS
-    "ZA": ["GB"], **dict.fromkeys(_ANGLO_AFRICA, ["GB", "AE"]), "KZ": ["TR", "AE"], "UZ": ["TR", "AE"],
+    "ZA": ["GB"], **dict.fromkeys(_ANGLO_AFRICA, ["GB"]), "KZ": ["TR"], "UZ": ["TR"],
     "RU": [],
 }
 # Language-dependent affinity (Switzerland, Belgium): the user's language reorders / replaces the list.
 AFFINITY_BY_LANG: dict[str, dict[str, list[str]]] = {
-    "CH": {"fr": ["FR", "DE", "IT"], "it": ["IT", "DE", "FR"]},
-    "BE": {"nl": ["NL", "FR", "DE"], "de": ["DE", "NL", "FR"]},
+    "CH": {"fr": ["FR"], "it": ["IT"]},
+    "BE": {"nl": ["NL", "FR"], "de": ["DE", "FR"]},
 }
 # countries with large local e-commerce of their own: affinity stores are only a filler there
 BIG_LOCAL = {"US", "CA", "MX", "BR", "GB", "DE", "FR", "ES", "IT", "NL", "PL", "SE", "TR", "EG", "AE", "SA", "IN",
@@ -127,6 +143,125 @@ def store_currency(provider: dict | None) -> str | None:
 def cc(code: str | None) -> str:
     c = (code or "").strip().upper()
     return _ALIAS.get(c, c)
+
+
+# ----------------------------------------------------------------------------------------------- store home country
+# Where a store lives. A LOCAL market row of country X is only legal for a store whose HOME country is X (or one of
+# X's LOCAL_ALIASES): a Moroccan shopper must never get a German classifieds site as a "local" store (production bug:
+# kleinanzeigen_de was registered local for MA). Home comes from (in order) the scout's `home_country`, the
+# provider's `country`, the LOCAL_ONLY table, the domain's country TLD (`.ma`, `.de`, `.com.br`); `.com`-style
+# domains have no home (global).
+_SECOND_LEVEL = {"co.uk": "GB", "org.uk": "GB", "com.br": "BR", "com.au": "AU", "com.mx": "MX", "com.tr": "TR",
+                 "com.eg": "EG", "com.ng": "NG", "co.za": "ZA", "co.in": "IN", "com.pk": "PK", "com.bd": "BD",
+                 "com.my": "MY", "com.ph": "PH", "com.sg": "SG", "com.hk": "HK", "com.tw": "TW", "co.jp": "JP",
+                 "co.kr": "KR", "com.ar": "AR", "com.co": "CO", "com.pe": "PE", "com.tn": "TN", "com.dz": "DZ",
+                 "co.ke": "KE", "com.gh": "GH", "co.nz": "NZ", "com.ua": "UA", "com.sa": "SA", "com.ve": "VE",
+                 "com.ec": "EC", "com.uy": "UY", "com.vn": "VN", "co.id": "ID", "co.th": "TH", "co.il": "IL",
+                 "com.cn": "CN", "com.ru": "RU", "co.ve": "VE", "com.lb": "LB", "com.jo": "JO", "com.qa": "QA",
+                 "com.kw": "KW", "com.bh": "BH", "com.om": "OM", "com.cy": "CY", "com.gr": "GR", "com.pt": "PT"}
+# country-code TLDs that are used as generic ones (no home country)
+_GENERIC_CCTLD = {"co", "io", "tv", "me", "ai", "cc", "to", "ly", "fm", "gg", "ws", "vc", "gl", "sh", "so", "ac",
+                  "ms", "nu", "tk", "ml", "cf", "ga", "gq", "la", "pw", "xyz", "im", "ag", "bz"}
+_NOT_CC = {"eu", "com", "net", "org", "info", "biz", "shop", "store", "online", "site", "app", "dev", "tech",
+           "club", "top", "live", "link", "edu", "gov", "mil", "int", "asia", "mobi", "name", "pro"}
+
+
+def _labels(domain: str | None) -> list[str]:
+    d = (domain or "").lower().strip().strip(".")
+    if "://" in d:
+        d = urlparse(d).hostname or ""
+    d = d.split("/")[0].removeprefix("www.")
+    return [x for x in d.split(".") if x]
+
+
+def domain_country(domain: str | None) -> str | None:
+    """The country a domain's TLD says (`avito.ma` -> MA, `kleinanzeigen.de` -> DE, `x.com.br` -> BR, `.uk` -> GB);
+    None for `.com` / `.net` / ... and the TLDs people use as generic ones (`.io`, `.co`)."""
+    labels = _labels(domain)
+    if len(labels) < 2:
+        return None
+    if ".".join(labels[-2:]) in _SECOND_LEVEL:
+        return _SECOND_LEVEL[".".join(labels[-2:])]
+    tld = labels[-1]
+    if tld in _NOT_CC or tld in _GENERIC_CCTLD or len(tld) != 2 or not tld.isalpha():
+        return None
+    return _ALIAS.get(tld.upper(), tld.upper())
+
+
+# Classifieds / used-goods / local-pickup sites: HOME COUNTRY ONLY. Never a local row of another country and never an
+# affinity store (a Moroccan shopper does not want Kleinanzeigen or Leboncoin ads). root label -> home country (None =
+# the TLD / the scout decides). `local_only_domain` also catches them by category words in the notes.
+LOCAL_ONLY: dict[str, str | None] = {
+    "avito": "MA", "leboncoin": "FR", "kleinanzeigen": "DE", "ebay-kleinanzeigen": "DE", "olx": None,
+    "wallapop": "ES", "milanuncios": "ES", "segundamano": "ES", "subito": "IT", "marktplaats": "NL",
+    "2dehands": "BE", "2ememain": "BE", "gumtree": None, "craigslist": "US", "kijiji": "CA", "ouedkniss": "DZ",
+    "tayara": "TN", "willhaben": "AT", "blocket": "SE", "finn": "NO", "dba": "DK", "donedeal": "IE",
+    "dubizzle": "AE", "opensooq": None, "mudah": "MY", "carousell": None, "sahibinden": "TR", "letgo": None,
+    "expat-dakar": "SN", "coinafrique": None, "jiji": None, "ricardo": "CH", "tutti": "CH", "anibis": "CH",
+    "bazos": None, "vivastreet": None, "preloved": "GB", "shpock": None, "bolha": "SI", "njuskalo": "HR",
+    "avito-ru": "RU", "lalafo": None, "tradera": "SE", "allegrolokalnie": "PL", "ebay-classifieds": None,
+    "facebook": None, "marktplaats-nl": "NL", "trademe": "NZ",
+}
+_CLASSIFIED_WORDS = re.compile(
+    r"\b(classifieds?|second[- ]?hand|used goods|pre[- ]?owned|local pickup|petites annonces)\b", re.IGNORECASE)
+
+
+def local_only_home(domain: str | None) -> tuple[bool, str | None]:
+    """(is it a classifieds / used-goods site, its home country when known)."""
+    labels = _labels(domain)
+    for label in labels[:-1]:
+        if label in LOCAL_ONLY:
+            return True, LOCAL_ONLY[label] or domain_country(domain)
+    return False, None
+
+
+def is_local_only(domain: str | None, categories: str | None = None) -> bool:
+    """Classifieds / used-goods / local-pickup site: strictly home-country only."""
+    return local_only_home(domain)[0] or bool(_CLASSIFIED_WORDS.search(categories or ""))
+
+
+def store_home(domain: str | None, provider_country: str | None = None, hint: str | None = None) -> str | None:
+    """The store's home country: the scout's hint, the provider's country, the LOCAL_ONLY table, the TLD; None =
+    a global `.com`-style store."""
+    for c in (hint, provider_country):
+        if cc(c):
+            return cc(c)
+    return local_only_home(domain)[1] or domain_country(domain)
+
+
+def home_countries(country: str | None) -> set[str]:
+    """The countries whose stores are LOCAL for a user of `country`: itself + LOCAL_ALIASES."""
+    c = cc(country)
+    return {c, *LOCAL_ALIASES.get(c, [])} if c else set()
+
+
+def local_violation(country: str | None, domain: str | None, provider_country: str | None = None, *,
+                    home: str | None = None, categories: str | None = None) -> str | None:
+    """Why a store may NOT be a LOCAL store of `country` (None = allowed). Every home indicator that is known
+    (scout hint, provider country, LOCAL_ONLY table, domain TLD) must be the user's country or one of its aliases."""
+    homes = home_countries(country)
+    seen = {"scout": cc(home), "provider": cc(provider_country), "tld": domain_country(domain),
+            "classifieds table": local_only_home(domain)[1]}
+    for src, h in seen.items():
+        if h and h not in homes:
+            kind = "classifieds " if is_local_only(domain, categories) else ""
+            return f"{kind}store of {h} ({src}) registered as a local store of {cc(country)}"
+    return None
+
+
+def local_allowed(country: str | None, domain: str | None, provider_country: str | None = None, *,
+                  home: str | None = None, categories: str | None = None) -> bool:
+    return local_violation(country, domain, provider_country, home=home, categories=categories) is None
+
+
+def affinity_allowed(country: str | None, domain: str | None, provider_country: str | None = None, *,
+                     home: str | None = None, categories: str | None = None, language: str | None = None) -> bool:
+    """May this store be an AFFINITY store of `country`? Never classifieds; its home must be one of the country's
+    affinity families (a store with no home, a `.com` marketplace, is global instead)."""
+    if is_local_only(domain, categories):
+        return False
+    h = store_home(domain, provider_country, home)
+    return bool(h) and h in affinity(country, language)
 
 
 def shopping_region(country: str | None, currency: str | None) -> str | None:
@@ -240,11 +375,60 @@ def _amazon_is_global(provider: dict, region: str, pool: list[dict]) -> bool:
                    (str(q.get("id") or "") + str(q.get("domain") or "")).lower() for q in pool)
 
 
-def _tier(provider: dict, prefs: list[str], region: str = "", pool: list[dict] | None = None) -> int | None:
+_SITE_FAMILY = {host: c for fam in (AMAZON_FAMILY, EBAY_FAMILY) for c, host in fam.items()}
+_SITE_FAMILY.update({"amazon.co.uk": "GB", "ebay.co.uk": "GB"})
+
+
+def site_family(host: str | None) -> str | None:
+    """The store family (country) of an Amazon / eBay site: amazon.fr -> FR, ebay.co.uk -> GB, amazon.com -> US."""
+    h = (host or "").lower().removeprefix("www.")
+    return _SITE_FAMILY.get(h)
+
+
+# European Amazon / eBay sites that serve a whole region from one account (amazon_de also loads amazon.fr): only
+# these registered countries can act as the carrier of another family's site
+CARRIER_COUNTRIES = EUROZONE | {"PL", "SE"}
+
+
+def effective_country(provider: dict, region: str = "", language: str | None = None) -> str:
+    """The country a store COUNTS for in the tier logic. A regional Amazon / eBay store (`amazon_de`, `ebay_fr`)
+    is a carrier of the Amazon / eBay family: for a user without that country's site it is loaded as the site of
+    the user's nearest AFFINITY family (Morocco: amazon_de -> amazon.fr, family FR), so that is the family it counts
+    for ("FR"), not the DE it is registered under. "" = it would load the global .com site (the global store covers
+    that: the carrier is skipped, returned as "-")."""
+    pc = cc(provider.get("country"))
+    pid = str(provider.get("id") or "")
+    if not pc or not region or pc == region or pc in home_countries(region) or pc == "US":
+        return pc
+    kind = "amazon" if pid.startswith("amazon") else "ebay" if pid.startswith("ebay") else None
+    if not kind or pc not in CARRIER_COUNTRIES:
+        return pc
+    if region in (AMAZON_OWN if kind == "amazon" else EBAY_OWN):
+        return pc  # the user's own site is loaded for every carrier of the family: it counts as it is registered
+    host = (amazon_host if kind == "amazon" else ebay_host)(region, pc, language)
+    fam = site_family(host)
+    if host in (GLOBAL_AMAZON, GLOBAL_EBAY) or not fam:
+        return "-"  # same page as the global store
+    return fam
+
+
+def _tier(provider: dict, prefs: list[str], region: str = "", pool: list[dict] | None = None,
+          language: str | None = None) -> int | None:
     """Index of the first preference this store satisfies (the `.com` Amazon store is global for countries
     without an Amazon store of their own: a Moroccan user gets amazon.com in the global tier, amazon.fr in the
     affinity tier)."""
-    pc = cc(provider.get("country"))
+    pc = effective_country(provider, region, language)
+    if pc == "-":
+        return None
+    if pc != cc(provider.get("country")) and pc and pool:  # a carrier (amazon_de loaded as amazon.fr)
+        kind = "amazon" if str(provider.get("id") or "").startswith("amazon") else "ebay"
+        same = [q for q in pool if str(q.get("id") or "").startswith(kind) and q is not provider
+                and cc(q.get("country")) not in ("", "US")]
+        if any(cc(q.get("country")) == pc for q in same):
+            return None  # the store of that very family exists (amazon_fr): the carrier would be a duplicate page
+        if any(effective_country(q, region, language) == pc and (q.get("priority") or 100, str(q.get("id")))
+               < (provider.get("priority") or 100, str(provider.get("id"))) for q in same):
+            return None  # one carrier is enough
     if pc == "US" and _amazon_is_global(provider, region, pool or [provider]):
         pc = ""
     for i, pref in enumerate(prefs):
@@ -260,7 +444,7 @@ def classify(provider: dict, country: str | None, currency: str | None, language
     """'local' | 'global' | 'affinity' | None (not meant for this user) for one store: the tier it is in."""
     prefs = preferences(country, currency, language)
     region = shopping_region(country, currency) or ""
-    t = _tier(provider, prefs, region, pool)
+    t = _tier(provider, prefs, region, pool, language)
     if t is None:
         return None
     cut = prefs.index(GLOBAL) if GLOBAL in prefs else len(prefs)
@@ -279,7 +463,7 @@ def pick_providers(providers: list[dict], country: str | None, currency: str | N
     region = shopping_region(country, currency) or ""
     usable_all = [p for p in providers if p.get("setup_status") not in ("blocked", "failed")]
     pool = usable_all or list(providers)
-    tiers = {id(p): _tier(p, prefs, region, pool) for p in pool}
+    tiers = {id(p): _tier(p, prefs, region, pool, language) for p in pool}
     cut = prefs.index(LAST_RESORT) if LAST_RESORT in prefs else len(prefs)
     eligible = sorted((p for p in pool if tiers[id(p)] is not None and tiers[id(p)] < cut),
                       key=lambda p: tiers[id(p)])
@@ -287,7 +471,7 @@ def pick_providers(providers: list[dict], country: str | None, currency: str | N
         eligible += sorted((p for p in pool if tiers[id(p)] is not None and tiers[id(p)] > cut),
                            key=lambda p: tiers[id(p)])
     if len(eligible) < min(2, len(pool)):  # one store (or none) for the region: add the rest, nearest first
-        rest = [p for p in pool if p not in eligible]
+        rest = [p for p in pool if p not in eligible and not is_local_only(p.get("domain"))]  # never classifieds
         near = [p for p in rest if cc(p.get("country")) not in FAR_REGIONS]
         far = [p for p in rest if cc(p.get("country")) in FAR_REGIONS]
         eligible += near + far[: max(0, 2 - len(eligible) - len(near))]  # far stores: only to reach two

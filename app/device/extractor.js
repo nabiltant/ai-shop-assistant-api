@@ -136,9 +136,14 @@
     return /^(USD|CAD|AUD|MXN|SGD|NZD|HKD)$/.test(j) ? j : 'USD';
   }
 
+  // "DH41.76", "41.76DH", "Dhs41", "MAD41.76", "41,76MAD": a code / word glued to the number gets a space first
+  function unglue(s) {
+    return String(s).replace(/([A-Za-z\u00c0-\u024f\u0600-\u06ff])(\d)/g, '$1 $2').replace(/(\d)([A-Za-z\u00c0-\u024f\u0600-\u06ff])/g, '$1 $2');
+  }
+
   function detectCurrency(s) {
     if (!s) return null;
-    s = String(s).replace(DOLLAR_PREFIX, '$1$$');
+    s = unglue(String(s).replace(DOLLAR_PREFIX, '$1$$'));
     var m = s.toUpperCase().match(/\b([A-Z]{3})\b/g);
     if (m) { for (var i = 0; i < m.length; i++) if (ISO.indexOf(m[i]) >= 0) return m[i]; }
     for (var j = 0; j < SYMBOLS.length; j++) if (s.indexOf(SYMBOLS[j][0]) >= 0) return SYMBOLS[j][1];
@@ -351,6 +356,8 @@
       ships_to_user: typeof o.ships === 'boolean' ? o.ships : null,
       shipping_text: o.shipping_text ? clean(o.shipping_text).slice(0, 160) : null,
       merchant_url: o.merchant_url ? abs(o.merchant_url) : null,
+      price_min: typeof o.price_min === 'number' && o.price_min > 0 ? o.price_min : null,
+      price_max: typeof o.price_max === 'number' && o.price_max > 0 ? o.price_max : null,
       in_stock: typeof o.in_stock === 'boolean' ? o.in_stock : null, delivery_eta: o.delivery_eta ? clean(o.delivery_eta).slice(0, 120) : '',
       brand: o.brand ? clean(o.brand).slice(0, 120) : null, model: o.model ? clean(o.model).slice(0, 120) : null,
       gtin: o.gtin ? String(o.gtin).replace(/\D/g, '') || null : null, specs: o.specs || {},
@@ -485,7 +492,7 @@
   }
 
   // generic DOM: elements showing a price, climbed up to a card holding a link + image
-  var PRICE_RX = /(?:[€£$¥₹₩₺]|\b(?:EUR|USD|GBP|MAD|DH|CHF|AED|SAR|EGP|INR|CAD|AUD|PLN|SEK|TRY|JPY|DZD|TND)\b)\s?\d|\d[\d.,\u00a0\u202f ]*\s?(?:[€£$¥₹]|\b(?:EUR|USD|GBP|MAD|DH|Dhs|CHF|AED|SAR|EGP|INR|CAD|AUD|zł|kr|TL)\b)/i;
+  var PRICE_RX = /(?:[€£$¥₹₩₺]|(?:^|[^A-Za-z])(?:EUR|USD|GBP|MAD|DH|Dhs|CHF|AED|SAR|EGP|INR|CAD|AUD|PLN|SEK|TRY|JPY|DZD|TND)(?![A-Za-z]))\s?\d|\d[\d.,\u00a0\u202f ]*\s?(?:[€£$¥₹]|(?:EUR|USD|GBP|MAD|DH|Dhs|CHF|AED|SAR|EGP|INR|CAD|AUD|zł|kr|TL)(?![A-Za-z]))/i;
   function heuristicCards(linkRx) {
     var cards = [], seenCard = [];
     var leaves = qa('span, div, p, b, strong, ins').filter(function (el) {
@@ -697,21 +704,18 @@
   }
   function aliItemUrl(id) { return 'https://' + location.hostname + '/item/' + id + '.html'; }
 
-  // AliExpress serves whatever `aep_usuc_f` it accepted - which is not always what we asked for. Read the real
-  // currency from the page: runParams / __INIT_DATA__ price objects, og:price:currency, JSON-LD, else the symbol
-  // or code inside the rendered price ("MAD 45,90", "45,90 Dhs", "DH 45,90", "US $12.34", "€12,34").
-  function aliCurrency() {
-    var sig = pageCurrency();
-    if (sig) return sig;
-    var t = firstText(document, ['[class*="price--currentPriceText"]', '[class*="price-default--current"]',
-      '[class*="price--current"]', '[class*="price-sale"]', '[class*="multi--price-sale"]', '.product-price-current',
-      '[class*="price"]']);
-    var c = t ? detectCurrency(t) : null;
-    return c ? { currency: c, source: 'symbol' } : null;
+  // The currency of ONE AliExpress price: what the rendered text shows ("DH41.76", "US $37.49", "MAD 41,76"), else the
+  // currency code of that very price object in the page state. NEVER the page-level / requested currency: AliExpress
+  // serves a Moroccan phone DH / MAD whatever the c_tp cookie asked (production: 41.76 MAD stored as 37.49 USD).
+  // Nothing readable -> null (the API keeps the listing unpriced and the product page is read instead).
+  function aliPriceCurrency(text, stateCode) {
+    var t = text ? detectCurrency(String(text)) : null;
+    if (t) return { currency: t, source: 'symbol' };
+    var sc = isoCode(stateCode);
+    return sc ? { currency: sc, source: 'page' } : { currency: null, source: 'unknown' };
   }
   function aliFromState() {
     var found = [];
-    var fallback = aliCurrency() || {};
     aliStates().forEach(function (st) {
       deepFind(st, function (n) { return n.productId && (n.title || n.prices || n.image); }, found);
     });
@@ -722,13 +726,13 @@
       var orig = pr.originalPrice || {};
       var img = n.image && (n.image.imgUrl || n.image.url) || n.imageUrl || n.imgUrl;
       var ev = n.evaluation || {};
+      var priceText = sale.formattedPrice || (sale.minPrice != null ? String(sale.minPrice) : null);
+      var pc = aliPriceCurrency(sale.formattedPrice, sale.currencyCode || sale.currency || pr.currencyCode || pr.currency);
       return item({
         title: t, url: aliItemUrl(n.productId),
-        priceText: sale.formattedPrice || (sale.minPrice != null ? String(sale.minPrice) : null),
+        priceText: priceText,
         originalText: orig.formattedPrice || (orig.minPrice != null ? String(orig.minPrice) : null),
-        currency: sale.currencyCode || sale.currency || pr.currencyCode || pr.currency || fallback.currency || null,
-        currency_source: (sale.currencyCode || sale.currency || pr.currencyCode || pr.currency) ? 'page'
-          : (fallback.source || 'unknown'),
+        currency: pc.currency, currency_source: pc.source,
         image: img ? aliFull(abs(img)) : null,
         rating: ev.starRating != null ? parseFloat(ev.starRating) : null,
         review_count: null, delivery_eta: ''
@@ -737,7 +741,6 @@
   }
   function aliFromDom() {
     var byId = {};
-    var fallback = aliCurrency() || {};
     qa('a[href*="/item/"]').forEach(function (a) {
       var m = (a.getAttribute('href') || '').match(/\/item\/(?:[^/]*\/)?(\d{6,})\.html/);
       if (!m || byId[m[1]]) return;
@@ -749,11 +752,10 @@
       var title = chooseTitle(titleCandidates(card, [{ sel: 'h3' }, { sel: 'h1' }, { sel: '[class*="title" i]' },
         { sel: 'img', attrs: ['alt'], text: false }]).concat([a.getAttribute('title')]));
       var img = imgSrc(q('img[src*="alicdn"], img[data-src*="alicdn"], img', card));
-      var fromText = priceEl ? detectCurrency(txt(priceEl)) : null;
+      var pc = aliPriceCurrency(priceEl ? txt(priceEl) : null, null);
       byId[m[1]] = item({
         title: title, url: aliItemUrl(m[1]), priceText: priceEl ? txt(priceEl) : null, originalText: origEl ? txt(origEl) : null,
-        currency: fromText || fallback.currency || null,
-        currency_source: fromText ? 'symbol' : (fallback.source || 'unknown'),
+        currency: pc.currency, currency_source: pc.source,
         image: img ? aliFull(img) : null, rating: firstText(card, ['[class*="evaluation"]', '[class*="star"]']) || null
       });
     });
@@ -768,6 +770,30 @@
       items = finalize(items.concat(aliFromDom()));
     }
     return items;
+  }
+  // Price range across the SKUs of an AliExpress product (runParams skuModule.skuPriceList / priceModule min / max), in
+  // the same currency as the displayed price; {min: null, max: null} when the page gives none or the currencies differ.
+  function aliPriceRange(rp, cur) {
+    var out = { min: null, max: null };
+    if (!rp || !cur) return out;
+    var vals = [];
+    function add(a) {
+      if (a && typeof a === 'object' && typeof a.value === 'number' && a.value > 0 && (!a.currency || a.currency === cur)) vals.push(a.value);
+    }
+    try {
+      var list = (rp.skuModule && rp.skuModule.skuPriceList) || [];
+      list.slice(0, 400).forEach(function (sku) {
+        var v = (sku && sku.skuVal) || {};
+        add(v.skuActivityAmount || v.skuAmount);
+      });
+      var pm = rp.priceModule || {};
+      [pm.minActivityAmount, pm.maxActivityAmount, pm.minAmount, pm.maxAmount].forEach(add);
+    } catch (e) { /* the page has no usable range */ }
+    if (vals.length) {
+      out.min = Math.round(Math.min.apply(null, vals) * 100) / 100;
+      out.max = Math.round(Math.max.apply(null, vals) * 100) / 100;
+    }
+    return out;
   }
   async function aliexpressProduct() {
     await waitFor(function () { return q('h1, [data-pl="product-title"]'); });
@@ -797,11 +823,17 @@
       (rp && rp.titleModule && rp.titleModule.subject) || meta(['og:title']);
     var pmCur = (pm.minActivityAmount && pm.minActivityAmount.currency) || (pm.minAmount && pm.minAmount.currency) ||
       (pm.maxAmount && pm.maxAmount.currency) || null;
-    var aliCur = pmCur ? { currency: pmCur, source: 'page' } : (aliCurrency() || {});
+    // the price the user SEES (default SKU) is the source of truth: its own text first ("DH41.76"), the priceModule
+    // currency only when the price itself came from that module; never a page-level guess
+    var shown = aliPriceCurrency(priceText, null);
+    var aliCur = shown.currency ? shown : (pmCur && !firstText(document, ['[class*="price--currentPriceText"]', '[class*="price-default--current"]',
+      '[class*="price--current"]', '.product-price-current']) && isoCode(pmCur) ? { currency: isoCode(pmCur), source: 'page' } : { currency: null, source: 'unknown' });
+    var range = aliPriceRange(rp, aliCur.currency);
     var aliShip = pageShipping(['[class*="dynamic-shipping"]', '[class*="shipping--wrap"]', '[class*="delivery-v2"]', '[class*="shipping"]', '[class*="notAvailable" i]', '[class*="not-available" i]']);
     return [item(withShipping({
       title: title, url: id ? aliItemUrl(id) : location.href, priceText: priceText, originalText: origText,
       currency: aliCur.currency || null, currency_source: aliCur.source || 'unknown',
+      price_min: range.min, price_max: range.max,
       images: uniq(imgs.map(function (u) { return aliFull(abs(u)); }).filter(Boolean)),
       rating: firstText(document, ['[class*="reviewer--rating"] strong', '.overview-rating-average', '[data-pl="product-reviewer"] strong']) || null,
       review_count: firstText(document, ['[class*="reviewer--reviews"]', 'a[href="#nav-review"]', '.product-reviewer-reviews']) || null,
@@ -1005,16 +1037,98 @@
       });
     });
   }
-  async function generic() {
+  // ------------------------------------------------------------------ search pages are not products
+  // A store's own search page ("Résultats de recherche pour « go pro camera » | Bricoma") carries JSON-LD / og tags
+  // like a product page: the old generic extractor returned that PAGE as ONE product. Mirrored by
+  // device_fetch.SEARCH_TITLE / is_search_url on the server, which drops them again.
+  var SEARCH_TITLE_RX = /r[e\u00e9]sultats? (?:de (?:la )?recherche|pour)|search results?|results? for\b|suchergebnis|ergebnisse (?:f\u00fcr|fuer)|resultados? de (?:la )?b[u\u00fa]squeda|resultados para|risultati (?:della |di )?ricerca|zoekresultaten|wyniki wyszukiwania|arama sonu[c\u00e7]lar|s[o\u00f6]k(?:resultat|ning)|you searched for|vous avez recherch[e\u00e9]|nous avons trouv[e\u00e9] \d+|recherche\s*:|\u0646\u062a\u0627\u0626\u062c \u0627\u0644\u0628\u062d\u062b|\u0627\u0644\u0628\u062d\u062b \u0639\u0646/i;
+  var SEARCH_SEG_RX = /(?:^|\/)(?:catalogsearch\/result|search|recherche|suche|buscar|cerca|zoeken|szukaj|arama|ara|sok|resultats|wholesale-[^\/]*|results?)(?:\/|$|\.html?$)/i;
+  var SEARCH_QUERY_RX = /[?&](?:q|query|s|search|searchtext|searchterm|search_query|keyword|keywords|text|k|_nkw|st|term|string|qs|searchstring|ntt)=|route=product\/search|controller=search/i;
+
+  function looksLikeSearchTitle(t) { return !!t && SEARCH_TITLE_RX.test(String(t)); }
+  function parseUrl(u, base) { try { return new URL(u, base || (typeof location !== 'undefined' ? location.href : undefined)); } catch (e) { return null; } }
+  function pageKey(u, base) {
+    var x = parseUrl(u, base);
+    if (!x) return '';
+    var qs = x.search.replace(/^\?/, '').split('&').filter(function (p) { return p && !/^(utm_|ref|fbclid)/i.test(p); }).sort().join('&');
+    return x.hostname.replace(/^www\./, '').toLowerCase() + x.pathname.replace(/\/+$/, '') + '?' + qs;
+  }
+  function samePage(a, b, base) { var ka = pageKey(a, base); return !!ka && ka === pageKey(b, base); }
+  // by URL shape: /catalogsearch/result/, /search, /recherche, /suche, route=product/search ... (Google Shopping excluded)
+  function isSearchUrl(u, base) {
+    var x = parseUrl(u, base);
+    if (!x || /(^|\.)google\./.test(x.hostname)) return false;
+    return SEARCH_SEG_RX.test(x.pathname) || /route=product\/search|controller=search/i.test(x.search) || x.pathname.replace(/\/+$/, '') === '/s';
+  }
+  // is the page we are on (still) the store's own search / listing page?
+  function isSearchPage(job) {
+    try {
+      if (isSearchUrl(location.href) || SEARCH_QUERY_RX.test(location.search || '')) return true;
+      if (looksLikeSearchTitle(document.title) || looksLikeSearchTitle(txt(q('h1')))) return true;
+      if (job && job.url && samePage(job.url, location.href)) return true;  // we loaded the search URL and stayed on it
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+  // keep one scraped card / node: a real listing has a URL that is not the page itself or any search page, and a
+  // title of >= 3 words or a price
+  function keepListingItem(it, pageHref, searchLike) {
+    if (!it || !it.url || !it.title) return false;
+    if (looksLikeSearchTitle(it.title)) return false;
+    if (searchLike && samePage(it.url, pageHref)) return false;
+    if (isSearchUrl(it.url)) return false;
+    return wordCount(it.title) >= 3 || it.price != null;
+  }
+  function listing(items, searchLike) {
+    var href = typeof location !== 'undefined' ? location.href : '';
+    var out = (items || []).filter(function (it) { return keepListingItem(it, href, searchLike); });
+    // a search page: priced cards win; unpriced ones (JSON-LD ItemList without offers) only when nothing is priced
+    if (searchLike) {
+      var priced = out.filter(function (it) { return it.price != null; });
+      if (priced.length) return priced;
+    }
+    return out;
+  }
+
+  // repeated product cards of the usual shop platforms (Magento, PrestaShop, Shopify, WooCommerce, schema.org markup)
+  var CARD_SELECTORS = ['.product-item', '.product-miniature', '.product-card', 'li.product', '.products .product',
+    'article.product', 'article.product-miniature', '.product-grid-item', '.grid-product', '.product-box',
+    '.item.product', '[itemprop="itemListElement"]', '[itemtype*="schema.org/Product" i]', '[data-product-id]',
+    '[data-productid]', '.ProductCard'];
+  function selectorCards() {
+    var seen = [], out = [];
+    CARD_SELECTORS.forEach(function (sel) {
+      qa(sel).slice(0, 150).forEach(function (card) {
+        if (seen.indexOf(card) >= 0 || txt(card).length > 2500) return;
+        seen.push(card);
+        var a = first(card, ['a.product-item-link', '.product-title a', '.product-name a', 'h2 a', 'h3 a', 'a[href]']);
+        var priceEl = first(card, ['[itemprop="price"]', '.price-box .price', '.product-price', '.price', '[class*="price" i]']);
+        var pt = priceEl ? (priceEl.getAttribute('content') || txt(priceEl)) : '';
+        if (!a || !pt || !/\d/.test(pt)) return;
+        var title = chooseTitle(titleCandidates(card, [{ sel: '.product-item-link' }, { sel: '.product-name' },
+          { sel: '.product-title' }, { sel: 'h2' }, { sel: 'h3' }, { sel: 'h4' },
+          { sel: 'img', attrs: ['alt'], text: false }]).concat([a.getAttribute('title'), a.getAttribute('aria-label')]), '');
+        if (!title) return;
+        out.push(item({ title: title, url: a.getAttribute('href'), priceText: pt, image: imgSrc(q('img', card)) }));
+      });
+    });
+    return out;
+  }
+
+  async function generic(job) {
+    job = job || root.__SA_JOB || {};
     await waitFor(function () { return ldNodes().length || q('script#__NEXT_DATA__') || qa('img').length > 4; }, 5000);
     await nudgeLazy();
-    var items = finalize(fromLD());
+    var searchLike = isSearchPage(job);
+    var items = listing(finalize(fromLD()), searchLike);
     if (items.length < 2) {
       var nd = scriptJSON('__NEXT_DATA__');
-      if (nd) items = finalize(items.concat(fromState([nd])));
+      if (nd) items = listing(finalize(items.concat(fromState([nd]))), searchLike);
     }
-    if (items.length < 2) items = finalize(items.concat(heuristicCards(null)));
-    if (!items.length) items = finalize(fromOG());
+    if (items.length < 2) items = listing(finalize(items.concat(selectorCards())), searchLike);
+    if (items.length < 2) items = listing(finalize(items.concat(heuristicCards(null))), searchLike);
+    // a single product is only read from the page's own og / JSON-LD when this is NOT a search page (a store that
+    // redirected the search straight to the one matching product)
+    if (!items.length && !searchLike) items = listing(finalize(fromOG()), false);
     return items;
   }
   async function genericProduct() {
@@ -1085,8 +1199,11 @@
             pc = majority(items);
             pcSrc = pc ? majoritySource(items, pc) : null;
           }
+          // AliExpress prices without a currency of their own stay UNPRICED (never the page-level / requested one)
+          var noFill = /^aliexpress/.test(extractorId || '');
           items.forEach(function (it) {
-            if (!it.currency && pc) { it.currency = pc; it.currency_source = pcSrc; }
+            if (!it.currency && pc && !noFill) { it.currency = pc; it.currency_source = pcSrc; }
+            if (!it.currency && noFill && it.price != null) { it.price = null; it.original_price = null; }
           });
           res.items = items;
           res.page_currency = pc;
@@ -1121,6 +1238,7 @@
   root.__SA_EXTRACTORS = Object.keys(EXTRACTORS);
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = { chooseTitle: chooseTitle, cleanTitleCandidate: cleanTitleCandidate, amazonCardTitle: amazonCardTitle, parseNumber: parseNumber, parsePrice: parsePrice, detectCurrency: detectCurrency, parseCount: parseCount,
-      shippingSignal: shippingSignal, googleMerchantUrl: googleMerchant, googlePriceToken: function (t) { var m = PRICE_TOKEN.exec(t || ''); return m ? m[0] : null; } };
+      shippingSignal: shippingSignal, looksLikeSearchTitle: looksLikeSearchTitle, isSearchUrl: isSearchUrl,
+      samePage: samePage, keepListingItem: keepListingItem, aliPriceCurrency: aliPriceCurrency, googleMerchantUrl: googleMerchant, googlePriceToken: function (t) { var m = PRICE_TOKEN.exec(t || ''); return m ? m[0] : null; } };
   }
 })(typeof window !== 'undefined' ? window : this);

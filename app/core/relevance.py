@@ -304,7 +304,119 @@ _QUERY_FILLER = {"only", "just", "simply", "plz", "some", "any", "the", "latest"
                  "precisely", "seulement", "uniquement", "juste", "nur", "bloss", "solo", "solamente", "فقط"}
 _ARTICLES_BEFORE_PRODUCT = {"a", "an"}  # dropped unless last ("vitamin a")
 _NEW_KEEP = {"balance", "era", "york", "look", "holland", "castle", "order", "jersey", "zealand", "man", "girl"}
-# "i want ...", "looking for ...", "can you find me ..." at the start of the query
+# "i want ...", "looking for ...", "do research about ...", "what do you think of ..." at the start of the query.
+# The regexes are written for the RAW text (case-insensitive, accents / apostrophes tolerated): the product words that
+# follow are the product, everything in front of them is the user talking to the assistant.
+_W_POLITE = (r"(?:(?:hey|hi|hello|hola|salam|bonjour|so|ok|okay|well|please|pls|plz|kindly|and|then|also|just|"
+             r"s'il\s+(?:te|vous)\s+pla[iî]t|svp|stp|bitte|por\s+favor)[\s,.!:;-]+)*")
+_W_ASK = (r"(?:(?:can|could|would|will|may)\s+(?:you|u)\s+(?:please\s+|kindly\s+)?(?:help\s+me\s+(?:to\s+)?)?"
+          r"|(?:peux|pouvez|pourrais|pourriez)[\s-]*(?:tu|vous)\s+(?:me\s+)?"
+          r"|(?:i\s+|we\s+)?(?:really\s+)?(?:want|need|would\s+like|['’]?d\s+like|wanna|would\s+love|have)\s+(?:you\s+)?to\s+"
+          r"|i['’]d\s+(?:like|love)\s+(?:you\s+)?to\s+|i['’]m\s+(?:trying|going)\s+to\s+"
+          r"|(?:i\s+)?(?:am|['’]?m)\s+(?:trying|going)\s+to\s+|help\s+me\s+(?:to\s+)?|let['’]?s\s+|go\s+and\s+)?")
+_W_ACT = (r"(?:(?:do|make|run|start|perform|conduct|launch|begin)\s+(?:a\s+|an\s+|some\s+|the\s+|me\s+(?:a\s+)?)?"
+          r"(?:deep\s+|quick\s+|full\s+|detailed\s+|price\s+|web\s+|online\s+|good\s+)?"
+          r"(?:research|search|check|comparison|investigation|lookup)"
+          r"|research(?:ing)?|search(?:ing)?|look(?:ing)?\s*up|look(?:ing)?\s+(?:into|for|at)|find(?:ing)?(?:\s+out)?|"
+          r"check(?:ing)?(?:\s+out)?|compare|comparing|investigate|give\s+me|show\s+me|tell\s+me(?:\s+more)?|"
+          r"get\s+me|get|buy|purchase|order|know|learn|read|hear|see|explain|review)")
+_W_INFO = (r"(?:\s+(?:me\s+)?(?:more\s+|some\s+|all\s+the\s+|the\s+)?"
+           r"(?:info(?:rmation)?s?|details?|specs?|specifications?|reviews?|opinions?|prices?|costs?|everything|anything|"
+           r"something|stuff)(?=\s))?")
+_W_PREP = r"(?:\s+(?:about|on|for|into|of|regarding|concerning|abt|at))?"
+_W_FIXED = (
+    # questions about a product
+    r"what\s+(?:do\s+you|do\s+u|would\s+you|did\s+you)\s+think\s+(?:about|of|on)",
+    r"what(?:['’]?s|\s+is)\s+your\s+(?:opinion|take|view|thought|thoughts)\s+(?:on|about|of)",
+    r"what\s+(?:about|do\s+you\s+know\s+about|can\s+you\s+tell\s+me\s+about|is\s+known\s+about)",
+    r"how\s+(?:about|good\s+is|is|are)",
+    r"(?:any\s+)?(?:thoughts|opinions?|reviews?|feedback)\s+(?:on|about|of|for)",
+    r"your\s+(?:opinion|thoughts)\s+(?:on|about|of)",
+    r"is\s+(?:it|this)\s+(?:good|worth)(?:\s+to\s+buy)?",
+    r"(?:what(?:['’]?s|\s+is|\s+are)\s+(?:the\s+)?)?(?:best\s+)?(?:price|prices|cost|costs)\s+(?:of|for)",
+    r"how\s+much\s+(?:is|are|does|do|for|would)",
+    r"compare\s+(?:the\s+)?(?:prices?|costs?)\s+(?:of|for)",
+    r"(?:i\s+)?(?:wanna|want\s+to|would\s+like\s+to|['’]?d\s+like\s+to|need\s+to)\s+know\s+(?:more\s+)?(?:about|on|of)",
+    r"tell\s+me\s+(?:the\s+)?(?:price|prices|cost)\s+(?:of|for)",
+    # French
+    r"(?:fais|fait|faire|fait[- ]moi|fais[- ]moi)\s+(?:une\s+|un\s+)?(?:recherche|comparatif|comparaison)"
+    r"\s+(?:sur|pour|de|des|du)",
+    r"recherch(?:e|er|es)(?:[\s-]+moi)?\s+(?:sur|pour|de|des|du|d['’])?",
+    r"renseigne[\s-]*moi\s+(?:sur|à\s+propos\s+de|a\s+propos\s+de)",
+    r"parle[\s-]*moi\s+(?:de|du|des|d['’])",
+    r"dis[\s-]*moi\s+(?:tout\s+)?(?:sur|de|du|des|d['’])",
+    r"(?:que|qu['’]en)\s+penses[\s-]*tu\s+(?:de|du|des|d['’])?",
+    r"qu['’]en\s+pens(?:es|ez)[\s-]*(?:tu|vous)\s+(?:de|du|des|d['’])?",
+    r"(?:infos?|informations?|renseignements?|d[ée]tails|avis)\s+(?:sur|de|du|des|d['’]|à\s+propos\s+de)",
+    r"je\s+(?:veux|voudrais|souhaite)\s+(?:savoir|connaitre|connaître)\s+(?:plus\s+)?(?:sur|de|du|des|d['’])?",
+    r"c['’]est\s+quoi|combien\s+(?:co[uû]te|co[uû]tent|vaut)",
+    r"(?:quel\s+est\s+)?(?:le\s+)?prix\s+(?:de|du|des|d['’])",
+    r"cherche(?:r)?(?:[\s-]+moi)?|trouve[\s-]*moi|montre[\s-]*moi|donne[\s-]*moi",
+    # German
+    r"recherchiere\s+(?:bitte\s+)?(?:über|ueber|nach|zu)?", r"informationen\s+(?:über|ueber|zu|von)",
+    r"was\s+(?:hältst|haeltst|haltst)\s+du\s+von", r"erz[äa]hl\s+mir\s+(?:von|über|ueber)",
+    r"(?:der\s+)?preis\s+(?:von|für|fuer)", r"wie\s+viel\s+kostet", r"suche\s+(?:bitte\s+)?(?:nach)?",
+    # Spanish
+    r"investiga(?:r)?\s+(?:sobre|acerca\s+de)?", r"busca(?:r)?\s+(?:informaci[oó]n\s+)?(?:sobre|de|acerca\s+de)?",
+    r"informaci[oó]n\s+(?:sobre|de|acerca\s+de)", r"h[aá]blame\s+(?:de|sobre)", r"qu[ée]\s+opinas\s+(?:de|sobre)",
+    r"(?:el\s+)?precio\s+(?:de|del)", r"cu[aá]nto\s+(?:cuesta|vale)",
+    # Darija / Arabic (latin letters)
+    r"(?:ach|chh?|ash|sh)\s*[37]?al\s+(?:taman|ta?man|s[3a]ar|s3ar)(?:\s+(?:dyal|d|dial|dyial))?",
+    r"(?:chh?al|shh?al|ach[37]al)\s+(?:ktaman|kayt?man|ka?ydir|howa)", r"(?:taman|s3ar|se3r)\s+(?:dyal|d|dial)",
+    r"(?:bghit|bgh?it|bghina|bghi|baghi)\s+(?:n|ne)?(?:3ref|3rf|e3ref|3araf|n3ref)\s+(?:3la|ela|3lach|f|fi)",
+    r"(?:bghit|bghi|baghi|bghina)\s+n?[9q]ell?[ae]b\s+(?:3la|fi|ela)",
+    r"(?:bghit|bghi|baghi|bghina)\s+nchouf\s+(?:3la|fi)?", r"(?:9|q)ell?[ae]b\s+(?:liya\s+)?(?:3la|fi|ela)",
+    r"(?:dir|dirli|dir\s+liya)\s+(?:chi\s+)?(?:recherche|research|bahth|search)\s+(?:3la|fi|ela|about)?",
+    r"chouf\s+(?:liya\s+)?(?:3la|fi)?", r"3tini\s+(?:info|ma3lomat)\s+(?:3la|3an)",
+    r"ma3lomat\s+(?:3la|3an)", r"ach\s+kat(?:dir|gol|7al)\s+(?:3la|fi)", r"search\s+broader",
+    # Arabic script
+    r"ابحث\s+لي\s+عن", r"ابحث\s+عن", r"بحث\s+عن", r"معلومات\s+عن", r"ما\s+رأيك\s+(?:في|ب)", r"كم\s+(?:سعر|ثمن)",
+    r"بغيت\s+(?:نعرف|نقلب)\s+(?:على|علی|عن)", r"قلب\s+لي\s+(?:على|عن)", r"شحال\s+(?:ثمن|تمن|سعر)",
+    r"(?:سعر|ثمن|تمن)",
+)
+_W_ART = r"(?:(?:the|a|an|my|this|that|la|le|les|el|los|las|un|une|der|die|das)\s+|l['’])?"
+_WRAPPER_LEAD = re.compile(
+    rf"^\s*{_W_POLITE}(?:(?:{'|'.join(_W_FIXED)})|{_W_ASK}{_W_ACT}{_W_INFO}{_W_PREP})(?=[\s:,\-]+\S)[\s:,\-]*{_W_ART}",
+    re.IGNORECASE)
+_WRAPPER_TAIL = re.compile(
+    r"(?:[\s,.!?-]+(?:please|pls|plz|thanks|thank\s+you|merci|svp|stp|bitte|gracias|"
+    r"s['’]il\s+(?:te|vous)\s+pla[iî]t|is\s+(?:it|this)\s+(?:any\s+|really\s+)?(?:good|worth(?:\s+it|\s+buying)?)|"
+    r"worth\s+(?:it|buying)|(?:any\s+|some\s+)?(?:reviews?|opinions?|feedback)|(?:full\s+)?(?:specs|specifications)|"
+    r"(?:any\s+)?(?:info|information)|details|prices?|price\s+(?:in|at|for)\s+\w+(?:\s+\w+)?|"
+    r"(?:ch|sh|ach)[37]?al\s+(?:taman|ktaman)|taman|s3ar|prix|precio|preis|"
+    r"vs\.?\s+(?:others?|alternatives?)|comparison|compare\s+prices?))+[\s.!?]*$", re.IGNORECASE)
+# words that are conversation, never a brand / product: the long-query shortener must not pick them
+WRAPPER_WORDS: set[str] = {
+    "research", "researching", "search", "searching", "about", "info", "information", "informations", "infos",
+    "details", "review", "reviews", "opinion", "opinions", "thoughts", "think", "compare", "comparison", "check",
+    "checking", "know", "tell", "explain", "regarding", "concerning", "recherche", "renseigne", "renseignements",
+    "avis", "investiga", "informacion", "recherchiere", "informationen", "taman", "s3ar", "lookup", "look", "please",
+    "pls", "plz", "hello", "hi", "hey", "kindly", "specs", "worth", "good", "prices", "price", "cost", "give",
+    "show", "find", "get", "do", "does", "did", "can", "could", "would", "should", "want", "need", "wanna", "like",
+    "love", "buy", "purchase", "order", "some", "any", "thing", "stuff", "just", "only", "really", "very", "more",
+    "bghit", "bghina", "baghi", "chhal", "ach7al", "chouf", "dir", "3la",
+}
+
+
+def strip_wrappers(text: str | None) -> str:
+    """"Do research about Keychron C2 Pro" -> "Keychron C2 Pro": the conversational wrapper around the product
+    (EN / FR / DE / ES / Darija / Arabic) removed from the start and the end of the raw text. A text that is ONLY a
+    wrapper is returned unchanged (never emptied)."""
+    t = (text or "").strip()
+    out = t
+    for _ in range(4):
+        m = _WRAPPER_LEAD.match(out)
+        if not m or m.end() >= len(out):
+            break
+        out = out[m.end():].lstrip()
+    for _ in range(2):
+        m = _WRAPPER_TAIL.search(out)
+        if not m or m.start() == 0:
+            break
+        out = out[: m.start()].rstrip()
+    return out or t
+
+
 _LEAD_PHRASE = re.compile(
     r"^(?:(?:hey|hi|hello|salam|hola)\s+)?(?:i\s+(?:really\s+)?(?:want|need|am looking for|m looking for|d like|"
     r"would like|am searching for|m searching for|ve been looking for)|(?:can|could) you (?:please )?(?:find|show|get|"
@@ -319,7 +431,7 @@ def clean_search_text(query: str, country: str | None = None) -> str:
     "i want only gtx 1060 ti gpu" -> "gtx 1060 ti gpu".
     Nothing is ever emptied: if the cleanup would remove every word, the original query is kept.
     """
-    text = " " + normalize(query) + " "
+    text = " " + normalize(strip_wrappers(query)) + " "
     for phrase in _FILLER_PHRASES:
         text = text.replace(" " + normalize(phrase) + " ", " ")
     text = text.strip()
@@ -403,6 +515,11 @@ def query_variants(text: str) -> list[str]:
     for v in (glued, unglued):
         if v != base:
             out.append(v)
+    core = [t for t in toks if not _RES_TOKEN.match(t)]  # "keychron c2 pro 8k keyboard" -> "keychron c2 pro"
+    while len(core) >= 3 and (core[-1] in _GENERIC_CATEGORY_NOUNS or core[-1] in CATEGORY_WORDS):
+        core.pop()
+    if len(core) >= 2 and " ".join(core) != base:
+        out.append(" ".join(core))
     seen: list[str] = []
     for v in out:
         if v and v != base and v not in seen:
@@ -432,7 +549,13 @@ _HINT_LABEL = {"gtx": "graphics card", "rtx": "graphics card", "geforce": "graph
 
 def suggest_queries(query: str, country: str | None = None) -> list[str]:
     """Up to 2 concrete searches to try after nothing matched: the same product without its variant suffix /
-    last word, and its broader category ("graphics card")."""
+    last word, and its broader category ("graphics card").
+
+    A NAMED product (brand + model) never gets a neighbouring model as a suggestion ("gtx 1060" for "gtx 1060 ti",
+    "keychron c2" for "keychron c2 pro"): only the broader brand / category search."""
+    if query_mode(query, None) == "specific":
+        broader = broader_query(query)
+        return [broader] if broader else []
     toks = clean_search_text(query, country).split()
     out: list[str] = []
     no_suffix = [t for t in toks if not re.fullmatch(_VARIANT_SUFFIX_RX, t)]
@@ -519,7 +642,18 @@ ACCESSORY_NOUNS: set[str] = {
     "funda", "carcasa", "soporte", "repuesto", "correa", "protectora", "غطاء", "حافظة", "حامل",
     "sticker", "stickers", "decal", "decals", "heatsink", "shroud", "backplate", "riser", "extender", "latch",
     "autocollant", "autocollants", "aufkleber", "pegatina", "pegatinas", "ventilateur", "lufter", "ventilador",
+    "keycap", "keycaps", "wristrest", "puller", "stabilizer", "stabilizers", "dustcover", "touches", "tastenkappen",
 }
+# Parts / add-ons that are sold on their own and say what they are FOR without saying "for": "Keychron C2 Pro Keycap
+# Set". Such a title is an accessory unless it also names the full product ("... Keyboard with PBT keycaps").
+PART_NOUNS: set[str] = {"keycap", "keycaps", "keycapset", "puller", "stabilizer", "stabilizers", "wristrest",
+                        "palmrest", "switchtester", "dustcover", "lubricant", "tastenkappen", "touches"}
+PART_PHRASES: tuple[str, ...] = ("wrist rest", "palm rest", "switch puller", "keycap puller", "key cap", "key caps",
+                                 "switch tester", "dust cover", "desk mat", "cable tie")
+FULL_PRODUCT_NOUNS: set[str] = {"keyboard", "keyboards", "clavier", "tastatur", "teclado", "mouse", "souris", "maus",
+                                "headset", "headphones", "laptop", "phone", "smartphone", "monitor", "tv", "speaker",
+                                "console", "controller", "gamepad", "camera", "drone", "router", "printer", "watch",
+                                "tablet", "pc", "computer"}
 _FOR_WORDS = {"for", "fits", "fit", "compatible", "kompatibel", "pour", "fur", "fuer", "para", "per",
               "passend", "adapte", "convient"}
 _ACCESSORY_PHRASES = (
@@ -547,7 +681,46 @@ def is_accessory(title: str, query_words: set[str] | None = None) -> bool:
     for i, tok in enumerate(toks):
         if tok in ACCESSORY_NOUNS and any(t in _FOR_WORDS for t in toks[i + 1: i + 5]):
             return True
+    if not (qw & PART_NOUNS):
+        tset = set(toks)
+        part = (tset & PART_NOUNS) or any(p in f" {norm} " for p in PART_PHRASES)
+        if part and not (tset & FULL_PRODUCT_NOUNS) and not (qw & PART_NOUNS):
+            return True
     return False
+
+
+# --------------------------------------------------------------------------- store search pages
+# A store's own search-results page is never a product ("Résultats de recherche pour 'keychron' | Electroplanet").
+_SEARCH_TITLE = re.compile(
+    r"(?:resultats?\s+(?:de\s+(?:la\s+)?)?(?:recherche|pour)|search\s+results?|results?\s+for|suchergebnisse?|"
+    r"resultados?\s+(?:de\s+(?:la\s+)?)?(?:busqueda|para)|risultati(?:\s+(?:di|per))?(?:\s+ricerca)?|"
+    r"zoekresultaten|wyniki\s+wyszukiwania|recherche\s+(?:pour|de|:)|^\s*(?:search|recherche|suche|busqueda|"
+    r"buscar|ricerca|zoeken)\s*[:\-–|]|\bsearch\s+for\s*[:'\"]|نتائج\s+البحث|نتايج\s+البحث|"
+    r"\bsearch\s+page\b|\bpage\s+de\s+recherche\b)", re.IGNORECASE)
+_SEARCH_URL = re.compile(
+    r"(?:catalogsearch/(?:result|advanced)|/search[/?]|/search$|/recherche[/?]|/suche[/?]|/busqueda[/?]|/s\?(?:k|q)=|"
+    r"/sch/i\.html|[?&](?:q|query|search|search_query|searchtext|searchterm|s)=|"
+    r"/shop/search|/products/search|/catalog/search|/ricerca[/?]|/zoeken[/?])", re.IGNORECASE)
+
+
+_PRODUCT_URL = re.compile(r"/(?:dp|gp/product|itm|ip|p)/[^/?#]+", re.IGNORECASE)
+
+
+def is_search_url(url: str | None) -> bool:
+    if not url or _PRODUCT_URL.search(str(url)):  # amazon /dp/..., ebay /itm/... carry search params but are products
+        return False
+    return bool(_SEARCH_URL.search(str(url)))
+
+
+def search_page_kind(title: str | None, urls: list[str] | None = None) -> str | None:
+    """"store search page" when the title says so, or when EVERY url is the store's own search / listing page."""
+    t = strip_accents(str(title or "")).lower()
+    if _SEARCH_TITLE.search(t):
+        return "title"
+    clean = [u for u in (urls or []) if u]
+    if clean and all(is_search_url(u) for u in clean):
+        return "url"
+    return None
 
 
 # --------------------------------------------------------------------------- junk listings
@@ -572,6 +745,9 @@ JUNK_TOKENS_SPECIFIC: set[str] = {
     "cable", "cables", "kabel", "adapter", "adapters", "adaptor", "bracket", "brackets", "latch", "extender",
     "riser", "backplate", "shroud", "label", "labels", "badge", "badges", "wrap", "skin", "skins", "halterung",
     "halter",
+    # cases / covers / straps: "iPhone 15 Pro Case" is not the iPhone ("... with case" is fine, see junk_kind)
+    "case", "cases", "cover", "covers", "etui", "housse", "coque", "coques", "huelle", "hulle", "funda", "carcasa",
+    "sleeve", "pouch", "protector", "protectors", "strap", "straps", "lanyard", "bumper", "tempered",
 }
 _WITH_WORDS = {"with", "avec", "mit", "incl", "including", "inclus", "inkl", "plus", "con", "and", "und", "et",
                "y", "includes", "included", "w"}
@@ -815,11 +991,22 @@ def is_long_query(query: str) -> bool:
 
 
 def shorten_query(query: str, brands: list[str] | None = None) -> str:
-    """A pasted product title -> the 3-4 keywords a store search works best with: brand + product noun + model id
-    (+ one more qualifying noun), in the user's order; filler adjectives, audience words and spec values go.
-    "beautural steamer for clothes handheld garment fabric wrinkle remover 1200w" -> "beautural steamer clothes"."""
+    """A pasted product title -> the 3-5 keywords a store search works best with: brand + product noun + model id
+    (+ its variant words: "c2 pro 8k") (+ one more qualifying noun), in the user's order; filler adjectives, audience
+    words and spec values go. The brand and every model token are NEVER dropped.
+    "beautural steamer for clothes handheld garment fabric wrinkle remover 1200w" -> "beautural steamer clothes";
+    "keychron c2 pro 8k wired mechanical keyboard" -> "keychron c2 pro 8k keyboard"."""
     d = distill_query(query, brands)
     picked = list(d.order)
+    seq = [t for t in dict.fromkeys(_spec_free_tokens(query))]
+    keep_tail: list[str] = []
+    for i, t in enumerate(seq):  # "c2" + "pro" + "8k": the words that make the model what it is
+        if t in d.models:
+            j = i + 1
+            while j < len(seq) and (seq[j] in _TAIL_WORDS or _RES_TOKEN.match(seq[j])):
+                keep_tail.append(seq[j])
+                j += 1
+    picked += keep_tail
     for t in d.extras:
         if len(picked) >= STORE_QUERY_MAX - 1:
             break
@@ -833,17 +1020,21 @@ def shorten_query(query: str, brands: list[str] | None = None) -> str:
 def distill_query(query: str, brands: list[str] | None = None) -> Distilled:
     """Reduce a pasted product title to brand + head noun(s) + model ids (+ the remaining distinctive nouns):
     "beautural steamer for clothes handheld garment fabric wrinkle remover 1200w"
-    -> brands [beautural], heads [steamer], models [], extras [clothes, garment, fabric, wrinkle, remover]."""
-    toks = list(dict.fromkeys(_spec_free_tokens(query)))
+    -> brands [beautural], heads [steamer], models [], extras [clothes, garment, fabric, wrinkle, remover].
+    A conversational word ("research", "about", "please") is never the brand (the real-world failure: "research
+    about keychron c2 pro ..." was shortened to "research c2 keyboard")."""
+    toks = [t for t in dict.fromkeys(_spec_free_tokens(query)) if t not in WRAPPER_WORDS or t in CATEGORY_WORDS]
     bwords = {w for b in (brands or []) for w in normalize(b).split()}
     models = [t for t in toks if is_model_token(t)]
     rest = [t for t in toks if t not in models and not is_soft_word(t) and t not in GENERIC_WORDS
             and t not in MODIFIER_WORD_GROUP]
     brand_toks = [t for t in rest if t in bwords]
     heads = [t for t in rest if t in CATEGORY_WORDS and t not in brand_toks][:2]
+    if not brand_toks:
+        brand_toks = [t for t in rest if t in set(w for alt in query_brand(query, brands) for w in alt)][:2]
     if not brand_toks and rest:
         cand = rest[0]  # a pasted title starts with its brand
-        if cand not in CATEGORY_WORDS and len(cand) >= 3 and cand.isalpha():
+        if cand not in CATEGORY_WORDS and len(cand) >= 3 and cand.isalpha() and cand not in WRAPPER_WORDS:
             brand_toks = [cand]
     if not heads:
         tail = [t for t in rest if t not in brand_toks]
@@ -851,6 +1042,136 @@ def distill_query(query: str, brands: list[str] | None = None) -> Distilled:
     extras = [t for t in rest if t not in brand_toks and t not in heads]
     order = [t for t in toks if t in brand_toks or t in heads or t in models]
     return Distilled(brand_toks, heads, models, extras, order)
+
+
+# --------------------------------------------------------------------------- brand / model identity
+# Words that follow a model id and make it ANOTHER product: C2 vs C2 Pro, 15 vs 15 Pro vs 15 Pro Max, 1060 vs 1060 Ti,
+# S24 vs S24+ (plus) vs S24 Ultra. "oc" (factory overclock) and colours are not variants of the model.
+_TAIL_WORDS = {"ti", "super", "xt", "xtx", "gt", "gte", "gs", "se", "le", "lite", "fe", "pro", "max", "plus", "ultra",
+               "mini", "air", "neo", "slim", "edge", "fold", "flip"}
+_GLUED_TAIL = re.compile(r"^([a-z]*\d+[a-z]*?)(ti|super|xtx|xt|gte|gt|se|lite|fe|pro|max|plus|ultra|mini)$")
+
+
+def expand_variant_tokens(toks: list[str]) -> list[str]:
+    """"1060ti" -> "1060", "ti"; "s24+" -> "s24", "plus"; "15pro" -> "15", "pro"."""
+    out: list[str] = []
+    for t in toks:
+        if len(t) > 2 and t.endswith("+") and any(c.isdigit() for c in t[:-1]):
+            out += [t.rstrip("+"), "plus"]
+            continue
+        m = _GLUED_TAIL.match(t)
+        if m and is_model_token(m.group(1)) and not _CAPACITY.match(t):
+            out += [m.group(1), m.group(2)]
+        else:
+            out.append(t)
+    return out
+
+
+def variant_tails(toks: list[str], model: str) -> list[frozenset[str]]:
+    """The variant words right after each exact occurrence of `model` in the (expanded) tokens."""
+    out: list[frozenset[str]] = []
+    for i, t in enumerate(toks):
+        if t == model:
+            j, run = i + 1, []
+            while j < len(toks) and toks[j] in _TAIL_WORDS:
+                run.append(toks[j])
+                j += 1
+            out.append(frozenset(run))
+    return out
+
+
+def _brand_lookup() -> dict[str, str]:
+    from app.core import intent as intent_mod  # lazy: intent imports this module
+
+    return intent_mod._BRAND_LOOKUP
+
+
+def _model_ahead(toks: list[str], i: int, window: int = 4) -> bool:
+    return any(is_model_token(t) and not is_spec_token(t) for t in toks[i + 1: i + 1 + window])
+
+
+def query_brand(query: str, brands: list[str] | None = None) -> list[list[str]]:
+    """The brand(s) a named-product query is about, as word lists: the brands the user typed, else the "Brand Model"
+    pattern ("keychron c2 pro", "flywoo naked gopro v2", "royal kludge rk61") even for a brand no list knows.
+    Product lines (gtx, iphone) are not brands here: they are ordinary query terms."""
+    typed = [normalize(b).split() for b in typed_brands(query, brands)]
+    if typed:
+        return typed
+    from app.core import intent as intent_mod
+
+    toks = tokens(clean_search_text(query))
+    skip = STOP_WORDS | COLOR_WORDS | GENERIC_WORDS | SOFT_WORDS | WRAPPER_WORDS | set(MODIFIER_WORD_GROUP)
+    i = 0
+    while i < len(toks) and toks[i] in skip:
+        i += 1
+    if i >= len(toks):
+        return []
+    lookup = _brand_lookup()
+    for n in (3, 2):  # multi-word brands ("royal kludge", "cooler master")
+        key = " ".join(toks[i:i + n])
+        if len(toks[i:i + n]) == n and key in lookup and _model_ahead(toks, i + n - 1):
+            return [toks[i:i + n]]
+    cand = toks[i]
+    if (not cand.isalpha() or len(cand) < 3 or cand in CATEGORY_WORDS or cand in intent_mod._CAT_LOOKUP
+            or cand in intent_mod._LINES or cand in intent_mod._NON_PRODUCT or is_model_token(cand)):
+        return []
+    return [[cand]] if _model_ahead(toks, i) else []
+
+
+def brand_in_title(brand_alts: list[list[str]], title_toks: list[str], product_brand: str | None = None) -> bool:
+    """Is (any of) the brand(s) in the title - glued / prefixed spellings included - or the product's brand field?"""
+    if not brand_alts:
+        return True
+    pb = normalize(product_brand)
+    for words in brand_alts:
+        if all(any(tok == w or (len(w) >= 3 and tok.startswith(w)) or (len(w) >= 5 and w in tok)
+                   for tok in title_toks) or (pb and w in pb.split()) for w in words):
+            return True
+    return False
+
+
+def identity_label(query: str, brands: list[str] | None = None) -> str:
+    """The product's name as a sentence would say it: "keychron c2 pro 8k wired mechanical keyboard" -> "Keychron C2
+    Pro"; "gtx 1060 ti gpu" -> "GTX 1060 Ti" (brand .. model + variant words; no category noun, no spec values)."""
+    from app.core import intent as intent_mod
+
+    toks = expand_variant_tokens(tokens(clean_search_text(query)))
+    end = None
+    for i, t in enumerate(toks):
+        if is_model_token(t) and not is_spec_token(t) and not _CAPACITY.match(t):
+            end = i
+            while end + 1 < len(toks) and toks[end + 1] in _TAIL_WORDS:
+                end += 1
+            break
+    if end is None:
+        return query_label(query)
+    alts = query_brand(query, brands)
+    start = 0
+    if alts:
+        first = alts[0][0]
+        start = next((i for i, t in enumerate(toks) if t == first), 0)
+    words = toks[start: end + 1]
+    return intent_mod.pretty(" ".join(words)) if words else query_label(query)
+
+
+def broader_query(query: str, brands: list[str] | None = None) -> str | None:
+    """A wider search that is still on topic: "keychron c2 pro" -> "Keychron keyboards" (brand + category noun)."""
+    from app.core import intent as intent_mod
+
+    toks = tokens(clean_search_text(query))
+    noun = next((t for t in reversed(toks) if t in CATEGORY_WORDS and not any(c.isdigit() for c in t)
+                 and t not in {"gpu", "gpus", "graphics", "graphic"}), None)
+    alts = query_brand(query, brands)
+    brand = intent_mod.pretty(" ".join(alts[0])) if alts else None
+    if noun:
+        plural = noun if noun.endswith("s") else noun + "s"
+        return " ".join(x for x in (brand, plural) if x)
+    for t in toks:
+        group = WORD_GROUP.get(t)
+        label = _HINT_LABEL.get(t) or (_GROUP_LABEL.get(group, group) if group else None)
+        if label and not any(c.isdigit() for c in t):
+            return label
+    return brand
 
 
 def core_terms(query: str, brands: list[str] | None = None) -> list[tuple[str, float]]:
@@ -956,6 +1277,7 @@ class RelevanceVerdict:
     tier: int = 0
     junk: str | None = None
     media: str | None = None
+    variant: str | None = None  # same product, other colour / capacity / layout ("different capacity (128gb, ...)")
 
     @property
     def close(self) -> bool:
@@ -980,6 +1302,9 @@ def judge(title: str, query: str, *, mode: str | None = None, brands: list[str] 
     title_toks = tokens(title)
     title_groups = {g for g in (group_of(t) for t in title_toks) if g}
 
+    if search_page_kind(title, urls):  # the store's own search page, never a product (every mode)
+        return RelevanceVerdict(0.0, "junk listing (store search page)", mode, wrong_category="search_page",
+                                junk="junk:store search page")
     media = media_kind(title, urls, qwords)
     if media:
         return RelevanceVerdict(0.0, "not a physical product (movie / series / music / e-book / digital)", mode,
@@ -1005,7 +1330,7 @@ def judge(title: str, query: str, *, mode: str | None = None, brands: list[str] 
     matched = [t for t, _ in terms if term_in_title(t, title_toks, title_groups)
                or any(t == sfx and has_variant(title_toks, n, sfx) for n, sfx in wanted_variants)]
     missing = [t for t, _ in terms if t not in matched]
-    gaps = spec_gaps(query, title)  # "different wattage (1500w, not 1200w)": close, never dropped
+    gaps = spec_gaps(query, title)  # "different wattage (1500w, not 1200w)"
     q_groups = {g for g in (group_of(t) for t in tokens(query)) if g}
     for want, other in (("men", "women"), ("women", "men")):
         if want in q_groups and other not in q_groups and other in title_groups and want not in title_groups:
@@ -1022,36 +1347,64 @@ def judge(title: str, query: str, *, mode: str | None = None, brands: list[str] 
             return RelevanceVerdict(min(score, 0.3), f"missing core term(s): {', '.join(core_missing)}", mode,
                                     missing=missing, matched=matched)
 
-    tier = TIER_EXACT
     if mode == "specific":
-        needed = [t for t, _ in terms if is_model_token(t)]
-        gone = [t for t in needed if t not in matched]
-        if gone:
-            return RelevanceVerdict(min(score, 0.3), f"different model (missing {', '.join(gone)})", mode,
-                                    missing=missing, matched=matched)
-        qbrands = {normalize(b) for b in (brands or [])}
-        pbrand = normalize(product_brand)
-        if qbrands and pbrand and pbrand not in qbrands and not any(b in pbrand or pbrand in b for b in qbrands):
-            return RelevanceVerdict(min(score, 0.3), f"different brand ({product_brand})", mode,
-                                    brand_mismatch=True, missing=missing, matched=matched)
-        # exact vs close: the query's variant ("1060 TI") must be in the title as such, else the product is a
-        # neighbour of the one asked for ("GTX 1060 6GB"); a weaker overall match is close too
-        variant_gap = [f"{n} {sfx}" for n, sfx in wanted_variants if not has_variant(title_toks, n, sfx)]
-        if variant_gap or gaps or soft_brand_missing or score < MIN_SCORE_SPECIFIC:
-            tier = TIER_CLOSE
-            if score < MIN_SCORE_BROAD:
-                return RelevanceVerdict(score, f"too far from the query (missing {', '.join(missing)})", mode,
-                                        missing=missing, matched=matched)
-            why = (f"close: no {', '.join(variant_gap)}" if variant_gap else
-                   f"close: {gaps[0]}" if gaps else f"close: missing {', '.join(missing)}")
-            return RelevanceVerdict(round(score, 3), why, mode, missing=missing, matched=matched, tier=tier)
+        return _judge_specific(title, query, terms, title_toks, matched, missing, gaps, soft_brand_missing, score,
+                               mode, brands, product_brand)
 
     if gaps or soft_brand_missing:  # not a named model: a neighbour of what was asked is still shown, as CLOSE
         why = f"close: {gaps[0]}" if gaps else f"close: other brand than {', '.join(soft_brand_missing)}"
         return RelevanceVerdict(round(score, 3), why, mode, missing=missing, matched=matched, tier=TIER_CLOSE)
 
     reason = "matches every query term" if not missing else f"matches {', '.join(matched) or 'nothing'}"
-    return RelevanceVerdict(round(score, 3), reason, mode, missing=missing, matched=matched, tier=tier)
+    return RelevanceVerdict(round(score, 3), reason, mode, missing=missing, matched=matched, tier=TIER_EXACT)
+
+
+def _judge_specific(title: str, query: str, terms: list[tuple[str, float]], title_toks: list[str],
+                    matched: list[str], missing: list[str], gaps: list[str], soft_brand_missing: list[str],
+                    score: float, mode: str, brands: list[str] | None,
+                    product_brand: str | None) -> RelevanceVerdict:
+    """A named product (brand + model, or a model id): THE SAME PRODUCT or nothing. There is no "close" tier here.
+
+    Exact = every model token + the brand (typed, or the "Brand Model" pattern) are in the title, the variant words
+    after the model are the same ("C2" is not "C2 Pro", "15 Pro" is not "15 Pro Max" / "15", "1060" is not "1060
+    Ti"), and nothing else says another product. A different colour / switch / layout / capacity of the same model
+    is a VARIANT: kept, labelled."""
+    def drop(why: str, **kw) -> RelevanceVerdict:
+        return RelevanceVerdict(min(score, 0.3), why, mode, missing=missing, matched=matched, **kw)
+
+    needed = [t for t, _ in terms if is_model_token(t)]
+    gone = [t for t in needed if t not in matched]
+    if gone:
+        return drop(f"different model (missing {', '.join(gone)})")
+    qbrands = {normalize(b) for b in (brands or [])}
+    pbrand = normalize(product_brand)
+    if qbrands and pbrand and pbrand not in qbrands and not any(b in pbrand or pbrand in b for b in qbrands):
+        return drop(f"different brand ({product_brand})", brand_mismatch=True)
+    alts = query_brand(query, brands)
+    if alts and not brand_in_title(alts, title_toks, product_brand):
+        return drop(f"different brand (title has no {' '.join(alts[0])})", brand_mismatch=True)
+    q_ex = expand_variant_tokens(tokens(clean_search_text(query)))
+    t_ex = expand_variant_tokens(title_toks)
+    for model in dict.fromkeys(t for t in q_ex if is_model_token(t) and not is_spec_token(t)
+                               and not _CAPACITY.match(t)):
+        have = variant_tails(t_ex, model)
+        if not have:
+            continue  # the model matched loosely ("wh1000xm5" for "xm5"): no variant words to compare
+        want = variant_tails(q_ex, model)[0]
+        if want not in have:
+            title_says = " ".join([model.upper(), *sorted(have[0])])
+            return drop(f"different model ({title_says}, not {' '.join([model.upper(), *sorted(want)])})")
+    made_for = [g for g in gaps if g.startswith("made for")]
+    if made_for:
+        return drop(f"different product ({made_for[0]})")
+    if soft_brand_missing:
+        return drop(f"different brand (not {', '.join(soft_brand_missing)})")
+    if score < MIN_SCORE_SPECIFIC:
+        return drop(f"not the same product (missing {', '.join(missing)})")
+    note = gaps[0] if gaps else None
+    reason = "same product" + (f", variant: {note}" if note else "")
+    return RelevanceVerdict(round(score, 3), reason, mode, missing=missing, matched=matched, tier=TIER_EXACT,
+                            variant=note)
 
 
 # --------------------------------------------------------------------------- dedupe

@@ -20,9 +20,9 @@ REAL_TI = "ZOTAC GeForce GTX 1060 Ti 6GB"
 def test_gtx_1060_ti_gate(query):
     for junk in (STUFFED, DISC, EXTENDER, SET_OF_6, ASUS_1050):
         assert not relevance.judge(junk, query).ok, junk
-    for close in (EVGA, MSI):
-        v = relevance.judge(close, query)
-        assert v.ok and v.close and v.tier == relevance.TIER_CLOSE, (close, v)
+    for other in (EVGA, MSI):  # "GTX 1060" is another product than "GTX 1060 Ti": no similar products for a named model
+        v = relevance.judge(other, query)
+        assert not v.ok and v.tier == 0, (other, v)
     v = relevance.judge(REAL_TI, query)
     assert v.ok and v.tier == relevance.TIER_EXACT and not v.close
     assert relevance.judge("Gigabyte GTX 1060ti OC 6GB", query).tier == relevance.TIER_EXACT  # glued spelling
@@ -98,16 +98,15 @@ def test_variant_logic():
     assert relevance.query_variants_needed("rtx 4070ti") == [("4070", "ti")]
     # iPhone 15 Plus is close, not exact, for "iphone 15 pro"
     assert relevance.judge("Apple iPhone 15 Pro 256GB", "iphone 15 pro").tier == relevance.TIER_EXACT
-    assert relevance.judge("Apple iPhone 15 Plus 256GB", "iphone 15 pro").tier == relevance.TIER_CLOSE
+    assert not relevance.judge("Apple iPhone 15 Plus 256GB", "iphone 15 pro").ok  # another product: no close tier
     assert not relevance.judge("Apple iPhone 14 Pro 256GB", "iphone 15 pro").ok
-    assert relevance.judge("MSI RTX 4070 Ti 12GB", "rtx 4070 super").tier == relevance.TIER_CLOSE
+    assert not relevance.judge("MSI RTX 4070 Ti 12GB", "rtx 4070 super").ok
 
 
 def test_query_variants_and_suggestions():
     assert relevance.query_variants("gtx 1060 ti gpu")[0] == "gtx 1060 ti"
     assert "gtx 1060ti" in relevance.query_variants("gtx 1060 ti")
     assert relevance.query_variants("gtx 1060 ti") != []
-    assert relevance.suggest_queries("gtx 1060 ti") == ["gtx 1060", "graphics card"]
     assert relevance.query_label("gtx 1060 ti") == "GTX 1060 Ti"
 
 
@@ -124,18 +123,16 @@ def _rank(titles, query, brands=None):
     return ranking.rank(products, offers, {"ebay": {"priority": 10}}, intent, "EUR")
 
 
-def test_exact_ranks_before_close_and_text_says_closest():
+def test_named_model_shows_only_the_exact_product_and_says_so_when_there_is_none():
     shop = "https://www.ebay.fr/itm/"
     rows = _rank([(EVGA, shop + "1"), (STUFFED, shop + "2"), (REAL_TI, shop + "3"), (MSI, shop + "4"),
                   (SET_OF_6, shop + "5")], "gtx 1060 ti", ["Nvidia"])
-    assert [r.product["title"] for r in rows][0] == REAL_TI and rows[0].tier == 1
-    assert {r.product["title"] for r in rows} == {REAL_TI, EVGA, MSI} and all(r.tier == 2 for r in rows[1:])
+    assert [r.product["title"] for r in rows] == [REAL_TI] and rows[0].tier == 1
     only_close = _rank([(EVGA, shop + "1"), (MSI, shop + "4"), (STUFFED, shop + "2")], "only gtx 1060 ti gpu")
-    assert len(only_close) == 2
-    text = writer.template_answer("only gtx 1060 ti gpu", only_close)
-    assert "couldn't find an exact **GTX 1060 Ti**" in text and "closest matches" in text
-    assert "2 products" in text and "1 trusted store" in text
-    assert "sticker" not in text.lower()
+    assert only_close == []  # no padding with similar products
+    text = writer.template_answer("only gtx 1060 ti gpu", only_close, tried={"listings": 3, "stores": 1})
+    assert "I couldn't find **GTX 1060 Ti**" in text and "I'd rather show nothing than a different product" in text
+    assert "closest" not in text.lower() and "sticker" not in text.lower()
 
 
 def test_media_item_is_dropped_by_url_in_ranking():
@@ -145,10 +142,19 @@ def test_media_item_is_dropped_by_url_in_ranking():
 
 
 def test_nothing_matched_text_and_quick_replies():
+    # a named model: the honest "not found" text, no neighbouring model suggested
     text = writer.template_answer("gtx 1060 ti", [], tried={"listings": 30, "stores": 2,
-                                                              "suggestions": ["gtx 1060", "graphics card"]})
-    assert "30 listings from 2 trusted stores" in text and "“gtx 1060”" in text and "“graphics card”" in text
-    assert writer.no_match_quick_replies("gtx 1060 ti") == ["Find gtx 1060", "Find graphics card"]
+                                                              "suggestions": ["graphics card"]})
+    assert "I couldn't find **GTX 1060 Ti**" in text and "30 listings from 2 trusted stores" in text
+    assert "“gtx 1060”" not in text
+    assert writer.no_match_quick_replies("gtx 1060 ti") == ["Search broader: graphics card", "Try another product"]
+    assert relevance.suggest_queries("gtx 1060 ti") == ["graphics card"]
+    # a category: concrete alternatives, as before
+    text = writer.template_answer("wireless headphones", [], tried={"listings": 30, "stores": 2,
+                                                                      "suggestions": ["headphones", "earbuds"]})
+    assert "30 listings from 2 trusted stores" in text and "“headphones”" in text and "“earbuds”" in text
+    assert writer.no_match_quick_replies("wireless headphones") == ["Find headphones"] or \
+        writer.no_match_quick_replies("wireless headphones")[0].startswith("Find ")
 
 
 def test_broad_results_spread_over_stores():
@@ -165,3 +171,134 @@ def test_broad_results_spread_over_stores():
     assert len(rows) == 10
     stores = [r.best_offer["provider_id"] for r in rows]
     assert stores.count("amazon_de") == 4  # all four of the second store made the top 10
+
+
+# ------------------------------------------------------------------ same product only (real production failure)
+KEYCHRON = "Do research about  Keychron C2 Pro 8K Wired Mechanical Keyboard"
+KEYCHRON_TITLE = "Keychron C2 Pro 8K Wired Mechanical Keyboard"
+
+
+def test_wrappers_are_stripped_and_the_store_query_keeps_brand_and_model():
+    from app.core import product_lexicon as lex
+    from app.workers import jobs
+
+    intent = intent_mod.rule_based(KEYCHRON)
+    assert intent.kind == "research" and intent.mode == "specific"
+    assert intent.query == KEYCHRON_TITLE.lower()
+    assert "research" not in intent.query and "about" not in intent.query
+    title, what, _ = jobs._offer_parts(intent, KEYCHRON, "en", [])
+    assert title == KEYCHRON_TITLE and "esearch" not in what
+    q = relevance.store_query(intent.query, intent.brands, [])
+    assert "keychron" in q and "c2 pro" in q and "research" not in q  # was "research c2 keyboard"
+    assert lex.extract_product(KEYCHRON).brands == ["Keychron"]
+    # the shortener never takes a wrapper word for the brand, even when one slips through
+    assert "keychron" in relevance.shorten_query("research about keychron c2 pro 8k wired mechanical keyboard")
+    assert relevance.shorten_query("keychron c2 pro 8k wired mechanical keyboard") == "keychron c2 pro 8k keyboard"
+
+
+@pytest.mark.parametrize("message, product", [
+    ("Do research about Keychron C2 Pro", "keychron c2 pro"),
+    ("can you research on sony wh-1000xm5 please", "sony wh-1000xm5"),
+    ("I want to buy Keychron Q1", "keychron q1"),
+    ("what do you think of iPhone 15 Pro?", "iphone 15 pro"),
+    ("what do you think about the Dyson V15", "dyson v15"),
+    ("Keychron C2 Pro price in Morocco?", "keychron c2 pro"),
+    ("tell me about Samsung Galaxy S24 Ultra", "samsung galaxy s24 ultra"),
+    ("reviews of Logitech MX Master 3S", "logitech mx master 3s"),
+    ("how much is the Flywoo Naked GoPro V2 Pro", "flywoo naked gopro v2 pro"),
+    ("recherche sur Keychron K8 Pro", "keychron k8 pro"),
+    ("renseigne-moi sur iPhone 15 Pro", "iphone 15 pro"),
+    ("ach7al taman dyal Keychron Q1 Pro", "keychron q1 pro"),
+    ("Find information about Razer BlackWidow V4", "razer blackwidow v4"),
+])
+def test_message_wrappers_never_end_up_in_the_product(message, product):
+    from app.core import product_lexicon as lex
+
+    ex = lex.extract_product(message)
+    assert ex.verdict == "yes" and ex.phrase == product, ex
+    assert lex.analyze(message).action == "research"
+    i = intent_mod.rule_based(message)
+    assert i.kind == "research" and i.query == product
+
+
+def test_a_message_without_product_words_stays_chat():
+    for m in ("hello", "how are you", "thanks a lot", "what can you do?", "do research"):
+        assert intent_mod.rule_based(m).kind == "chat", m
+
+
+def test_keychron_c2_pro_exact_only_variants_kept_everything_else_dropped():
+    q = KEYCHRON_TITLE.lower()
+    keep = ["Keychron C2 Pro QMK/VIA Wireless Mechanical Keyboard (Red Switch)",
+            "Keychron C2 Pro Wired Mechanical Keyboard 8K Polling, Brown Switch, RGB",
+            "Clavier mécanique Keychron C2 Pro - Layout ISO FR"]
+    for t in keep:
+        v = relevance.judge(t, q)
+        assert v.ok and v.tier == relevance.TIER_EXACT, (t, v.reason)
+    drop = ["Keychron C2 Mechanical Keyboard",  # another model
+            "Keychron C1 Pro Mechanical Keyboard", "Keychron C2 Max Wireless Keyboard",
+            "PrehKeyTec MC 147 Spok USB Keyboard C2A06E1I2", "Membrane Keypad Keyboard for KUKA KR C2 KCP2",
+            "For KR C2 KCP2 Membrane keyboard", "Keychron C2 Pro Keycap Set", "Keycap Set for Keychron C2 Pro",
+            "Keychron Q1 Pro Mechanical Keyboard", "Logitech MX Keys Wireless Keyboard",
+            "Résultats de recherche pour: 'keychron c2 pro' | Electroplanet", "Search results for keychron c2 pro",
+            "Suchergebnisse für keychron c2 pro", "Resultados de búsqueda: keychron", "نتائج البحث عن keychron"]
+    for t in drop:
+        v = relevance.judge(t, q)
+        assert not v.ok and v.tier == 0, (t, v.reason)
+    # the store's own search page is dropped for every mode, by title or by URL
+    for url in ("https://www.electroplanet.ma/catalogsearch/result/?q=keychron", "https://shop.example/search?q=keychron",
+                "https://shop.example/en/s?SearchText=keychron"):
+        v = relevance.judge("Keychron C2 Pro Keyboard", q, urls=[url])
+        assert not v.ok and v.junk and "search page" in v.reason, url
+        assert not relevance.judge("Wireless headphones", "wireless headphones", urls=[url]).ok
+    assert relevance.judge("Keychron C2 Pro Keyboard", q, urls=["https://www.amazon.com/dp/B0ABC?keywords=x&k=1"]).ok
+
+
+def test_iphone_15_pro_256gb_same_product_only():
+    q = "iphone 15 pro 256gb"
+    assert relevance.judge("Apple iPhone 15 Pro 256GB Black Titanium", q).tier == relevance.TIER_EXACT
+    v = relevance.judge("Apple iPhone 15 Pro 128GB", q)  # other capacity = labelled variant of the same product
+    assert v.ok and v.tier == relevance.TIER_EXACT and "capacity" in (v.variant or "")
+    for t in ("Apple iPhone 15 Pro Max 256GB", "Apple iPhone 15 256GB", "Apple iPhone 15 Plus 256GB",
+              "iPhone 15 Pro Silicone Case", "Coque iPhone 15 Pro 256GB", "Apple iPhone 14 Pro 256GB",
+              "Tempered Glass Screen Protector for iPhone 15 Pro"):
+        assert not relevance.judge(t, q).ok, t
+
+
+def test_galaxy_s24_variants_are_different_products():
+    q = "samsung galaxy s24"
+    assert relevance.judge("Samsung Galaxy S24 5G 256GB Onyx Black", q).ok
+    for t in ("Samsung Galaxy S24+ 256GB", "Samsung Galaxy S24 Plus", "Samsung Galaxy S24 Ultra 512GB",
+              "Samsung Galaxy S23 128GB"):
+        assert not relevance.judge(t, q).ok, t
+
+
+def test_no_exact_product_means_no_cards_and_an_honest_text():
+    shop = "https://www.ebay.fr/itm/"
+    rows = _rank([("Keychron C2 Mechanical Keyboard", shop + "1"), ("Keychron C1 Pro Keyboard", shop + "2"),
+                  ("Logitech K380 Keyboard", shop + "3")], KEYCHRON_TITLE.lower(), ["Keychron"])
+    assert rows == []
+    text = writer.template_answer(KEYCHRON_TITLE.lower(), rows, tried={"listings": 3, "stores": 1})
+    assert "I couldn't find **Keychron C2 Pro** in the stores available for your location" in text
+    assert "I'd rather show nothing than a different product" in text and "closest" not in text.lower()
+    assert writer.no_match_quick_replies(KEYCHRON_TITLE.lower()) == ["Search broader: Keychron keyboards",
+                                                                     "Try another product"]
+
+
+def test_one_product_with_many_offers_is_a_valid_result():
+    products = [{"id": "p1", "title": "Keychron C2 Pro Wireless Mechanical Keyboard", "brand": "Keychron",
+                 "rating": None, "review_count": None, "specs": {}}]
+    offers = {"p1": [{"id": f"o{i}", "provider_id": f"s{i}", "price": 80.0 + i, "currency": "EUR",
+                      "url": f"https://x.example/{i}", "in_stock": True, "shipping_cost": None, "delivery_eta": None}
+                     for i in range(5)]}
+    intent = intent_mod.set_mode(Intent(query=KEYCHRON_TITLE.lower(), brands=["Keychron"]))
+    rows = ranking.rank(products, offers, {f"s{i}": {"priority": 10} for i in range(5)}, intent, "EUR")
+    assert len(rows) == 1 and rows[0].offer_count == 5 and rows[0].store_count == 5 and rows[0].tier == 1
+
+
+def test_broad_queries_keep_their_close_tier():
+    assert relevance.judge("Men Road Running Shoes", "men running shoes").tier == relevance.TIER_EXACT
+    assert relevance.judge("Sony wireless headphones WH-CH520", "wireless headphones").ok
+    v = relevance.judge("Rolipo Défroisseur de Vêtements 1640W", "beautural steamer for clothes handheld garment "
+                        "fabric wrinkle remover 1200w")
+    assert v.ok and v.tier == relevance.TIER_CLOSE
+    assert relevance.judge("Résultats de recherche pour: 'running shoes'", "men running shoes").junk
