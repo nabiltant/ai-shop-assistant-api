@@ -46,8 +46,10 @@ DEAD_AFTER = 20
 BACKOFF_BASE_S = 15 * 60
 BACKOFF_MAX_S = 7 * 24 * 3600
 RECHECK_ACTIVE_S = 12 * 3600  # healthy stores are re-probed by the cron this often (real searches count too)
+NEEDS_EXTRACTOR = "needs_extractor"  # in provider_markets.notes: products found, none relevant (extractor mismatch)
+NEEDS_EXTRACTOR_S = 6 * 3600
 RECHECK_PROBATION_S = 10 * 60  # candidate / testing stores: the next exploration slot may take them again
-MIN_SELECTED = 3  # degraded / unproven stores only fill up to this many stores
+MIN_SELECTED = 3  # degraded stores (and active ones without a proven path) only fill up to this many stores
 EMA = 0.3  # weight of the newest sample in avg_items / avg_relevance
 MODE_ORDER = {"local": 0, "global": 1, "near": 2, "filler": 3}  # local -> global -> affinity -> filler
 
@@ -132,7 +134,13 @@ class Selection:
 
 
 def _viable(row: dict, p: dict, device: bool) -> str | None:
-    """'main' (usable now), 'filler' (only to reach MIN_SELECTED) or None (never for this search)."""
+    """'main' (a PRIMARY slot), 'filler' (only to reach MIN_SELECTED) or None (never for this search).
+
+    Only PROVEN markets take primary slots: `active` with a working path (`via` != 'none'), or `blocked` / `dead`
+    ones through a working phone path. `candidate` / `testing` markets are unproven: they are never selected here,
+    only returned as the single exploration probe (`pick_explore`) until the health machine promotes them.
+    Production bug: jumia_ma / marjane_ma (candidate) and electroplanet_ma (testing, HTTP 403) filled 3 of 5 slots,
+    all failed and the search sat at 50% waiting for them."""
     if row.get("ships_to_country") is False or not p.get("is_enabled", True):
         return None
     status, via = row.get("status"), row.get("via") or "none"
@@ -142,12 +150,53 @@ def _viable(row: dict, p: dict, device: bool) -> str | None:
     if status in (BLOCKED, DEAD):
         return "main" if device_ok else None  # blocked for the server, the user's phone still loads it
     if status == ACTIVE:
+        if via == "none":
+            return "filler" if reachable else None  # no path proven yet: never a primary slot
         return "main" if reachable or device_ok else None
     if status == DEGRADED:
-        return "filler" if reachable or device_ok else None
-    if status == TESTING and p.get("setup_status") in ("active", "partial") and reachable:
-        return "filler"  # search works (seeded from a partial setup), the market just isn't proven yet
-    return None
+        return "filler" if (reachable or device_ok) and via != "none" else None
+    return None  # candidate / testing: exploration only
+
+
+def store_wait_budget(market: dict | None) -> float:
+    """Seconds one store may hold a search: the normal window (STORE_WAIT_ACTIVE_S) for proven markets (and
+    regions-table stores without a market row), STORE_WAIT_UNPROVEN_S (6 s) for degraded / unproven ones, so a failing
+    store can never keep the progress at 50% "Comparing offers...". Call it per store task in the orchestrator."""
+    s = get_settings()
+    if not market:
+        return s.store_wait_active_s
+    status, via = market.get("status"), market.get("via") or "none"
+    if status == ACTIVE and via != "none":
+        return s.store_wait_active_s
+    if status in (BLOCKED, DEAD) and via in ("device", "both"):
+        return s.store_wait_active_s  # the phone path was proven
+    return min(s.store_wait_unproven_s, s.store_wait_active_s)
+
+
+def why_not_active(row: dict) -> str | None:
+    """Plain-language reason a market is not a primary store (admin view). None for healthy active markets."""
+    status, via = row.get("status"), row.get("via") or "none"
+    notes = str(row.get("notes") or "")
+    if row.get("ships_to_country") is False:
+        return "does not ship to this country"
+    if status == ACTIVE:
+        return "active but no working path yet (via=none): filler only" if via == "none" else None
+    parts = [f"status={status}"]
+    if NEEDS_EXTRACTOR in notes:
+        parts.append("needs_extractor: products found but none relevant, no extractor fits this store yet")
+    if row.get("last_error"):
+        parts.append(f"last_error: {row['last_error']}")
+    if status in (CANDIDATE, TESTING):
+        parts.append(f"needs {PROMOTE_SUCCESSES} relevant results to be promoted "
+                     f"({int(row.get('success_count') or 0)} so far)")
+    if row.get("next_check_at"):
+        parts.append(f"next check {row['next_check_at']}")
+    return "; ".join(parts)
+
+
+async def record_timeout(provider_id: str, country: str, waited_s: float, via: str | None = None) -> dict | None:
+    """A store task that hit its wait budget / crashed is a failed check: the health machine must learn from it."""
+    return await record_market_result(provider_id, country, "fail", error=f"timeout after {waited_s:.0f}s", via=via)
 
 
 def _order(row: dict, p: dict) -> tuple:
@@ -303,12 +352,25 @@ def _other_path_works(row: dict, failed: str) -> bool:
 
 
 def apply_result(row: dict, outcome: str, *, items: int = 0, relevance_score: float | None = None,
-                 error: str | None = None, via: str | None = None, now: datetime | None = None) -> dict:
+                 error: str | None = None, via: str | None = None, now: datetime | None = None,
+                 hint: str | None = None) -> dict:
     """Column updates for one result (pure). `outcome`: "ok" (relevant products came back), "fail" (nothing
-    usable) or "neutral" (products came back but none fit this query: only the averages / check time move)."""
+    usable), "neutral" (products came back but none fit this query: only the averages / check time move) or
+    "extractor" (products come back for the canned queries but none is relevant: our extraction does not fit this
+    store; `needs_extractor` goes into the notes, the status is NOT touched, so it is never promoted).
+    `hint` refines a failure: "blocked" (403 / bot check: candidate / testing -> blocked at once, with backoff) or
+    "dead" (ConnectError / DNS: dead after ONBOARD_DEAD_AFTER_ERRORS failures in a row)."""
     now = now or _now()
     status = row.get("status") or CANDIDATE
     u: dict = {"last_checked_at": _iso(now)}
+    notes = str(row.get("notes") or "")
+    if outcome == "extractor":
+        u |= {"fail_count": int(row.get("fail_count") or 0) + 1, "last_fail_at": _iso(now),
+              "last_error": (error or "products found but none relevant (needs_extractor)")[:500],
+              "next_check_at": _iso(now + timedelta(seconds=NEEDS_EXTRACTOR_S)), "updated_at": _iso(now)}
+        if NEEDS_EXTRACTOR not in notes:
+            u["notes"] = f"{notes} [{NEEDS_EXTRACTOR}]".strip()[:300]
+        return u
     if outcome == "neutral":
         # products came back but none matched this particular query: no verdict on the store, only the sample
         u |= {"avg_items": _ema(row.get("avg_items"), float(items)),
@@ -325,6 +387,8 @@ def apply_result(row: dict, outcome: str, *, items: int = 0, relevance_score: fl
             if f"{p}_ok_count" in row:
                 u[f"{p}_ok_count"] = int(row.get(f"{p}_ok_count") or 0) + 1
         rel = u["avg_relevance"]
+        if NEEDS_EXTRACTOR in notes:
+            u["notes"] = notes.replace(f"[{NEEDS_EXTRACTOR}]", "").strip()
         if status == CANDIDATE:
             status = TESTING
         if status == TESTING and succ >= PROMOTE_SUCCESSES and (rel or 0) >= PROMOTE_MIN_RELEVANCE:
@@ -364,6 +428,11 @@ def apply_result(row: dict, outcome: str, *, items: int = 0, relevance_score: fl
             status = BLOCKED
         elif status == BLOCKED and cf >= DEAD_AFTER:
             status = DEAD
+        if hint == "blocked" and status in (CANDIDATE, TESTING):
+            status = BLOCKED  # 403 / bot check: the server is refused, retried later with the backoff below
+        elif hint == "dead" and cf >= get_settings().onboard_dead_after_errors and status in (
+                CANDIDATE, TESTING, DEGRADED, BLOCKED):
+            status = DEAD  # the host does not resolve / refuses connections, several checks in a row
         wait = backoff_s(cf)
     u["status"] = status
     u["next_check_at"] = _iso(now + timedelta(seconds=wait))
@@ -373,7 +442,7 @@ def apply_result(row: dict, outcome: str, *, items: int = 0, relevance_score: fl
 
 async def record_market_result(provider_id: str, country: str, outcome: str, items: int = 0,
                                relevance: float | None = None, error: str | None = None,
-                               via: str | None = None) -> dict | None:
+                               via: str | None = None, hint: str | None = None) -> dict | None:
     """Update the market row of (store, country) after a search / probe. Returns the new row (None when there is
     no such row or the tables are unavailable). Never raises: health bookkeeping must not break a search.
     Read-modify-write without a lock: two results landing in the same millisecond may lose one count, which only
@@ -385,10 +454,11 @@ async def record_market_result(provider_id: str, country: str, outcome: str, ite
                                                                "country": eq(country)})
         if not row:
             return None
-        values = apply_result(row, outcome, items=items, relevance_score=relevance, error=error, via=via)
+        values = apply_result(row, outcome, items=items, relevance_score=relevance, error=error, via=via,
+                              hint=hint)
         await db.update("provider_markets", values, {"provider_id": eq(provider_id), "country": eq(country)})
         _cache.clear()
-        if values["status"] != row.get("status"):
+        if values.get("status", row.get("status")) != row.get("status"):
             log.info("market %s/%s: %s -> %s", provider_id, country, row.get("status"), values["status"])
             from app.core import provider_docs  # local import: the docs read the markets tables
 
@@ -416,6 +486,38 @@ CANNED = {"fr": "téléphone portable", "de": "Handy", "es": "teléfono móvil",
 def canned_query(country: str | None) -> str:
     """A query every store sells something for, in the country's language."""
     return CANNED.get(device_fetch.COUNTRY_LANG.get(cc(country), "en"), "phone")
+
+
+CATEGORY_QUERIES = {  # category keyword in the market notes / provider -> two canned queries (English; localized below)
+    "electronic": ("smartphone", "laptop"), "phone": ("smartphone", "phone case"), "computer": ("laptop", "keyboard"),
+    "appliance": ("microwave", "vacuum cleaner"), "home": ("pillow", "lamp"), "furniture": ("office chair", "desk"),
+    "fashion": ("sneakers", "t-shirt"), "cloth": ("t-shirt", "jeans"), "shoe": ("sneakers", "sandals"),
+    "beauty": ("perfume", "shampoo"), "health": ("vitamin", "thermometer"), "sport": ("football", "yoga mat"),
+    "toy": ("lego", "puzzle"), "baby": ("baby stroller", "diaper"), "grocery": ("olive oil", "coffee"),
+    "food": ("olive oil", "coffee"), "diy": ("drill", "screwdriver"), "tool": ("drill", "screwdriver"),
+    "garden": ("garden hose", "lawn mower"), "auto": ("car battery", "engine oil"), "book": ("novel", "notebook"),
+    "pet": ("dog food", "cat litter"), "gaming": ("gaming mouse", "controller"), "general": ("phone", "headphones"),
+}
+LOCAL_QUERIES = {"fr": {"smartphone": "smartphone", "laptop": "ordinateur portable", "phone": "téléphone portable",
+                        "headphones": "écouteurs"},
+                 "es": {"smartphone": "smartphone", "laptop": "portátil", "phone": "teléfono móvil",
+                        "headphones": "auriculares"},
+                 "de": {"smartphone": "Smartphone", "laptop": "Laptop", "phone": "Handy", "headphones": "Kopfhörer"}}
+
+
+def canned_queries(country: str | None, categories: str | None = None) -> list[str]:
+    """TWO canned queries for one store, relevant to its category ("electronics, home" -> smartphone, laptop) so a
+    clothing shop is not judged on a phone query. Falls back to the generic phone + headphones pair."""
+    text = (categories or "").lower()
+    pair = next((q for key, q in CATEGORY_QUERIES.items() if key in text), CATEGORY_QUERIES["general"])
+    loc = LOCAL_QUERIES.get(device_fetch.COUNTRY_LANG.get(cc(country), "en"), {})
+    out = [loc.get(q, q) for q in pair]
+    return out if out[0] != out[1] else out[:1] + [canned_query(country)]
+
+
+def market_categories(row: dict | None) -> str:
+    """The categories Hermes listed for the store (kept in the notes: 'onboarding MA [local]: electronics, home')."""
+    return str((row or {}).get("notes") or "").partition("]:")[2]
 
 
 @dataclass

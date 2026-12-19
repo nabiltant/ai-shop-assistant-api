@@ -486,10 +486,74 @@
       }
     });
     return cards.map(function (c) {
-      var title = firstText(c.el, ['h2', 'h3', 'h4', '[role="heading"]', '[class*="title" i]', '[class*="name" i]']) ||
-        clean(c.a.getAttribute('title') || c.a.getAttribute('aria-label') || txt(c.a)) || clean(c.img.getAttribute('alt'));
+      var title = chooseTitle(titleCandidates(c.el, [{ sel: 'h2' }, { sel: 'h3' }, { sel: 'h4' }, { sel: '[role="heading"]' }]).concat([c.a.getAttribute('title'), c.a.getAttribute('aria-label'), c.img.getAttribute('alt')]),
+        firstText(c.el, ['h2', 'h3', 'h4', '[role="heading"]'])) || firstText(c.el, ['[class*="title" i]', '[class*="name" i]']) || clean(txt(c.a));
       return item({ title: title, url: c.a.getAttribute('href'), priceText: txt(c.priceEl), image: imgSrc(c.img) });
     });
+  }
+
+
+  // ------------------------------------------------------------------ titles: several candidates, the best one wins
+  // Search cards often carry the BRAND alone in their heading (Amazon: "adidas") and the real title elsewhere
+  // (img alt, aria-label, title-recipe...). We collect every plausible candidate and pick the best one.
+  var AD_PREFIX = /^(?:(?:sponsored|sponsoris[e\u00e9]e?|gesponsert|patrocinado|sponsorizzato|annonce|anzeige|publicidad|pubblicit[a\u00e0])(?:\s+ad)?|ad)\s*[:\-\u2013\u2014\u00b7|]\s*/i;
+  var AD_WORD = /^(?:sponsored|sponsoris[e\u00e9]e?|gesponsert|patrocinado|sponsorizzato)\s+(?=\S{2})/i;
+  var JUNK_TITLE = new RegExp([
+    '^[\\s\\W]*(?:[a-z]{0,3}\\$?|\\u20ac|\\u00a3)?\\s*\\d[\\d\\s.,\\u00a0]*\\s*(?:\\u20ac|\\$|\\u00a3|eur|euros?|usd|mad|dh|dhs|gbp|chf)?[\\s\\W]*$',
+    '\\d(?:[.,]\\d)?\\s*(?:out of|sur|von|de|su|\\u0645\\u0646)\\s*5\\b',
+    '^\\s*\\(?\\d[\\d.,\\s]*[km]?\\)?\\s*(?:ratings?|reviews?|avis|bewertungen|valoraciones)?\\s*$',
+    '\\b(?:livraison (?:gratuite|\\u00e0|le|par|pr\\u00e9vue)|free (?:delivery|shipping|returns)|delivery (?:by|on|from)|get it (?:by|as soon)|arrives? (?:by|on|before|tomorrow|today)|lieferung (?:bis|am|ab)|kostenlose (?:lieferung|retoure)|recevez-le|entrega (?:gratis|el|a partir)|consegna (?:gratuita|entro)|ships? (?:to|from)|exp\\u00e9di\\u00e9 par)\\b',
+    '\\b(?:bought in past month|achet\\u00e9s? le mois|ajouter au panier|add to cart|in den einkaufswagen|more buying choices|options d.achat)\\b',
+    '^\\s*(?:prime|bestseller|best seller|meilleure vente|choix amazon|amazon.s choice|limited time deal|offre|deal)\\s*$'
+  ].join('|'), 'i');
+  function cleanTitleCandidate(s) {
+    var t = clean(s);
+    if (!t) return '';
+    t = t.replace(AD_PREFIX, '').replace(AD_WORD, '');
+    t = t.replace(/\s*(?:sponsored|sponsoris[e\u00e9]e?|gesponsert)\s*$/i, '').trim();
+    if (t.length < 2 || !/[a-z\u00c0-\u024f\u0600-\u06ff]{2}/i.test(t)) return '';
+    if (JUNK_TITLE.test(t) && t.length < 60) return '';
+    return t;
+  }
+  function wordCount(s) { return clean(s).split(' ').filter(Boolean).length; }
+  // The best title among the candidates. `primary` = the heading text (often just the brand).
+  function chooseTitle(cands, primary) {
+    var list = [];
+    (cands || []).forEach(function (c) { var t = cleanTitleCandidate(c); if (t && list.indexOf(t) < 0) list.push(t); });
+    var head = cleanTitleCandidate(primary || '');
+    if (!list.length) return head;
+    var best = list.slice().sort(function (a, b) { return b.length - a.length; })[0];
+    if (best.length > 300) best = best.slice(0, 300);
+    if (head && wordCount(head) <= 2 && best.length > head.length &&
+        best.toLowerCase().indexOf(head.toLowerCase()) < 0) {
+      return clean(head + ' ' + best).slice(0, 300);
+    }
+    if (head && !(wordCount(head) <= 2) && head.length >= best.length) return head;
+    return best;
+  }
+  // specs: [{sel, attrs:[...], text:bool}] -> every candidate string found in `el`
+  function titleCandidates(el, specs) {
+    var out = [];
+    specs.forEach(function (sp) {
+      qa(sp.sel, el).slice(0, 4).forEach(function (n) {
+        (sp.attrs || []).forEach(function (a) { var v = n.getAttribute && n.getAttribute(a); if (v) out.push(v); });
+        if (sp.text !== false) { var t = txt(n); if (t) out.push(t); }
+      });
+    });
+    return out;
+  }
+  var AMAZON_TITLE_SPECS = [
+    { sel: 'h2', attrs: ['aria-label'] }, { sel: 'h2 span' }, { sel: 'h2 a span' },
+    { sel: '[data-cy="title-recipe"]' },
+    { sel: 'a.a-link-normal.s-no-outline', attrs: ['aria-label', 'title'], text: false },
+    { sel: 'h2 a', attrs: ['aria-label', 'title'], text: false },
+    { sel: 'img.s-image', attrs: ['alt'], text: false },
+    { sel: '.a-size-base-plus' }, { sel: '.a-size-medium' }, { sel: '.a-text-normal' }
+  ];
+  function amazonCardTitle(card) {
+    var h2 = q('h2', card);
+    var primary = h2 ? (txt(q('span', h2)) || txt(h2)) : '';
+    return chooseTitle(titleCandidates(card, AMAZON_TITLE_SPECS), primary);
   }
 
   // ------------------------------------------------------------------ Amazon
@@ -505,8 +569,7 @@
     var cards = qa(sel).filter(function (c) { return !isMediaCard(c); });
     return cards.map(function (c) {
       var asin = c.getAttribute('data-asin');
-      var h2 = q('h2', c);
-      var title = (h2 && (h2.getAttribute('aria-label') || txt(q('span', h2)) || txt(h2))) || firstText(c, ['[data-cy="title-recipe"] span']);
+      var title = amazonCardTitle(c);
       var priceEl = first(c, ['.a-price:not([data-a-strike]) .a-offscreen', '.a-price .a-offscreen', '[data-cy="price-recipe"] .a-offscreen']);
       var origEl = first(c, ['.a-price[data-a-strike] .a-offscreen', '.a-text-price .a-offscreen']);
       var ratingText = firstText(c, ['.a-icon-star-small .a-icon-alt', '.a-icon-star-mini .a-icon-alt', 'i[class*="a-star"] .a-icon-alt', '.a-icon-alt']);
@@ -584,7 +647,7 @@
       { ships: false, text: txt(q('#exports_desktop_undeliverable_buybox, #undeliverable_buybox')).slice(0, 120) } :
       pageShipping(['#mir-layout-DELIVERY_BLOCK', '#deliveryBlockMessage', '#delivery-block-ags-dcp-wrapper-desktop', '#buybox [data-csa-c-content-id*="DELIVERY" i]', '#availability']);
     return [item(withShipping({
-      title: txt(q('#productTitle')) || txt(q('#title')), url: asin ? location.origin + '/dp/' + asin.toUpperCase() : (canonical && canonical.getAttribute('href')) || location.href,
+      title: txt(q('#productTitle')) || txt(q('#title')) || meta(['og:title']) || clean(document.title).replace(/^amazon[^:]*:\s*/i, ''), url: asin ? location.origin + '/dp/' + asin.toUpperCase() : (canonical && canonical.getAttribute('href')) || location.href,
       priceText: priceText, originalText: origEl ? txt(origEl) : null, images: amazonImages(),
       currency: amzCur ? (amzCur.currency || null) : null,
       currency_source: amzCur ? (amzCur.source || 'unknown') : null,
@@ -662,7 +725,8 @@
       card = card || a;
       var priceEl = first(card, ['[class*="price-sale"]', '[class*="price--current"]', '[class*="price_current"]', '[class*="multi--price-sale"]', '[class*="price"]']);
       var origEl = first(card, ['[class*="price-original"]', '[class*="price--original"]', '[class*="multi--price-original"]']);
-      var title = firstText(card, ['h3', 'h1', '[class*="title" i]']) || clean(a.getAttribute('title')) || clean((q('img', card) || {}).alt);
+      var title = chooseTitle(titleCandidates(card, [{ sel: 'h3' }, { sel: 'h1' }, { sel: '[class*="title" i]' },
+        { sel: 'img', attrs: ['alt'], text: false }]).concat([a.getAttribute('title')]));
       var img = imgSrc(q('img[src*="alicdn"], img[data-src*="alicdn"], img', card));
       var fromText = priceEl ? detectCurrency(txt(priceEl)) : null;
       byId[m[1]] = item({
@@ -733,7 +797,12 @@
       var href = a ? a.getAttribute('href') || '' : '';
       var m = href.match(/\/itm\/(?:[^/?]*\/)?(\d{9,})/);
       if (!m || m[1] === '123456') return null;
-      var title = firstText(c, ['.s-item__title span[role="heading"]', '.s-item__title', '.s-card__title .su-styled-text', '.s-card__title']).replace(/^(new listing|nouvelle annonce|neues angebot)\s*/i, '');
+      var title = chooseTitle(titleCandidates(c, [{ sel: '.s-item__title span[role="heading"]' }, { sel: '.s-item__title' },
+        { sel: '.s-card__title .su-styled-text' }, { sel: '.s-card__title' },
+        { sel: 'a.s-item__link', attrs: ['aria-label', 'title'], text: false },
+        { sel: 'img', attrs: ['alt'], text: false }]).map(function (t) {
+        return t.replace(/^(new listing|nouvelle annonce|neues angebot|nuevo anuncio|nuova inserzione)\s*/i, '').replace(/\s*(opens in a new window or tab|s'ouvre dans une nouvelle fen\u00eatre ou un nouvel onglet)\s*$/i, '');
+      }));
       if (/^shop on ebay$/i.test(title)) return null;
       var ebSig = cardShipping(c, ['.s-item__shipping', '.s-item__logisticsCost', '.s-item__freeXDays', '.s-item__dynamic', '[class*="shipping" i]', '[class*="logistics" i]', '[class*="delivery" i]']);
       return item(withShipping({
@@ -1030,7 +1099,7 @@
   };
   root.__SA_EXTRACTORS = Object.keys(EXTRACTORS);
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { parseNumber: parseNumber, parsePrice: parsePrice, detectCurrency: detectCurrency, parseCount: parseCount,
+    module.exports = { chooseTitle: chooseTitle, cleanTitleCandidate: cleanTitleCandidate, amazonCardTitle: amazonCardTitle, parseNumber: parseNumber, parsePrice: parsePrice, detectCurrency: detectCurrency, parseCount: parseCount,
       shippingSignal: shippingSignal, googleMerchantUrl: googleMerchant, googlePriceToken: function (t) { var m = PRICE_TOKEN.exec(t || ''); return m ? m[0] : null; } };
   }
 })(typeof window !== 'undefined' ? window : this);

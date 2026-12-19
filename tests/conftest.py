@@ -24,11 +24,13 @@ def _static_fx(monkeypatch):
 @pytest.fixture(autouse=True)
 def _fresh_markets():
     """Market caches / 'table missing' flags / onboarding dedupe are process state: every test starts clean."""
-    from app.agent import onboard
+    from app.agent import hermes_budget, onboard
     from app.core import markets
 
     markets.reset()
     onboard.reset()
+    hermes_budget.reset()
     yield
     markets.reset()
     onboard.reset()
+    hermes_budget.reset()

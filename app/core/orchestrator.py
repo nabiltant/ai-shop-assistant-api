@@ -159,6 +159,12 @@ class SearchRun:
         self._widened = False
         self._widen_info: dict = {}
         self._answered_ids: set[str] | None = None
+        # short-title recovery: listings whose title is just a brand ("adidas") wait here for a phone `product`
+        # job to read the real title; (spec, item, on_item) triples. Counters feed the "couldn't read" wording.
+        self._short_queue: list[tuple[TaskSpec, object, object]] = []
+        self._recover_used = 0
+        self._unreadable = 0
+        self._recovered = 0
         self._max_pct = 0
         self._qwords = set(relevance.content_tokens(self.intent.query)) | {
             relevance.normalize(m) for m in self.intent.must_have}
@@ -333,12 +339,93 @@ class SearchRun:
             await self._progress()
 
     # ---- market health
-    def _relevant(self, title: str | None, brand: str | None = None, url: str | None = None) -> bool:
-        """The same gate the ranking applies (typed brands only, URL included), so what is stored is what shows."""
+    def _verdict(self, title: str | None, brand: str | None = None,
+                 url: str | None = None) -> relevance.RelevanceVerdict:
         i = self.intent
         return relevance.judge(title or "", i.query, mode=ranking.intent_mode(i), brands=ranking.judge_brands(i),
-                               must_have=i.must_have, product_brand=brand,
-                               urls=[url] if url else None).ok
+                               must_have=i.must_have, product_brand=brand, urls=[url] if url else None)
+
+    def _relevant(self, title: str | None, brand: str | None = None, url: str | None = None) -> bool:
+        """The same gate the ranking applies (typed brands only, URL included), so what is stored is what shows."""
+        return self._verdict(title, brand, url).ok
+
+    def _recover_cap(self) -> int:
+        return int(getattr(self.settings, "short_title_recover_max", 6))
+
+    def _can_recover(self, item, provider: dict, verdict: relevance.RelevanceVerdict) -> bool:
+        """A listing titled just "adidas" is not judged on that title: a phone `product` job reads the real one
+        (only for stores the phone can load, a few per search so the first answer is not slowed)."""
+        return bool(self.device and item.url and relevance.is_short_title(item.title)
+                    and not (verdict.media or verdict.accessory or verdict.junk or verdict.wrong_category)
+                    and device_fetch.supported(provider)
+                    and self._recover_used < self._recover_cap())
+
+    async def recover_titles(self) -> int:
+        """Read the real title (+ price / photos) of the queued short-title listings through the phone, then judge
+        and store them like any other item. A listing the phone can't read stays judged on its short title (so it
+        stays out). Returns how many were recovered."""
+        batch, self._short_queue = self._short_queue[:], []
+        if not batch:
+            return 0
+        s = self.settings
+        built = [(e, device_fetch.build_job(e[0].provider, self.profile, "product", url=e[1].url)) for e in batch]
+        live = [(e, j) for e, j in built if j]
+        rows: list[dict] = []
+        if live:
+            try:
+                rows = await device_fetch.create_jobs(self.user_id, self.search_id, [j for _, j in live],
+                                                      s.device_fetch_job_ttl_s)
+            except Exception:  # noqa: BLE001
+                log.exception("creating title recovery jobs failed")
+        read: dict[int, dict] = {}
+        waiter = None
+        runner = None
+        if rows and len(rows) == len(live):
+            wait_s = min(s.device_fetch_wait_s, float(getattr(s, "short_title_recover_wait_s", 12.0)))
+            waiter = device_fetch.JobWaiter([r["id"] for r in rows], wait_s, s.device_fetch_poll_s)
+            runner = asyncio.create_task(waiter.run())
+
+            async def one(idx: int, job_id: str) -> None:
+                row = await waiter.wait(job_id)
+                payload = await device_fetch.take_result(job_id) if row and row.get("status") == "done" else None
+                got = ((payload or {}).get("items") or [None])[0]
+                if got and got.get("title"):
+                    read[idx] = got
+
+            try:
+                await asyncio.gather(*(one(batch.index(e), r["id"]) for (e, _), r in zip(live, rows, strict=True)),
+                                     return_exceptions=True)
+            finally:
+                if not runner.done():
+                    runner.cancel()
+                await asyncio.gather(runner, return_exceptions=True)
+                try:
+                    await device_fetch.expire([r["id"] for r in rows])
+                except Exception:  # noqa: BLE001
+                    log.exception("expiring title recovery jobs failed")
+        done = 0
+        for idx, (_spec, item, on_item) in enumerate(batch):
+            got = read.get(idx)
+            new = item
+            if got:
+                upd = {k: got[k] for k in ("title", "price", "currency", "currency_source", "image", "images",
+                                           "rating", "review_count", "brand", "model", "gtin", "ships_to_user",
+                                           "shipping_text") if got.get(k) is not None}
+                if item.price is not None and got.get("currency") != item.currency:
+                    upd.pop("price", None)
+                    upd.pop("currency", None)
+                    upd.pop("currency_source", None)
+                try:
+                    new = type(item).model_validate({**item.model_dump(mode="json"), **upd})
+                    done += 1
+                except ValidationError:
+                    new = item
+            try:
+                await on_item(new, _recovered=True)
+            except Exception:  # noqa: BLE001
+                log.exception("judging a recovered listing failed")
+        self._recovered += done
+        return done
 
     def store_terms(self) -> str:
         """What the stores are asked: the cleaned query only (no filler / country words, no inferred brand)."""
@@ -410,10 +497,18 @@ class SearchRun:
         per_store = self.settings.enrich_per_store
         store_seen: list[str] = []
 
-        async def on_item(item) -> None:
+        async def on_item(item, _recovered: bool = False) -> None:
             pid = spec.provider["id"]
             # the same gate the ranking uses: junk (stickers, "untested" lots, movies...) is counted, never stored
-            relevant = self._relevant(item.title, item.brand, item.url)
+            verdict = self._verdict(item.title, item.brand, item.url)
+            relevant = verdict.ok
+            if not relevant and not _recovered and self._can_recover(item, spec.provider, verdict):
+                self._recover_used += 1  # title unknown: judged after the phone read the product page
+                self._short_queue.append((spec, item, on_item))
+                return
+            if (not relevant and item.url and relevance.is_short_title(item.title)
+                    and not (verdict.media or verdict.accessory or verdict.junk or verdict.wrong_category)):
+                self._unreadable += 1
             counts = self._store_counts.setdefault(pid, {"items": 0, "ok": 0})
             counts["items"] += 1
             counts["ok"] += int(relevant)
@@ -481,21 +576,32 @@ class SearchRun:
             on_item = self._on_item(spec)
             spec.context["on_item"] = on_item  # streaming executors call it per product
             via = "server"
+            timed_out = False
+            row = self.selection.rows.get(spec.provider["id"]) if self.selection else None
+            t_store = time.monotonic()
             try:
-                job_id = jobs.get(spec.provider["id"])
-                if job_id and waiter and await self._device_discover(spec, job_id, waiter, on_item):
-                    via = "device"
-                    return
-                if job_id and device_fetch.server_blocked(spec.provider):
-                    return  # the server can't reach this store; the phone didn't deliver
-                data = await execute(spec)
-                if data:  # non-streaming executors (or anything not streamed) arrive here
-                    for item in DiscoverResult.model_validate(data).items:
-                        await on_item(item)
+                # unproven / degraded stores get a short budget so they never hold the progress bar
+                async with asyncio.timeout(markets_mod.store_wait_budget(row)):
+                    job_id = jobs.get(spec.provider["id"])
+                    if job_id and waiter and await self._device_discover(spec, job_id, waiter, on_item):
+                        via = "device"
+                        return
+                    if job_id and device_fetch.server_blocked(spec.provider):
+                        return  # the server can't reach this store; the phone didn't deliver
+                    data = await execute(spec)
+                    if data:  # non-streaming executors (or anything not streamed) arrive here
+                        for item in DiscoverResult.model_validate(data).items:
+                            await on_item(item)
+            except TimeoutError:
+                timed_out = True
+                if row:
+                    await markets_mod.record_timeout(spec.provider["id"], row["country"],
+                                                     time.monotonic() - t_store, via=via)
             except Exception:
                 log.exception("discover task failed")
             finally:
-                await self._record_market(spec, via)
+                if not timed_out:  # a timeout was already recorded above: never count a store twice
+                    await self._record_market(spec, via)
                 self._d_done += 1
                 await self._progress()
 
@@ -579,7 +685,11 @@ class SearchRun:
             for w in plan:
                 if w.page > 1:
                     self._fetched.add((w.provider["id"], w.page))
-            return await self._run_wave(plan, t0 + s.widen_budget_s, ranking.result_cap())
+            found = await self._run_wave(plan, t0 + s.widen_budget_s, ranking.result_cap())
+            if self._short_queue:
+                await self.recover_titles()
+                found = len(await self.write_results())
+            return found
         except Exception:  # noqa: BLE001 - widening is a bonus: it never fails the search
             log.exception("widening failed")
             return 0
@@ -849,6 +959,7 @@ class SearchRun:
         country = getattr(self.intent, "country", None)
         return {"query": self._terms or self.search["query"], "listings": self._raw_total,
                 "stores": len([p for p, c in self._store_counts.items() if c["items"]]) or len(self._used_ids),
+                "unreadable": self._unreadable, "recovered": self._recovered,
                 "suggestions": [] if ranked else relevance.suggest_queries(self.search["query"], country)}
 
     async def _answer(self, ranked: list[ranking.Ranked]) -> None:
@@ -904,15 +1015,22 @@ class SearchRun:
             await writer.set_message(self.message_id, content=f"Comparing {n} offer{'s' if n != 1 else ''}…")
 
         # Answer as soon as the discover wave is in; details keep arriving live on the cards.
+        recover_task = None
+        if self._short_queue:  # titles that were only a brand: read the real ones on the phone, then judge them
+            recover_task = self._track(asyncio.create_task(self.recover_titles()), self._widen_tasks)
         ranked = await self.write_results()
         # fewer than 10 relevant products: a background wave (next pages, more stores, a query variant) keeps
         # writing into this same search for up to `widen_budget_s`
         widen_task = self._start_widen(len(ranked))
-        if widen_task and not ranked:
+        waiting = {t for t in (widen_task, recover_task) if t}
+        if waiting and not ranked:
             # nothing relevant yet: never announce "nothing matched" before the wider search had its chance
             if self.message_id:
-                await writer.set_message(self.message_id, content="Nothing great yet, looking a bit wider…")
-            await asyncio.wait({widen_task}, timeout=self.settings.widen_budget_s + 5)
+                text = ("I couldn't read the listings properly, trying again…" if recover_task
+                        else "Nothing great yet, looking a bit wider…")
+                await writer.set_message(self.message_id, content=text)
+            extra = self.settings.device_fetch_wait_s if recover_task else 5
+            await asyncio.wait(waiting, timeout=self.settings.widen_budget_s + extra)
             ranked = await self.write_results()
         await self._answer(ranked)
 
@@ -926,6 +1044,8 @@ class SearchRun:
             t.cancel()
         if self._widen_tasks:
             await asyncio.gather(*self._widen_tasks, return_exceptions=True)
+        if self._short_queue:  # listings queued by stragglers after the first recovery pass
+            await self.recover_titles()
         final = await self.write_results()
         if {r.product["id"] for r in final} != self._answered_ids:
             await self._answer(final)  # stragglers / the wider search changed the cards: counters and text follow

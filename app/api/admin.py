@@ -95,7 +95,9 @@ class OnboardRequest(BaseModel):
 
 @router.get("/markets")
 async def list_markets(country: str | None = Query(default=None, min_length=2, max_length=2)) -> dict:
-    """Store markets (status / via / counters per store and country) and the country onboarding rows.
+    """Store markets (status / via / counters per store and country, `why_not_active`: the reason a store is not
+    promoted - see also `last_error` and `notes`, e.g. `needs_extractor`), the country onboarding rows and the
+    GLOBAL Hermes token budget (`budget`: used / reserved / remaining / per-country spend).
     `?country=MA` shows the markets that serve Morocco (its own + global ones)."""
     if not markets.available():
         return {"available": False, "markets": [], "onboarding": [],
@@ -111,8 +113,11 @@ async def list_markets(country: str | None = Query(default=None, min_length=2, m
     counts: dict[str, int] = {}
     for r in rows:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
+    rows = [{**r, "why_not_active": markets.why_not_active(r)} for r in rows]
     return {"available": True, "country": cc(country) or None, "counts": counts, "markets": rows, "onboarding": ob,
-            "budget": await onboard.budget_state()}
+            "budget": await onboard.budget_state(),
+            "note": "budget = GLOBAL Hermes tokens over the last 24h (used / reserved / remaining, by_country); "
+                    "why_not_active, last_error and notes explain why a store is not promoted"}
 
 
 @router.post("/markets/onboard", status_code=status.HTTP_202_ACCEPTED)

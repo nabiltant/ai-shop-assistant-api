@@ -8,7 +8,7 @@ import logging
 import time
 from datetime import UTC, datetime, timedelta
 
-from app.agent import onboard
+from app.agent import hermes_budget, onboard
 from app.agent import setup as agent_setup
 from app.config import get_settings
 from app.core import agent, dialogue, followup, fx, matching, ranking, smalltalk, writer
@@ -602,9 +602,17 @@ async def repair_tick(ctx) -> int:
         return 0
     broken = await db.select("provider_operations", columns="provider_id", filters={"status": eq("broken")})
     ids = sorted({b["provider_id"] for b in broken})
-    for pid in ids:
-        await learn_provider(ctx, provider_id=pid)
-    return len(ids)
+    done = 0
+    with hermes_budget.run("repair"):  # same global token budget as country onboarding
+        for pid in ids:
+            try:
+                await hermes_budget.check("learn")
+            except hermes_budget.BudgetExhausted as e:
+                log.warning("repair stopped: %s", e)
+                break
+            await learn_provider(ctx, provider_id=pid)
+            done += 1
+    return done
 
 
 async def onboard_country(ctx, *, country: str, ignore_budget: bool = False) -> dict:

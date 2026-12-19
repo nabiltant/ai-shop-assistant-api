@@ -126,7 +126,14 @@ class Settings(BaseSettings):
     markets_explore: bool = True  # one candidate store per search is probed (never shown) to learn its health
     onboard_countries: bool = True  # first search from a country queues a background onboarding run
     onboard_max_stores_per_run: int = 12  # Hermes learn/test runs per onboarding run (the rest resumes later)
-    onboard_daily_token_budget: int = 400_000  # Hermes tokens spent by country onboarding per rolling 24 h
+    onboard_daily_token_budget: int = 300_000  # GLOBAL Hermes tokens per rolling 24 h (all countries, all runs)
+    onboard_max_tokens_per_run: int = 150_000  # one onboarding run never spends more than this
+    onboard_scout_estimate_tokens: int = 40_000  # reserved before a store-discovery (scout) call
+    onboard_call_estimate_tokens: int = 60_000  # reserved before every learn / test call
+    onboard_probe_min_ok: int = 3  # relevant results (over canned queries) before a probed store is promoted
+    onboard_dead_after_errors: int = 3  # ConnectError / DNS failures in a row before a store is `dead`
+    store_wait_active_s: float = 20.0  # search: max wait for an active store (see markets.store_wait_budget)
+    store_wait_unproven_s: float = 6.0  # search: max wait for a degraded / unproven store
     onboard_seed_fallback: bool = True  # Hermes failed / returned nothing: add the built-in known stores as candidates
     onboard_retry_hours: str = "1,6,24"  # retry delay after the 1st, 2nd, 3rd+ failed onboarding run
     onboard_concurrency: int = 2  # stores set up in parallel during onboarding (1-2)

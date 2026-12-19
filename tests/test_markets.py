@@ -447,7 +447,7 @@ async def test_onboard_country_discovers_probes_and_respects_stores_per_run(onbo
     assert "ebay" not in by or by["ebay"]["country"] == "*"
     assert len(learned) == 2  # ONBOARD_MAX_STORES_PER_RUN=2: Hermes only for two stores
     assert sorted(by[i]["status"] for i in learned) == ["active", "active"]
-    assert by["deadshop_ma"]["status"] == "candidate" and by["deadshop_ma"]["fail_count"] == 1  # blocked: no Hermes
+    assert by["deadshop_ma"]["status"] == "blocked" and by["deadshop_ma"]["fail_count"] == 1  # 403: blocked, no Hermes
     assert "deadshop_ma" not in learned
     assert res["status"] == "pending"  # more stores left: resumes later
     ob = fake.t("country_onboarding")[0]
@@ -472,7 +472,12 @@ async def test_onboard_country_stops_at_daily_token_budget(onboarding_env, monke
     assert "used 5000 of 5000" in res["error"]
     # budget reached in the middle of a run: discovery paid, the learn step stops
     fake.t("country_onboarding")[:] = [r for r in fake.t("country_onboarding") if r["country"] == "MA"]
-    monkeypatch.setenv("ONBOARD_DAILY_TOKEN_BUDGET", "900")
+    from app.agent import hermes_budget
+
+    hermes_budget.reset()  # (the first phase's history floor lived in the shared counter)
+    monkeypatch.setenv("ONBOARD_DAILY_TOKEN_BUDGET", "1500")
+    monkeypatch.setenv("ONBOARD_SCOUT_ESTIMATE_TOKENS", "1000")
+    monkeypatch.setenv("ONBOARD_CALL_ESTIMATE_TOKENS", "1000")
     get_settings.cache_clear()
     await onboard.onboard_country("MA")
     assert len(asked) == 1 and learned == []
@@ -676,9 +681,166 @@ async def test_admin_markets_shows_budget(fake, hermes_http, monkeypatch):
     h = {"X-Admin-Key": "k"}
     with TestClient(app) as c:
         b = c.get("/v1/admin/markets", params={"country": "MA"}, headers=h).json()["budget"]
-        assert b == {"used": 300, "budget": 1000, "remaining": 700, "window_hours": 24}
+        assert {k: b[k] for k in ("used", "budget", "remaining", "reserved", "window_hours")} == {
+            "used": 300, "budget": 1000, "remaining": 700, "reserved": 0, "window_hours": 24}
+        assert b["by_country"] == {"MA": 300}
         r = c.post("/v1/admin/markets/onboard", json={"country": "MA"}, headers=h)
         assert r.json()["queued"] is False  # cooldown (done, next refresh far away)
         r = c.post("/v1/admin/markets/onboard", json={"country": "MA", "force": True, "ignore_budget": True},
                    headers=h)
         assert r.json()["queued"] is True
+
+
+# ------------------------------------------------------------------------------------------------ budget regression
+async def test_hermes_budget_never_exceeds_cap_and_is_shared_between_concurrent_runs(fake, monkeypatch):
+    """Production: 1.93 M tokens in 24 h against a 400 k budget (checked only at the start of a run). Now every Hermes
+    call reserves an estimate first; three concurrent runs (MA, US, AT) share ONE counter."""
+    import asyncio
+
+    from app.agent import hermes_budget
+    from app.agent import hermes_client as hc
+
+    monkeypatch.setenv("ONBOARD_DAILY_TOKEN_BUDGET", "300000")
+    monkeypatch.setenv("ONBOARD_CALL_ESTIMATE_TOKENS", "60000")
+    monkeypatch.setenv("ONBOARD_MAX_TOKENS_PER_RUN", "1000000")
+    get_settings.cache_clear()
+    actual_calls = []
+
+    async def chat(messages, *, timeout, session_key=None, idempotency_key=None, on_text=None):
+        await asyncio.sleep(0)
+        actual_calls.append(1)
+        return '{"ok": true}', 90_000  # every call burns more than the 60k estimate
+
+    monkeypatch.setattr(hc, "chat", chat)
+
+    async def run_country(cc_):
+        n = 0
+        with hermes_budget.run(cc_):
+            for _ in range(20):
+                try:
+                    await agent_setup._ask("x", timeout=5)
+                except hermes_budget.BudgetExhausted:
+                    break
+                n += 1
+        return n
+
+    counts = await asyncio.gather(*(run_country(c) for c in ("MA", "US", "AT")))
+    snap = await hermes_budget.state()
+    assert sum(counts) == len(actual_calls)
+    assert snap["used"] <= 300_000 + 30_000  # budget + ONE call's overshoot (90k actual - 60k estimate)
+    assert snap["reserved"] == 0 and snap["remaining"] >= 0
+    assert 1 < sum(counts) <= 4 and set(snap["by_country"]) <= {"MA", "US", "AT"}
+
+
+async def test_per_run_cap_and_kill_switch(monkeypatch):
+    from app.agent import hermes_budget
+
+    monkeypatch.setenv("ONBOARD_MAX_TOKENS_PER_RUN", "100000")
+    monkeypatch.setenv("ONBOARD_CALL_ESTIMATE_TOKENS", "60000")
+    get_settings.cache_clear()
+    with hermes_budget.run("MA") as r:
+        async with hermes_budget.call("learn") as h:
+            h.tokens = 70_000
+        with pytest.raises(hermes_budget.BudgetExhausted):  # 70k spent + 60k estimate > 100k cap
+            async with hermes_budget.call("learn"):
+                pytest.fail("must not start")
+        assert r.spent == 70_000 and "per-run" in (r.stopped or "")
+    monkeypatch.setenv("ONBOARD_COUNTRIES", "false")
+    get_settings.cache_clear()
+    with hermes_budget.run("MA"), pytest.raises(hermes_budget.BudgetExhausted):
+        await hermes_budget.check("scout")
+    assert (await onboard.onboard_country("MA")).get("skipped")
+
+
+async def test_only_one_onboarding_run_at_a_time_others_defer(onboarding_env):
+    from app.agent import hermes_budget
+
+    fake, asked, _ = onboarding_env
+    await fake.insert("country_onboarding", {"country": "MA", "status": "pending"})
+    async with hermes_budget.onboarding_lock() as got:
+        assert got
+        res = await onboard.onboard_country("MA")  # another run (US) holds the global lock
+    assert "deferred" in res["skipped"] and asked == []
+    row = fake.t("country_onboarding")[0]
+    assert row["status"] == "pending" and row["next_refresh_at"]
+
+
+# ------------------------------------------------------------------------------------------------ unproven stores
+def test_unproven_stores_never_take_primary_slots():
+    """Production: jumia_ma / marjane_ma (candidate), electroplanet_ma (testing, 403) filled 3 of 5 slots."""
+    provs = PROVIDERS + [prov("jumia_ma", "MA", 50), prov("electroplanet_ma", "MA", 50, setup_status="active"),
+                         prov("marjane_ma", "MA", 50), prov("amazon_ma_dummy", None, 90)]
+    rows = [mk("jumia_ma", "MA", "candidate", "none"), mk("electroplanet_ma", "MA", "testing", "server"),
+            mk("marjane_ma", "MA", "candidate", "none"), mk("ebay", "*"), mk("google_shopping", "*"),
+            mk("aliexpress", "*", "active", "both"), mk("amazon_de", "MA", "active", "server", kind="global")]
+    s = select_markets(provs, rows, "MA", "MAD", False, 5, rng=random.Random(1))
+    got = ids(s)
+    assert not {"jumia_ma", "electroplanet_ma", "marjane_ma"} & set(got)
+    assert {"ebay", "google_shopping", "aliexpress"} <= set(got)
+    assert s.explore is not None and s.explore["id"] in {"jumia_ma", "electroplanet_ma", "marjane_ma"}
+
+
+def test_active_store_without_a_working_path_is_not_primary():
+    rows = [mk("amazon_com", "US", "active", "none"), mk("bestbuy", "US", "active", "server"),
+            mk("ebay", "*"), mk("google_shopping", "*"), mk("aliexpress", "*", "active", "both")]
+    s = select_markets(PROVIDERS, rows, "US", "USD", False, 3, rng=random.Random(1))
+    assert "bestbuy" in ids(s) and ids(s)[0] != "amazon_com"
+    assert _viable_for(rows[0]) == "filler"
+
+
+def _viable_for(row):
+    return markets._viable(row, next(p for p in PROVIDERS if p["id"] == row["provider_id"]), False)
+
+
+def test_store_wait_budget_is_short_for_unproven_markets():
+    assert markets.store_wait_budget(None) == get_settings().store_wait_active_s
+    assert markets.store_wait_budget(mk("ebay", "*")) == get_settings().store_wait_active_s
+    assert markets.store_wait_budget(mk("x", "MA", "candidate", "none")) == 6.0
+    assert markets.store_wait_budget(mk("x", "MA", "degraded", "server")) == 6.0
+    assert markets.store_wait_budget(mk("x", "MA", "blocked", "device")) == get_settings().store_wait_active_s
+
+
+# ------------------------------------------------------------------------------------------------ smart probing
+def test_canned_queries_follow_the_store_category():
+    assert markets.canned_queries("US", "electronics, home") == ["smartphone", "laptop"]
+    assert markets.canned_queries("US", "fashion") == ["sneakers", "t-shirt"]
+    assert markets.canned_queries("FR", "electronics")[1] == "ordinateur portable"
+    assert len(markets.canned_queries("MA", None)) == 2
+    notes = {"notes": "onboarding MA [local]: electronics, home"}
+    assert markets.market_categories(notes).strip() == "electronics, home"
+
+
+def test_probe_failures_are_classified():
+    row = mk("x", "MA", "candidate", "none")
+    blocked = apply_result(row, "fail", error="HTTP 403", hint="blocked")
+    assert blocked["status"] == "blocked" and blocked["next_check_at"]
+    r = row
+    for i in range(3):
+        u = apply_result(r, "fail", error="ConnectError", hint="dead")
+        r = {**r, **u}
+        assert u["status"] == ("dead" if i == 2 else "candidate")  # dead only after 3 tries
+    ext = apply_result(row, "extractor", items=8, relevance_score=0.0)
+    assert ext["notes" if "notes" in ext else "last_error"] and "needs_extractor" in ext["notes"]
+    assert "status" not in ext and "consecutive_fails" not in ext  # never promoted, never penalised
+    ok = apply_result({**row, "notes": "[needs_extractor]"}, "ok", items=5, relevance_score=0.9)
+    assert "needs_extractor" not in ok["notes"] and ok["status"] == "testing"
+    assert "needs_extractor" in markets.why_not_active({**row, **ext})
+
+
+async def test_probe_queries_classifies_connect_errors_and_extractor_mismatch(monkeypatch):
+    seen = []
+
+    async def probe_server(provider, query, country, timeout_s=8.0):
+        seen.append(query)
+        if provider["id"] == "gone":
+            return markets.Probe(state="error", error="ConnectError")
+        return markets.Probe(items=[{"title": "Wooden spoon set", "url": "https://x.example/1"}], state="ok")
+
+    monkeypatch.setattr(markets, "probe_server", probe_server)
+    gone = await onboard.probe_queries({"id": "gone", "search_url_template": "https://g.example/?q={q}"}, "MA", None,
+                                       ["smartphone", "laptop"])
+    assert gone.kind == "dead" and seen == ["smartphone"]  # no point asking a second query
+    seen.clear()
+    mism = await onboard.probe_queries({"id": "m", "search_url_template": "https://m.example/?q={q}"}, "MA", None,
+                                       ["smartphone", "laptop"])
+    assert mism.kind == "extractor" and seen == ["smartphone", "laptop"] and not mism.ok

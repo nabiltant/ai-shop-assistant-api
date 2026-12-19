@@ -109,6 +109,12 @@ def no_match_text(query: str, tried: dict | None = None) -> str:
     tried = tried or {}
     listings, stores = int(tried.get("listings") or 0), int(tried.get("stores") or 0)
     looked = ""
+    unreadable = int(tried.get("unreadable") or 0)
+    if listings and unreadable >= 2 and unreadable * 2 >= listings:
+        # most listings had no readable title ("adidas"): never claim they were "not that product"
+        return (f"I couldn't read the listings properly for “{query}”: {unreadable} of {listings} had no usable "
+                "title, so I held them back instead of guessing. Please try again in a moment, or describe the "
+                "product with a few other words.")
     if listings:
         where = f" from {_plural(stores, 'trusted store')}" if stores else ""
         looked = f" I checked {_plural(listings, 'listing')}{where} and none of them was really that product."

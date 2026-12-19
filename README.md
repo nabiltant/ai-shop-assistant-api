@@ -567,7 +567,7 @@ global ACTIVE markets (plus the `.com` Amazon store) are interleaved (local firs
 stores (rows of kind `global` for the country, or the `AFFINITY` families from `regions.py`) fill at most `limit // 3`
 slots and the rest only when local + global are short; final order local -> global -> affinity -> filler; `blocked`/`dead` markets only when
 the user's phone is online and the market's `via` is `device`/`both`; `ships_to_country=false` is skipped;
-`degraded` (and `testing` markets seeded from a `partial` setup) only fill up to 3 stores. A country without local
+`degraded` markets (and `active` ones whose `via` is still `none`) only fill up to 3 stores. ONLY proven (`active`, working path) markets take primary slots: `candidate` / `testing` ones are exploration probes only, until the health machine promotes them. `markets.store_wait_budget(market)` caps how long one store may hold a search (6 s unproven, `STORE_WAIT_ACTIVE_S` proven). A country without local
 markets takes all its affinity stores from `regions.py`; with local markets one affinity store is kept. No rows / table missing / nothing usable -> the old `regions.pick_providers` list. Stores without a dedicated
 phone extractor are loaded with the `generic` extractor from the market's `search_url_template`.
 
@@ -595,7 +595,7 @@ API logs one warning and keeps using `regions.py`.
 
 **Settings**: `MARKETS_ENABLED` (true), `MARKETS_EXPLORE` (true), `ONBOARD_COUNTRIES` (true; also needs
 `HERMES_MODE=http`), `ONBOARD_MAX_STORES_PER_RUN` (12 Hermes learn/test runs per run), `ONBOARD_DAILY_TOKEN_BUDGET`
-(400000 Hermes tokens per UTC day over all setup/onboarding runs), `ONBOARD_CONCURRENCY` (2, max 2),
+(300000 GLOBAL Hermes tokens per rolling 24 h, all countries and runs; an estimate - `ONBOARD_SCOUT_ESTIMATE_TOKENS` 40000 / `ONBOARD_CALL_ESTIMATE_TOKENS` 60000 - is reserved atomically before EVERY Hermes call, real tokens are accounted after; `ONBOARD_MAX_TOKENS_PER_RUN` 150000; one onboarding run at a time; `ONBOARD_COUNTRIES=false` is a kill switch; `GET /v1/admin/markets` shows `budget` used/reserved/remaining/by_country and `why_not_active` per market), `ONBOARD_CONCURRENCY` (2, max 2),
 `ONBOARD_REFRESH_DAYS` (30), `ONBOARD_MAX_STORES_LISTED` (25), `MARKETS_TICK_BATCH` (6 re-checks per tick).
 
 **Admin** (`X-Admin-Key`): `GET /v1/admin/markets?country=MA` lists the markets that serve that country (its own +

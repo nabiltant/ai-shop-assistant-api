@@ -158,10 +158,106 @@ SYNONYM_GROUPS: dict[str, tuple[str, ...]] = {
     "trousers": ("trousers", "pants", "pantalon", "hose", "pantalones"),
     "toy": ("toy", "toys", "jouet", "jouets", "spielzeug", "juguete", "لعبة"),
     "book": ("book", "books", "livre", "livres", "buch", "bucher", "libro", "كتاب"),
+    "steamer": ("steamer", "steamers", "defroisseur", "defroisseurs", "lisseur", "lisseurs", "dampfglatter",
+                "kleiderdampfer", "dampfbugler", "vaporera", "vaporizador", "مكواة"),
+    "sandals": ("sandal", "sandals", "sandale", "sandalen", "sandalia", "sandalias", "claquettes"),
+    "boots": ("boot", "boots", "botte", "bottes", "stiefel", "bota", "botas"),
 }
+SYNONYM_GROUPS["shoes"] = (*SYNONYM_GROUPS["shoes"], "footwear", "chaussant", "laufschuh", "sportschuhe",
+                           "sportschuh", "calzado", "deportivas", "scarpe", "scarpa")
 WORD_GROUP: dict[str, str] = {w: g for g, words in SYNONYM_GROUPS.items() for w in words}
 # Category-ish words carry a bit more weight than a random adjective.
 CATEGORY_WORDS: set[str] = set(WORD_GROUP)
+
+# Modifier groups: cross-language equivalents of words that qualify a product ("running", "men", "kids") without
+# being a product category. They help a title match ("Chaussures de course Homme" for "men running shoes"), but
+# never make a query term a category noun (so they are not suggested as a broader search).
+MODIFIER_GROUPS: dict[str, tuple[str, ...]] = {
+    "running": ("running", "run", "jogging", "course", "courir", "laufen", "lauf", "laufschuhe", "correr",
+                "carrera", "corsa", "trail", "جري"),
+    "men": ("men", "mens", "man", "homme", "hommes", "herren", "herr", "hombre", "hombres", "uomo", "رجال"),
+    "women": ("women", "womens", "woman", "femme", "femmes", "damen", "dame", "mujer", "mujeres", "donna",
+              "نساء"),
+    "garment": ("garment", "garments", "clothes", "clothing", "vetement", "vetements", "kleidung", "kleider",
+                "ropa", "prenda", "prendas"),
+    "kids": ("kids", "kid", "children", "child", "enfant", "enfants", "kinder", "nino", "ninos", "junior", "jr",
+             "boys", "girls", "garcon", "fille", "bambini", "اطفال"),
+}
+MODIFIER_WORD_GROUP: dict[str, str] = {w: g for g, words in MODIFIER_GROUPS.items() for w in words}
+_ALL_GROUPS: dict[str, tuple[str, ...]] = {**SYNONYM_GROUPS, **MODIFIER_GROUPS}
+
+
+def group_of(word: str) -> str | None:
+    return WORD_GROUP.get(word) or MODIFIER_WORD_GROUP.get(word)
+
+
+# Soft words: adjectives / audience / purpose words ("comfortable", "beginners", "handheld", "powerful"). They
+# raise a score when the title has them and NEVER drop an item that lacks them.
+SOFT_WORDS: set[str] = {
+    "comfortable", "comfy", "lightweight", "beginner", "beginners", "handheld",
+    "powerful", "strong", "durable", "sturdy", "quiet", "silent", "fast", "quick", "compact", "foldable",
+    "folding", "adjustable", "ergonomic", "waterproof", "breathable", "stylish", "trendy", "casual", "modern",
+    "classic", "perfect", "ideal", "easy", "simple", "daily", "everyday", "gift", "gifts", "cadeau", "regalo",
+    "geschenk", "adults", "adult", "teen", "teens", "boys", "girls", "boy", "girl", "enfant", "enfants",
+    "kinder", "ninos", "nino", "mens", "womens", "unisex", "professional", "cheap", "affordable", "budget",
+    "efficient", "effective", "ultralight", "versatile", "lasting",
+    "confortable", "leger", "legere", "puissant", "puissante", "debutant", "debutants", "portatif",
+    "bequem", "leicht", "anfanger", "tragbar", "comodo", "comodos", "ligero", "principiantes", "potente",
+    "garment", "garments", "clothes", "clothing", "premium", "nice", "beautiful", "amazing", "awesome",
+    "popular", "trending",
+    "bestseller",
+}
+_SOFT_SUFFIX = re.compile(r"^[a-z]{4,}(?:able|ible|ful|proof)$")
+_RES_TOKEN = re.compile(r"^(?:\d{3,4}p|\d{1,2}k|\dg|\d{1,3}hz)$")  # 1080p, 4k, 5g, 120hz: soft qualifiers
+
+
+def is_soft_word(tok: str) -> bool:
+    if tok in SOFT_WORDS or _RES_TOKEN.match(tok):
+        return True
+    return bool(_SOFT_SUFFIX.match(tok)) and tok not in CATEGORY_WORDS
+
+
+# Spec values with a unit ("1200w", "256 gb", "50ml", "16 inch"): soft too. A DIFFERENT value of the same unit makes
+# the item a CLOSE match ("different wattage"), a missing one changes nothing.
+_SPEC_UNITS = r"(?:gb|tb|mb|ml|cl|l|g|kg|mah|wh|hz|ghz|mhz|w|kw|v|inch|in|cm|mm|mp|oz|lb|litres?|liters?|watts?)"
+_SPEC_RX = re.compile(rf"(?<![\w.])(\d+(?:[.,]\d+)?)\s?({_SPEC_UNITS})(?![a-z0-9])", re.IGNORECASE)
+_UNIT_CANON = {"watt": "w", "watts": "w", "litre": "l", "litres": "l", "liter": "l", "liters": "l", "inch": "in"}
+_UNIT_LABEL = {"w": "wattage", "kw": "wattage", "gb": "capacity", "tb": "capacity", "mb": "capacity",
+               "ml": "volume", "cl": "volume", "l": "volume", "g": "weight", "kg": "weight", "oz": "weight",
+               "lb": "weight", "mah": "battery capacity", "wh": "battery capacity", "hz": "refresh rate",
+               "ghz": "frequency", "mhz": "frequency", "v": "voltage", "in": "size", "cm": "size", "mm": "size",
+               "mp": "resolution"}
+
+
+def extract_specs(text: str | None) -> list[tuple[str, str]]:
+    """[("1200", "w"), ("256", "gb")] from free text: value + unit, glued or spaced."""
+    out: list[tuple[str, str]] = []
+    for m in _SPEC_RX.finditer(strip_accents((text or "").lower())):
+        unit = _UNIT_CANON.get(m.group(2).lower(), m.group(2).lower())
+        val = m.group(1).replace(",", ".")
+        val = val[:-2] if val.endswith(".0") else val
+        out.append((val, unit))
+    return out
+
+
+def strip_specs(text: str) -> str:
+    return _SPEC_RX.sub(" ", strip_accents(text.lower()))
+
+
+def is_spec_token(tok: str) -> bool:
+    return bool(re.fullmatch(rf"\d+(?:[.,]\d+)?{_SPEC_UNITS}", tok, re.IGNORECASE))
+
+
+def spec_gaps(query: str, title: str) -> list[str]:
+    """Human notes for query specs the title contradicts: ["different wattage (1500w, not 1200w)"]. A spec the
+    title doesn't mention at all is no gap."""
+    t_specs = extract_specs(title)
+    notes: list[str] = []
+    for val, unit in extract_specs(query):
+        same = [v for v, u in t_specs if u == unit]
+        if same and val not in same:
+            notes.append(f"different {_UNIT_LABEL.get(unit, 'spec')} ({same[0]}{unit}, not {val}{unit})")
+    return notes
 
 
 # --------------------------------------------------------------------------- country / region words
@@ -246,6 +342,12 @@ def clean_search_text(query: str, country: str | None = None) -> str:
     return cleaned or normalize(query) or query.strip()
 
 
+def is_short_title(title: str | None) -> bool:
+    """A suspiciously short listing title ("adidas", "PUMA", "Feethit"): the card gave the brand, not the title."""
+    t = (title or "").strip()
+    return len(t) <= 12 or len(t.split()) <= 2
+
+
 def typed_brands(query: str, brands: list[str] | None) -> list[str]:
     """The brands the user really wrote in the query. The LLM happily infers "Nvidia" for "gtx 1060 ti": such a
     brand must neither be sent to the stores nor decide relevance (an EVGA card is a GTX 1060 too)."""
@@ -268,8 +370,10 @@ def store_query(query: str, brands: list[str] | None = None, must_have: list[str
     - a search for a NAMED MODEL ("gtx 1060 ti") gets neither: an inferred "Nvidia" would only exclude the EVGA /
       MSI listings, and the model number already names the product."""
     q = clean_search_text(query, country).strip() or query.strip()
-    low = " " + normalize(q) + " "
     typed = effective_brands(query, brands)
+    if is_long_query(q):
+        q = shorten_query(q, typed)
+    low = " " + normalize(q) + " "
     refine = followup or query_mode(q, typed) != "specific"
     pool = list(brands or []) if refine else typed
     bs = [b for b in pool[:2] if (" " + normalize(b) + " ") not in low]
@@ -394,10 +498,10 @@ def query_mode(query: str, brands: list[str] | None = None) -> str:
     Everything else - categories, "best X", "X for Y", opinion questions - stays 'broad'.
     """
     content = content_tokens(query)
-    models = [t for t in content if is_model_token(t)]
+    models = [t for t in content if is_model_token(t) and not is_spec_token(t)]
     if not models:
         return "broad"
-    words = [t for t in content if not is_model_token(t) and t not in GENERIC_WORDS]
+    words = [t for t in content if not is_model_token(t) and t not in GENERIC_WORDS and not is_soft_word(t)]
     if brands:
         return "specific"
     if len(words) == 1 and words[0] not in CATEGORY_WORDS and words[0] not in COLOR_WORDS:
@@ -658,17 +762,20 @@ def wrong_category(title: str, query_words: set[str] | None = None) -> str | Non
 # --------------------------------------------------------------------------- scoring
 # A query term's weight: how much its absence from a title should hurt.
 W_MODEL, W_RARE, W_CATEGORY, W_PLAIN, W_GENERIC = 2.5, 1.5, 1.2, 1.0, 0.4
+W_BRAND_SOFT = 0.6
 
 MIN_SCORE_BROAD = 0.55
 MIN_SCORE_SPECIFIC = 0.70
 
 
 def term_weight(term: str, brands: set[str]) -> float:
+    if is_spec_token(term):
+        return W_GENERIC
     if is_model_token(term):
         return W_MODEL
     if term in brands:
         return W_RARE
-    if term in GENERIC_WORDS:
+    if term in GENERIC_WORDS or is_soft_word(term):
         return W_GENERIC
     if term in CATEGORY_WORDS:
         return W_CATEGORY
@@ -677,13 +784,90 @@ def term_weight(term: str, brands: set[str]) -> float:
     return W_PLAIN
 
 
+LONG_QUERY_TOKENS = 7  # a pasted product title: judged and searched on its distinctive core only
+STORE_QUERY_MAX = 4  # keywords a shortened store query keeps (brand + product noun + model + one qualifier)
+
+
+@dataclass
+class Distilled:
+    """The distinctive core of a long pasted-title query."""
+
+    brands: list[str]
+    heads: list[str]
+    models: list[str]
+    extras: list[str]
+    order: list[str]
+
+
+def _spec_free_tokens(query: str) -> list[str]:
+    """Content tokens of the query without spec values ("1200w", "256 gb"): those are soft, judged apart."""
+    text = strip_specs(normalize(clean_search_text(query)))
+    out = []
+    for t in tokens(text):
+        if t in STOP_WORDS or t in COLOR_WORDS or t in COUNTRY_WORDS or t in SIZE_WORDS or len(t) < 2:
+            continue
+        out.append(t)
+    return out
+
+
+def is_long_query(query: str) -> bool:
+    return len(content_tokens(query)) >= LONG_QUERY_TOKENS
+
+
+def shorten_query(query: str, brands: list[str] | None = None) -> str:
+    """A pasted product title -> the 3-4 keywords a store search works best with: brand + product noun + model id
+    (+ one more qualifying noun), in the user's order; filler adjectives, audience words and spec values go.
+    "beautural steamer for clothes handheld garment fabric wrinkle remover 1200w" -> "beautural steamer clothes"."""
+    d = distill_query(query, brands)
+    picked = list(d.order)
+    for t in d.extras:
+        if len(picked) >= STORE_QUERY_MAX - 1:
+            break
+        picked.append(t)
+    if not picked:
+        return query
+    pos = {t: i for i, t in enumerate(_spec_free_tokens(query))}
+    return " ".join(sorted(dict.fromkeys(picked), key=lambda t: pos.get(t, 99)))[:200]
+
+
+def distill_query(query: str, brands: list[str] | None = None) -> Distilled:
+    """Reduce a pasted product title to brand + head noun(s) + model ids (+ the remaining distinctive nouns):
+    "beautural steamer for clothes handheld garment fabric wrinkle remover 1200w"
+    -> brands [beautural], heads [steamer], models [], extras [clothes, garment, fabric, wrinkle, remover]."""
+    toks = list(dict.fromkeys(_spec_free_tokens(query)))
+    bwords = {w for b in (brands or []) for w in normalize(b).split()}
+    models = [t for t in toks if is_model_token(t)]
+    rest = [t for t in toks if t not in models and not is_soft_word(t) and t not in GENERIC_WORDS
+            and t not in MODIFIER_WORD_GROUP]
+    brand_toks = [t for t in rest if t in bwords]
+    heads = [t for t in rest if t in CATEGORY_WORDS and t not in brand_toks][:2]
+    if not brand_toks and rest:
+        cand = rest[0]  # a pasted title starts with its brand
+        if cand not in CATEGORY_WORDS and len(cand) >= 3 and cand.isalpha():
+            brand_toks = [cand]
+    if not heads:
+        tail = [t for t in rest if t not in brand_toks]
+        heads = tail[-1:] if tail else []
+    extras = [t for t in rest if t not in brand_toks and t not in heads]
+    order = [t for t in toks if t in brand_toks or t in heads or t in models]
+    return Distilled(brand_toks, heads, models, extras, order)
+
+
 def core_terms(query: str, brands: list[str] | None = None) -> list[tuple[str, float]]:
-    """The query's content words with their IDF-style weights, most distinctive first."""
+    """The query's content words with their IDF-style weights, most distinctive first. Spec values ("1200w") are
+    not terms (see `spec_gaps`); soft words weigh little; a long pasted title is reduced to its distinctive core
+    (a brand the user did not type as such weighs W_BRAND_SOFT: a missing one makes the item CLOSE, not wrong)."""
     bset = {normalize(b) for b in (brands or [])}
     bwords = {w for b in bset for w in b.split()}
+    if is_long_query(query):
+        d = distill_query(query, brands)
+        out = [(t, W_MODEL) for t in d.models]
+        out += [(t, W_CATEGORY) for t in d.heads]
+        out += [(t, W_RARE if t in bwords else W_BRAND_SOFT) for t in d.brands]
+        return sorted(dict(out).items(), key=lambda x: -x[1])
     seen: set[str] = set()
-    out: list[tuple[str, float]] = []
-    for t in content_tokens(query):
+    out = []
+    for t in _spec_free_tokens(query):
         if t in seen:
             continue
         seen.add(t)
@@ -692,15 +876,16 @@ def core_terms(query: str, brands: list[str] | None = None) -> list[tuple[str, f
 
 
 def _group_hit(term: str, title_tokens: list[str], title_groups: set[str]) -> bool:
-    group = WORD_GROUP.get(term)
+    group = group_of(term)
     if group and group in title_groups:
         return True
     if not group:
         return False
-    for word in SYNONYM_GROUPS[group]:  # compounds: "arganol" contains "argan" / ends with "ol"
+    for word in _ALL_GROUPS[group]:  # compounds: "arganol" contains "argan" / ends with "ol"
         if len(word) >= 4 and any(word in tok for tok in title_tokens):
             return True
-        if len(word) <= 3 and any(len(tok) >= 6 and tok.endswith(word) for tok in title_tokens):
+        if len(word) <= 3 and group in SYNONYM_GROUPS and any(len(tok) >= 6 and tok.endswith(word)
+                                                               for tok in title_tokens):
             return True
     return False
 
@@ -793,7 +978,7 @@ def judge(title: str, query: str, *, mode: str | None = None, brands: list[str] 
     qwords = set(content_tokens(query)) | {normalize(m) for m in (must_have or [])}
     terms = core_terms(query, brands)
     title_toks = tokens(title)
-    title_groups = {WORD_GROUP[t] for t in title_toks if t in WORD_GROUP}
+    title_groups = {g for g in (group_of(t) for t in title_toks) if g}
 
     media = media_kind(title, urls, qwords)
     if media:
@@ -820,6 +1005,12 @@ def judge(title: str, query: str, *, mode: str | None = None, brands: list[str] 
     matched = [t for t, _ in terms if term_in_title(t, title_toks, title_groups)
                or any(t == sfx and has_variant(title_toks, n, sfx) for n, sfx in wanted_variants)]
     missing = [t for t, _ in terms if t not in matched]
+    gaps = spec_gaps(query, title)  # "different wattage (1500w, not 1200w)": close, never dropped
+    q_groups = {g for g in (group_of(t) for t in tokens(query)) if g}
+    for want, other in (("men", "women"), ("women", "men")):
+        if want in q_groups and other not in q_groups and other in title_groups and want not in title_groups:
+            gaps.append(f"made for {other}")
+    soft_brand_missing = [t for t, w in terms if w == W_BRAND_SOFT and t not in matched]
     total = sum(w for _, w in terms)
     score = sum(w for t, w in terms if t in matched) / total if total else 1.0
 
@@ -846,13 +1037,18 @@ def judge(title: str, query: str, *, mode: str | None = None, brands: list[str] 
         # exact vs close: the query's variant ("1060 TI") must be in the title as such, else the product is a
         # neighbour of the one asked for ("GTX 1060 6GB"); a weaker overall match is close too
         variant_gap = [f"{n} {sfx}" for n, sfx in wanted_variants if not has_variant(title_toks, n, sfx)]
-        if variant_gap or score < MIN_SCORE_SPECIFIC:
+        if variant_gap or gaps or soft_brand_missing or score < MIN_SCORE_SPECIFIC:
             tier = TIER_CLOSE
             if score < MIN_SCORE_BROAD:
                 return RelevanceVerdict(score, f"too far from the query (missing {', '.join(missing)})", mode,
                                         missing=missing, matched=matched)
-            why = f"close: no {', '.join(variant_gap)}" if variant_gap else f"close: missing {', '.join(missing)}"
+            why = (f"close: no {', '.join(variant_gap)}" if variant_gap else
+                   f"close: {gaps[0]}" if gaps else f"close: missing {', '.join(missing)}")
             return RelevanceVerdict(round(score, 3), why, mode, missing=missing, matched=matched, tier=tier)
+
+    if gaps or soft_brand_missing:  # not a named model: a neighbour of what was asked is still shown, as CLOSE
+        why = f"close: {gaps[0]}" if gaps else f"close: other brand than {', '.join(soft_brand_missing)}"
+        return RelevanceVerdict(round(score, 3), why, mode, missing=missing, matched=matched, tier=TIER_CLOSE)
 
     reason = "matches every query term" if not missing else f"matches {', '.join(matched) or 'nothing'}"
     return RelevanceVerdict(round(score, 3), reason, mode, missing=missing, matched=matched, tier=tier)

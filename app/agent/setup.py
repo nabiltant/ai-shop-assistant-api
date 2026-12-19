@@ -19,8 +19,8 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from app.agent import hermes_budget, prompts
 from app.agent import hermes_client as hc
-from app.agent import prompts
 from app.config import get_settings
 from app.core import provider_docs
 from app.core.executors.api_anything import arg_value, normalize
@@ -75,9 +75,13 @@ async def _log_end(run_id: str | None, status: str, *, output: Any = None, error
 
 
 async def _ask(prompt: str, *, timeout: float, session: str = SESSION_KEY,
-               on_text: Emit | None = None) -> tuple[Any, int, str]:
+               on_text: Emit | None = None, kind: str = "learn") -> tuple[Any, int, str]:
+    """One Hermes turn. Inside `hermes_budget.run(...)` (country onboarding / repair) the call is metered: an
+    estimate is reserved first (BudgetExhausted when it does not fit), the real tokens are accounted after."""
     messages = [{"role": "system", "content": prompts.SETUP_SYSTEM}, {"role": "user", "content": prompt}]
-    text, tokens = await hc.chat(messages, timeout=timeout, session_key=session, on_text=on_text)
+    async with hermes_budget.call(kind) as held:
+        text, tokens = await hc.chat(messages, timeout=timeout, session_key=session, on_text=on_text)
+        held.tokens = tokens
     try:
         return hc.parse_json(text), tokens, text
     except Exception as e:
@@ -263,6 +267,10 @@ async def learn(provider: dict, inst: dict, on_text: Emit | None = None) -> dict
                                      timeout=s.setup_timeout_s, on_text=on_text)
         if not isinstance(data, dict):
             raise SetupError("learn result is not a JSON object")
+    except hermes_budget.BudgetExhausted:
+        await _log_end(run_id, "failed", error="token budget", t0=t0)
+        await _set_provider(provider["id"], setup_status="pending")
+        raise
     except Exception as e:
         await _log_end(run_id, "failed", error=str(e), t0=t0)
         await _set_provider(provider["id"], setup_status="failed", setup_error=str(e)[:1000])
@@ -365,10 +373,14 @@ async def test(provider: dict, inst: dict, query: str | None = None, on_text: Em
             result, tokens, _ = await _ask(
                 prompts.test_prompt(provider, inst, site, as_prompt_op(discover), as_prompt_op(product), query,
                                     notes=await provider_docs.hermes_notes([provider["id"]])),
-                timeout=600, on_text=on_text)
+                timeout=600, on_text=on_text, kind="test")
         status, sample, error = judge(result if isinstance(result, dict) else {}, provider.get("domain"))
         if isinstance(result, dict):
             sample["ms"] = {k: (result.get(k) or {}).get("ms") for k in ("discover", "product")}
+    except hermes_budget.BudgetExhausted:
+        await _log_end(run_id, "failed", error="token budget", t0=t0)
+        await _set_provider(provider["id"], setup_status="pending")
+        raise
     except Exception as e:
         await _log_end(run_id, "failed", error=str(e), t0=t0)
         await _set_provider(provider["id"], setup_status="failed", setup_error=str(e)[:1000])
@@ -482,9 +494,17 @@ async def scout(countries: list[str], *, max_sites: int = 15, add: bool = True, 
 # --------------------------------------------------------------------------- orchestration
 async def setup_provider(provider: dict, inst: dict, *, query: str | None = None, emit: Emit = print) -> str:
     pid = provider["id"]
+    try:
+        await hermes_budget.check("learn")  # metered runs: don't even start when the budget can't pay for it
+    except hermes_budget.BudgetExhausted as e:
+        emit(f"[{pid}] DEFERRED: {e}")
+        return "deferred"
     emit(f"[{pid}] learning operations…")
     try:
         learned = await learn(provider, inst)
+    except hermes_budget.BudgetExhausted as e:
+        emit(f"[{pid}] DEFERRED: {e}")
+        return "deferred"
     except Exception as e:
         emit(f"[{pid}] FAILED while learning: {e}")
         return "failed"
@@ -497,6 +517,9 @@ async def setup_provider(provider: dict, inst: dict, *, query: str | None = None
     emit(f"[{pid}] learned {len(learned['_rows'])} operations; testing…")
     try:
         verdict = await test(provider, inst, query)
+    except hermes_budget.BudgetExhausted as e:
+        emit(f"[{pid}] DEFERRED: {e}")
+        return "deferred"
     except Exception as e:
         emit(f"[{pid}] FAILED while testing: {e}")
         return "failed"
