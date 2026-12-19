@@ -5,17 +5,18 @@ Contract with the app: `docs/smart-browsing.md` in the Expo repo; DB: `device_fe
 
   - `device_available(profile)`: feature on for the user and a heartbeat within `device_fetch_online_s`.
   - `build_job(provider, profile, kind, query=/url=)`: the page localized for the user (marketplace domain,
-    language, currency) + locale cookies + request headers (`Accept-Language`) + the extractor id inside
+    language, canonical store currency - never the user's) + locale cookies + request headers (`Accept-Language`)
+    + the extractor id inside
     `app/device/extractor.js`. None when the store has no device support or isn't meant for the user's country
     (Walmart / Best Buy: US only, ...).
   - `plan_search(...)`: which stores a search uses when the phone is online (server-blocked stores become usable)
     and one job per store page (stores that resolve to the same marketplace page are loaded once).
   - `validate_result(job, body)`: everything the phone posts is checked (host of the store family, https images,
     sane prices, <= 60 items, html fallback parsed server-side) before it touches the shared catalog.
-    Currency is never guessed: an item keeps a price only when the page itself said which currency it is
-    (`currency_source` page / meta / symbol); otherwise the price is dropped and `currency_source` is `unknown`.
-    `page_currency` is what the store really served - a store that ignores the requested currency is reported
-    (`/v1/device/test` shows "requested MAD, got EUR"), never overridden.
+    Currency chain for a price the page did not label: page-level currency -> host-native currency of the store
+    site (`currency_source` host) -> the canonical currency the job REQUESTED (`requested`; deterministic per
+    store, never the user's). Only when all fail the listing is kept with `price: null`.
+    `page_currency` is what the store really served and only ever comes from page signals.
   - `retry_values(job, values, ttl_s)`: a job the app could not finish (`interrupted`: backgrounded mid-load) or
     that timed out goes back to `queued` with a fresh `expires_at` (up to `device_fetch_max_attempts` claims),
     instead of failing right away; after that the search falls back to the server executors.
@@ -67,6 +68,7 @@ from app.core.regions import (
     ebay_host,
     pick_providers,
     shopping_region,
+    store_currency,
 )
 from app.core.schemas import clean_images, parse_count, parse_currency, parse_price, parse_rating
 from app.db import repo
@@ -238,6 +240,65 @@ STEAM_CURRENCY = {"US": "USD", "GB": "GBP", "CA": "CAD", "AU": "AUD", "IN": "INR
                   "AE": "AED", "SA": "SAR", "BR": "BRL", "MX": "MXN", "CH": "CHF", "NO": "NOK", "KR": "KRW"}
 
 
+# Canonical (deterministic) currency per store: what a job ASKS the store for and what its prices are read as when
+# the page says nothing. NEVER the user's currency (MAD / DZD / ... are exotic for these stores and come back as
+# unreadable text); the user's currency is applied afterwards by fx, for display, ranking and budgets.
+AMAZON_NATIVE = {"amazon.com": "USD", "amazon.co.uk": "GBP", "amazon.de": "EUR", "amazon.fr": "EUR",
+                 "amazon.it": "EUR", "amazon.es": "EUR", "amazon.nl": "EUR", "amazon.com.be": "EUR",
+                 "amazon.ca": "CAD", "amazon.in": "INR", "amazon.ae": "AED", "amazon.sa": "SAR",
+                 "amazon.eg": "EGP", "amazon.com.tr": "TRY", "amazon.co.jp": "JPY", "amazon.com.au": "AUD",
+                 "amazon.com.mx": "MXN", "amazon.com.br": "BRL", "amazon.sg": "SGD", "amazon.pl": "PLN",
+                 "amazon.se": "SEK"}
+ALI_CURRENCY = "USD"  # AliExpress honours `c_tp`; USD is readable everywhere and in the static fx table
+# families whose job currency is a real request / certain native currency, so it is a safe fallback for a price
+# the page did not label (Google Shopping and the generic extractor only EXPECT one: no guessing for them)
+REQUESTED_FALLBACK = {"amazon", "aliexpress", "ebay", "walmart", "bestbuy", "mediamarkt", "otto", "nike", "steam",
+                      "craigslist"}
+
+
+def _bare(host: str | None) -> str:
+    return (host or "").lower().strip(".").removeprefix("www.")
+
+
+def host_currency(host: str | None) -> str | None:
+    """The one currency a single-currency store site prices in (amazon.fr -> EUR, ebay.co.uk -> GBP ...);
+    None for hosts that serve several currencies (aliexpress, google, generic stores)."""
+    h = _bare(host)
+    fam = family_of_host(h)
+    if fam == "amazon":
+        for k, cur in AMAZON_NATIVE.items():
+            if h == k or h.endswith("." + k):
+                return cur
+    if fam == "ebay":
+        for k, (_, cur) in EBAY_LOCALE.items():
+            if h == k or h.endswith("." + k):
+                return cur
+    if fam in ("walmart", "bestbuy"):
+        return "USD"
+    if fam in ("mediamarkt", "otto"):
+        return "EUR"
+    return None
+
+
+def canonical_currency(fam: str, host: str | None, provider: dict | None, country: str | None) -> str:
+    """The currency a job for this store asks for / expects (see the table above). Never the user's."""
+    if fam == "aliexpress":
+        return ALI_CURRENCY
+    if fam in ("amazon", "ebay", "walmart", "bestbuy", "mediamarkt", "otto"):
+        return host_currency(host) or "USD"
+    if fam == "nike":
+        return NIKE_PATH.get(cc(country), ("", "en", "USD"))[2]
+    if fam == "steam":
+        c = cc(country) or "US"
+        return STEAM_CURRENCY.get(c) or ("EUR" if c in EUROZONE else "USD")
+    if fam == "craigslist":
+        return "CAD" if cc(country) == "CA" else "USD"
+    if fam == "google":
+        c = cc(country) or "US"
+        return "EUR" if c in GOOGLE_FOREIGN_CURRENCY else (country_currency(country) or "USD")
+    return store_currency(provider) or country_currency(country) or "USD"
+
+
 # AliExpress site codes per country (the `site` part of aep_usuc_f). Countries without their own AliExpress site
 # (Morocco, Algeria, Tunisia, ...) use the global site with `region=<CC>` + `b_locale` + `c_tp` - claiming
 # `site=fra` for a Moroccan shopper is what makes AliExpress serve French prices instead of local ones.
@@ -360,21 +421,21 @@ def _build_job(provider: dict, profile: dict, kind: str = "search", *, query: st
         return None
     country = user_country(profile)
     lang = user_language(profile)
-    cur = str(profile.get("currency") or country_currency(country) or "USD").upper()
     kind = "test" if kind == "test" else "search"
     ext = SEARCH_EXTRACTOR[fam]
 
     if fam == "amazon":
         host = amazon_host(country, provider.get("country"), lang)
         tag = _amazon_lang(host, lang)
+        cur = canonical_currency(fam, host, provider, country)
         return _job(provider, kind, f"https://www.{host}/s?k={quote_plus(q)}&language={tag}", host, ext, country,
                     cur, tag[:2], _amazon_cookies(host, tag, cur, country))
     if fam == "aliexpress":
         tag = ALI_LOCALE.get(lang, "en_US")
         slug = re.sub(r"[^\w]+", "-", q.lower(), flags=re.UNICODE).strip("-") or "search"
         return _job(provider, kind, f"https://www.aliexpress.com/w/wholesale-{quote(slug)}.html?SearchText="
-                    f"{quote_plus(q)}", "aliexpress.com", ext, country, cur, tag[:2],
-                    _ali_cookies(tag, lang, cur, country))
+                    f"{quote_plus(q)}", "aliexpress.com", ext, country, ALI_CURRENCY, tag[:2],
+                    _ali_cookies(tag, lang, ALI_CURRENCY, country))
     if fam == "ebay":
         host = ebay_host(country, provider.get("country"), lang)
         site_lang, site_cur = EBAY_LOCALE.get(host, ("en", "USD"))
@@ -384,7 +445,7 @@ def _build_job(provider: dict, profile: dict, kind: str = "search", *, query: st
         c = cc(country) or "US"
         # gl + hl + cr: country of the results, interface language, country restriction. Google still prices in
         # EUR / USD for the countries in GOOGLE_FOREIGN_CURRENCY (the page currency is reported as it is).
-        exp_cur = "EUR" if c in GOOGLE_FOREIGN_CURRENCY else (country_currency(country) or cur)
+        exp_cur = canonical_currency(fam, None, provider, country)
         return _job(provider, kind, f"https://www.google.com/search?tbm=shop&q={quote_plus(q)}&hl={lang}"
                     f"&gl={c.lower()}&cr=country{c}", "google.com", ext, country, exp_cur, lang)
     if fam == "walmart":
@@ -416,7 +477,7 @@ def _build_job(provider: dict, profile: dict, kind: str = "search", *, query: st
                     "nike.com", ext, country, ncur, nlang)
     if fam == "steam":
         c = country or "US"
-        scur = STEAM_CURRENCY.get(c) or ("EUR" if c in EUROZONE else "USD")
+        scur = canonical_currency(fam, None, provider, c)
         return _job(provider, kind, f"https://store.steampowered.com/search/?term={quote_plus(q)}&cc={c.lower()}"
                     f"&l={STEAM_LANG.get(lang, 'english')}", "store.steampowered.com", ext, c, scur, lang)
     if fam == "generic":
@@ -426,7 +487,7 @@ def _build_job(provider: dict, profile: dict, kind: str = "search", *, query: st
         host = (urlparse(url).hostname or "").lower().removeprefix("www.") if url else ""
         if not url or not host:
             return None
-        return _job(provider, kind, url, host, ext, country, cur, lang)
+        return _job(provider, kind, url, host, ext, country, canonical_currency(fam, host, provider, country), lang)
     if fam == "craigslist":
         if country not in ("US", "CA"):
             return None
@@ -452,7 +513,6 @@ def _product_job(fam: str, provider: dict, profile: dict, url: str | None) -> di
         return None
     country = user_country(profile)
     lang = user_language(profile)
-    cur = str(profile.get("currency") or country_currency(country) or "USD").upper()
     ext = f"{fam}_product"
     if fam == "amazon":
         m = _ASIN.search(u.path)
@@ -462,6 +522,7 @@ def _product_job(fam: str, provider: dict, profile: dict, url: str | None) -> di
         if host not in amazon_hosts(country, lang):  # the offer's own site when the search loaded it for this user
             host = amazon_host(country, provider.get("country"), lang)
         tag = _amazon_lang(host, lang)
+        cur = canonical_currency(fam, host, provider, country)
         return _job(provider, "product", f"https://www.{host}/dp/{m.group(1).upper()}?language={tag}", host, ext,
                     country, cur, tag[:2], _amazon_cookies(host, tag, cur, country))
     if fam == "aliexpress":
@@ -470,12 +531,14 @@ def _product_job(fam: str, provider: dict, profile: dict, url: str | None) -> di
             return None
         tag = ALI_LOCALE.get(lang, "en_US")
         return _job(provider, "product", f"https://www.aliexpress.com/item/{m.group(1)}.html", "aliexpress.com",
-                    ext, country, cur, tag[:2], _ali_cookies(tag, lang, cur, country))
+                    ext, country, ALI_CURRENCY, tag[:2], _ali_cookies(tag, lang, ALI_CURRENCY, country))
     host = u.hostname.lower().removeprefix("www.")
     if fam == "ebay":
-        lang_, cur_ = EBAY_LOCALE.get(host, (lang, cur))
-        return _job(provider, "product", u.geturl(), host, ext, country, cur_, lang_)
-    return _job(provider, "product", u.geturl(), host, ext, country, country_currency(country) or cur, lang)
+        lang_ = EBAY_LOCALE.get(host, (lang, "USD"))[0]
+        return _job(provider, "product", u.geturl(), host, ext, country,
+                    canonical_currency(fam, host, provider, country), lang_)
+    return _job(provider, "product", u.geturl(), host, ext, country,
+                canonical_currency(fam, host, provider, country), lang)
 
 
 # ----------------------------------------------------------------------------------------------- planning
@@ -743,12 +806,16 @@ def _str(v: Any, n: int) -> str | None:
     return s[:n] if s else None
 
 
-CURRENCY_SOURCES = ("page", "meta", "symbol", "unknown")
+CURRENCY_SOURCES = ("page", "meta", "symbol", "unknown")  # what the PHONE may report
+PAGE_SOURCES = ("page", "meta", "symbol")  # real page signals
+# + what the API fills in when the page said nothing (see `finish_currency`); 'host' / 'requested' are stored as
+# 'unknown' in offers.currency_source until the DB check constraint allows them (matching.upsert_item)
+FALLBACK_SOURCES = ("host", "requested")
 
 
 def _currency_of(raw: dict, page_currency: str | None, page_source: str | None) -> tuple[str | None, str]:
-    """(currency, currency_source) for one item. NEVER the user's / requested currency: only what the page said.
-    No page signal at all -> (None, 'unknown') and the caller drops the price."""
+    """(currency, currency_source) for one item from what the page said. No page signal at all ->
+    (None, 'unknown'); `finish_currency` then applies the host / requested fallback chain."""
     src = str(raw.get("currency_source") or "").strip().lower()
     cur = parse_currency(raw.get("currency"))
     if cur and re.fullmatch(r"[A-Z]{3}", cur):
@@ -785,9 +852,40 @@ def _ships(raw: dict) -> bool | None:
     return v if isinstance(v, bool) else None
 
 
+def finish_currency(it: dict, *, page_currency: str | None = None, page_source: str | None = None,
+                    host_cur: str | None = None, requested: str | None = None) -> dict:
+    """Currency fallback chain for an item whose price has no readable currency (in place, returns `it`):
+    1. the page-level currency the page itself reported (`page_currency`, source page / meta / symbol),
+    2. the HOST-native currency of a single-currency store site (amazon.fr -> EUR; source 'host'),
+    3. the canonical currency REQUESTED in the job (source 'requested'; only for store families whose job asks
+       for a deterministic currency, never the user's one),
+    else the listing is kept and its price is dropped (`price: null`): a price in an unknown currency is worse
+    than none."""
+    if it.get("currency") or it.get("price") is None:
+        return it
+    cur = src = None
+    if page_currency and re.fullmatch(r"[A-Z]{3}", page_currency):
+        cur, src = page_currency, (page_source if page_source in PAGE_SOURCES else "page")
+    elif host_cur:
+        cur, src = host_cur, "host"
+    elif requested and re.fullmatch(r"[A-Z]{3}", requested):
+        cur, src = requested, "requested"
+    if cur and _sane_price(it["price"], cur):
+        it["currency"], it["currency_source"] = cur, src
+        if it.get("original_price") is not None and not _sane_price(it["original_price"], cur):
+            it["original_price"] = None
+    else:
+        log.info("device item without any usable currency: price dropped (%s)", str(it.get("url"))[:120])
+        it["price"] = it["original_price"] = None
+    return it
+
+
 def clean_item(raw: Any, *, base: str, allowed_host: str, page_currency: str | None,
-               page_currency_source: str | None = None) -> dict | None:
-    """One item from the phone -> a DiscoverItem-compatible dict, or None when it must be dropped."""
+               page_currency_source: str | None = None, finalize: bool = True,
+               requested_currency: str | None = None) -> dict | None:
+    """One item from the phone -> a DiscoverItem-compatible dict, or None when it must be dropped.
+    `finalize` applies the currency fallback chain (`finish_currency`); validate_result passes False and applies it
+    after reading the page-level currency from all the items."""
     if not isinstance(raw, dict):
         return None
     title = _str(raw.get("title"), 300)
@@ -807,11 +905,6 @@ def clean_item(raw: Any, *, base: str, allowed_host: str, page_currency: str | N
     original = _num(raw.get("original_price"))
     if original is not None and (not _sane_price(original, currency) or price is None or original <= price):
         original = None
-    if price is not None and currency is None:
-        # an amount without a currency is worse than no amount: it would be compared / shown as the user's own
-        # currency. Keep the listing (title, photos, link) and let the server / a product job price it.
-        log.info("device item without a page currency: price dropped (%s)", url[:120])
-        price = original = None
     images = _https_images(raw.get("image"), raw.get("images"))
     rating = parse_rating(raw.get("rating"))
     count = parse_count(raw.get("review_count"))
@@ -823,7 +916,7 @@ def clean_item(raw: Any, *, base: str, allowed_host: str, page_currency: str | N
             if ks and vs:
                 specs[ks] = vs
     gtin = _str(raw.get("gtin"), 20)
-    return {
+    out = {
         "title": title, "url": url, "price": price, "currency": currency,
         "currency_source": currency_source, "original_price": original,
         "image": images[0] if images else None, "images": images, "rating": rating,
@@ -834,6 +927,12 @@ def clean_item(raw: Any, *, base: str, allowed_host: str, page_currency: str | N
         "model": _str(raw.get("model"), 120), "gtin": gtin if gtin and re.fullmatch(r"\d{8,14}", gtin) else None,
         "specs": specs, "description": _str(raw.get("description"), 2000),
     }
+    if finalize:
+        fam = family_of_host(allowed_host)
+        finish_currency(out, page_currency=page_currency, page_source=page_currency_source,
+                        host_cur=host_currency(_host(url)) or host_currency(allowed_host),
+                        requested=requested_currency if fam in REQUESTED_FALLBACK else None)
+    return out
 
 
 def validate_result(job: dict, body: dict, *, max_items: int = 60) -> tuple[dict, list[dict]]:
@@ -858,22 +957,26 @@ def validate_result(job: dict, body: dict, *, max_items: int = 60) -> tuple[dict
     if ok and not blocked:
         for raw in raw_items[: max_items * 2]:
             it = clean_item(raw, base=base, allowed_host=job["allowed_host"], page_currency=page_currency,
-                            page_currency_source=page_source or None)
+                            page_currency_source=page_source or None, finalize=False)
             if it and it["url"] not in seen:
                 seen.add(it["url"])
                 items.append(it)
             if len(items) >= max_items:
                 break
-    if not page_currency and items:  # majority of the item currencies (search AND product jobs)
-        curs = [i["currency"] for i in items if i["currency"]]
+    if not page_currency and items:  # majority of the REAL page readings (search AND product jobs)
+        curs = [i["currency"] for i in items if i["currency"] and i["currency_source"] in PAGE_SOURCES]
         if curs:
             page_currency = max(set(curs), key=curs.count)
             ranked = {"page": 3, "meta": 2, "symbol": 1}
             srcs = [i["currency_source"] for i in items if i["currency"] == page_currency]
             page_source = max(srcs, key=lambda s: ranked.get(s, 0)) if srcs else "unknown"
-            for it in items:  # items the page priced in a currency nobody could read keep price=None
-                if not it["currency"]:
-                    it["currency"], it["currency_source"] = page_currency, page_source
+    # items the page priced without a readable currency: page currency -> host-native -> canonical requested
+    fam = family_of_host(job["allowed_host"])
+    requested = parse_currency(job.get("currency")) if fam in REQUESTED_FALLBACK else None
+    for it in items:
+        finish_currency(it, page_currency=page_currency, page_source=page_source or None,
+                        host_cur=host_currency(_host(it["url"])) or host_currency(job["allowed_host"]),
+                        requested=requested)
 
     def _int(v: Any, hi: int) -> int | None:
         return max(0, min(int(v), hi)) if isinstance(v, int | float) and not isinstance(v, bool) else None

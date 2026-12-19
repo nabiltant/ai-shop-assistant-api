@@ -89,7 +89,7 @@ async def upsert_item(item: DiscoverItem, provider: dict, currency: str,
             "last_checked_at": _now(),
         }
         if item.currency_source:
-            values["currency_source"] = item.currency_source
+            values["currency_source"] = db_currency_source(item.currency_source)
         if country and item.ships_to_user is not None and "ships_to" not in _missing_cols:
             ships = await merged_ships(product["id"], provider["id"], item.url, country, item.ships_to_user,
                                        item.shipping_text)
@@ -100,11 +100,20 @@ async def upsert_item(item: DiscoverItem, provider: dict, currency: str,
     return product, offer
 
 
+# offers.currency_source has a DB check constraint (page | meta | symbol | unknown). A currency the API filled in
+# itself (host-native / canonical requested, see device_fetch.finish_currency) is stored as 'unknown': the page did
+# not say it. Recommended migration: allow 'host' and 'requested' too, then drop this mapping.
+DB_CURRENCY_SOURCES = ("page", "meta", "symbol", "unknown")
+
+
+def db_currency_source(src: str | None) -> str | None:
+    return src if src in DB_CURRENCY_SOURCES or src is None else "unknown"
+
+
 def offer_currency(item: DiscoverItem, provider: dict, currency: str) -> str | None:
     """The currency an offer's price is really in. The item's own currency wins; a single-currency store
-    (`providers.country`) is a safe fallback. Otherwise NOTHING is assumed: a price whose currency nobody could
-    read is not stored as the user's currency (smart browsing already dropped such prices, see
-    device_fetch.clean_item), so the offer keeps no currency at all when it also has no price."""
+    (`providers.country`) is a safe fallback. Smart browsing items always carry one when they have a price (page
+    -> host -> canonical requested, device_fetch.finish_currency); a price-less listing keeps no currency."""
     if item.currency:
         return item.currency
     fixed = store_currency(provider)
@@ -194,7 +203,7 @@ async def apply_enrichment(task_type: str, data: dict, *, product_id: str | None
         if data.get("currency"):
             values["currency"] = data["currency"]
             if data.get("currency_source"):
-                values["currency_source"] = data["currency_source"]
+                values["currency_source"] = db_currency_source(data["currency_source"])
         values["last_checked_at"] = _now()
         await _update_offer(values, offer_id)
     elif task_type == "images" and product_id and data.get("images"):

@@ -165,9 +165,9 @@ async def test(body: TestRequest | None = None, user: CurrentUser = Depends(curr
     """One `test` job per store (the stores the user's searches would use, or `provider_ids`); the app's test
     screen watches the rows (status, duration, items, page language / currency vs expected).
 
-    The response also carries, per store, what the job ASKED the store for (`requested_currency` /
-    `requested_language`) and whether that store is known to ignore it (`currency_honoured: false` for Google
-    Shopping in countries it prices in EUR), so the app can show "requested MAD, got EUR" without guessing."""
+    The response also carries, per store, what the job ASKED the store for (`requested_currency` = the store's
+    canonical currency, never the user's; `requested_language`) and the user's own `user_currency` for info,
+    so the app can compare the page currency with what was requested."""
     body = body or TestRequest()
     profile = await repo.get_profile(user.id)
     providers = await repo.providers()
@@ -189,9 +189,10 @@ async def test(body: TestRequest | None = None, user: CurrentUser = Depends(curr
         "extractor": r.get("extractor"),
         # what this job asks the store for (the job row's own values) ...
         "requested_currency": r.get("currency"), "requested_language": r.get("language"),
-        # ... and what the user actually wants to see (differs when the store can't serve it)
+        # ... and what the user wants to see: the job never asks a store for it (canonical store currency instead),
+        # fx converts for display, so there is nothing to "honour" (kept for older app builds: always null)
         "user_currency": wanted_cur or None, "user_language": wanted_lang,
-        "currency_honoured": (r.get("currency") or "").upper() == wanted_cur if wanted_cur else None,
+        "currency_honoured": None,
     } for r in rows]
     return {"job_ids": [r["id"] for r in rows], "jobs": report}
 

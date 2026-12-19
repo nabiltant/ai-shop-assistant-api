@@ -225,7 +225,7 @@ def test_test_endpoint_creates_jobs_per_store(client, fake):
     assert {"mediamarkt_de", "otto_de", "ebay", "aliexpress", "google_shopping"} <= set(by)
     amazon = [j for j in jobs if "amazon" in j["allowed_host"]]
     assert len(amazon) == 1 and amazon[0]["url"].startswith("https://www.amazon.de/s?k=wireless")
-    assert by["aliexpress"]["currency"] == "EUR" and by["aliexpress"]["language"] == "de"
+    assert by["aliexpress"]["currency"] == "USD" and by["aliexpress"]["language"] == "de"
     r = client.post("/v1/device/test", json={"provider_ids": ["ebay"], "query": "lego"}, headers=_auth())
     assert len(r.json()["job_ids"]) == 1 and "lego" in fake.t("device_fetch_jobs")[-1]["url"]
 
@@ -266,14 +266,14 @@ def test_build_job_morocco():
     amz = df.build_job(BY_ID["amazon_de"], p, query="écouteurs sans fil")
     assert amz["url"] == "https://www.amazon.fr/s?k=%C3%A9couteurs+sans+fil&language=fr_FR"
     assert amz["allowed_host"] == "amazon.fr" and amz["extractor"] == "amazon_search"
-    assert {"name": "i18n-prefs", "value": "MAD", "domain": ".amazon.fr", "path": "/"} in amz["cookies"]
+    assert {"name": "i18n-prefs", "value": "EUR", "domain": ".amazon.fr", "path": "/"} in amz["cookies"]
     assert {"name": "lc-acbfr", "value": "fr_FR", "domain": ".amazon.fr", "path": "/"} in amz["cookies"]
-    assert amz["currency"] == "MAD" and amz["language"] == "fr" and amz["country"] == "MA"
+    assert amz["currency"] == "EUR" and amz["language"] == "fr" and amz["country"] == "MA"
     ali = df.build_job(BY_ID["aliexpress"], p, query="wireless earbuds")
     assert ali["url"] == "https://www.aliexpress.com/w/wholesale-wireless-earbuds.html?SearchText=wireless+earbuds"
     # Morocco has no AliExpress site of its own: the global site with region=MA (not site=fra, which would make
     # AliExpress price the page like a French shopper's)
-    assert ali["cookies"][0] == {"name": "aep_usuc_f", "value": "site=glo&c_tp=MAD&region=MA&b_locale=fr_FR",
+    assert ali["cookies"][0] == {"name": "aep_usuc_f", "value": "site=glo&c_tp=USD&region=MA&b_locale=fr_FR",
                                  "domain": ".aliexpress.com", "path": "/"}
     assert ali["cookies"][1]["name"] == "intl_locale" and ali["cookies"][1]["value"] == "fr_FR"
     assert {"name": "sp-cdn", "value": '"L5Z9:MA"', "domain": ".amazon.fr", "path": "/"} in amz["cookies"]
@@ -284,7 +284,7 @@ def test_build_job_morocco():
     ebay_fr = df.build_job({"id": "ebay_fr", "domain": "ebay.fr", "country": "FR"}, p, query="earbuds")
     assert ebay_fr["url"] == "https://www.ebay.fr/sch/i.html?_nkw=earbuds" and ebay_fr["currency"] == "EUR"
     amz_global = df.build_job(BY_ID["amazon_com"], p, query="earbuds")
-    assert amz_global["url"] == "https://www.amazon.com/s?k=earbuds&language=en_US" and amz_global["currency"] == "MAD"
+    assert amz_global["url"] == "https://www.amazon.com/s?k=earbuds&language=en_US" and amz_global["currency"] == "USD"
     assert {"name": "sp-cdn", "value": '"L5Z9:MA"', "domain": ".amazon.com", "path": "/"} in amz_global["cookies"]
     g = df.build_job(BY_ID["google_shopping"], p, query="earbuds")
     # Google Shopping prices Morocco in EUR whatever we ask: the job says so instead of promising MAD
@@ -297,7 +297,7 @@ def test_build_job_morocco():
 def test_build_job_france_germany_us():
     fr = _profile("FR", "EUR")
     assert df.build_job(BY_ID["amazon_com"], fr, query="tv")["url"] == "https://www.amazon.fr/s?k=tv&language=fr_FR"
-    assert "site=fra&c_tp=EUR&region=FR&b_locale=fr_FR" in df.build_job(BY_ID["aliexpress"], fr, query="tv")[
+    assert "site=fra&c_tp=USD&region=FR&b_locale=fr_FR" in df.build_job(BY_ID["aliexpress"], fr, query="tv")[
         "cookies"][0]["value"]
     de = _profile("DE", "EUR")
     a = df.build_job(BY_ID["amazon_de"], de, query="tv")
@@ -469,9 +469,18 @@ def test_accept_language_per_country():
 
 def test_clean_item_never_invents_a_currency():
     kw = {"base": "https://www.amazon.fr/s?k=x", "allowed_host": "amazon.fr"}
-    # the page said nothing: the price is dropped rather than stored as the user's currency
+    # the page said nothing: the single-currency host's own currency (amazon.fr = EUR), never the user's
     it = df.clean_item({"title": "Argan oil", "url": "https://www.amazon.fr/dp/B0ABCDEFGH", "price": 45.9},
                        page_currency=None, **kw)
+    assert it["price"] == 45.9 and it["currency"] == "EUR" and it["currency_source"] == "host"
+    # a multi-currency store: the canonical currency the job requested
+    it = df.clean_item({"title": "Argan oil", "url": "https://www.aliexpress.com/item/1005001234567.html",
+                        "price": 4.5}, base="https://www.aliexpress.com/w/x.html", allowed_host="aliexpress.com",
+                       page_currency=None, requested_currency="USD")
+    assert it["currency"] == "USD" and it["currency_source"] == "requested"
+    # nothing at all (generic store, no request): the listing stays, the price goes
+    it = df.clean_item({"title": "Argan oil", "url": "https://shop.example.com/p/1", "price": 4.5},
+                       base="https://shop.example.com/s", allowed_host="shop.example.com", page_currency=None)
     assert it["price"] is None and it["currency"] is None and it["currency_source"] == "unknown"
     # a page signal: kept, with where it came from
     it = df.clean_item({"title": "Argan oil", "url": "https://www.amazon.fr/dp/B0ABCDEFGH", "price": 45.9,
@@ -577,12 +586,13 @@ def test_test_endpoint_reports_what_each_store_was_asked_for(client, fake):
     r = client.post("/v1/device/test", json={}, headers=_auth())
     assert r.status_code == 200, r.text
     by = {j["provider_id"]: j for j in r.json()["jobs"]}
-    assert by["amazon_de"]["requested_currency"] == "MAD" and by["amazon_de"]["currency_honoured"] is True
+    # the job asks each store for ITS canonical currency (never MAD); fx converts for the user
+    assert by["amazon_de"]["requested_currency"] == "EUR" and by["amazon_de"]["user_currency"] == "MAD"
+    assert by["aliexpress"]["requested_currency"] == "USD"
     assert by["amazon_de"]["user_language"] == "fr" and by["amazon_de"]["requested_language"] == "fr"
-    # eBay (the global .com site for Morocco) and Google Shopping cannot serve MAD: the app can say so up front
-    assert by["ebay"]["requested_currency"] == "USD" and by["ebay"]["currency_honoured"] is False
+    assert by["ebay"]["requested_currency"] == "USD"
     assert by["google_shopping"]["requested_currency"] == "EUR"
-    assert by["google_shopping"]["currency_honoured"] is False
+    assert all(j["currency_honoured"] is None and j["user_currency"] == "MAD" for j in by.values())
 
 
 # ------------------------------------------------------------------------------------------------ widening

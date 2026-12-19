@@ -463,13 +463,35 @@ repo (DB: migration `20261218000000_device_fetch.sql`). Code: `app/core/device_f
 - **Product pages**: after the discover wave, the top `DEVICE_FETCH_PRODUCT_TOP` (6) ranked products with < 3 photos
   or no specs get a `kind=product` job for their best offer (`amazon_product`, `aliexpress_product`, else the generic
   product extractor); price / photos / specs / rating are applied to the catalog. Missed ones go to the normal photo fill.
-- **Currency is never guessed**: the extractor reports `items[].currency_source` / `page_currency_source`
-  (`page` = a code in the page's own data, `meta` = JSON-LD / `og:price:currency`, `symbol` = the rendered price
-  text, `unknown` = nothing said it) and `page_currency` is what the store REALLY served, never the requested
-  currency. An item whose currency is unknown keeps its title / photos / link but **loses its price**
-  (`device_fetch.clean_item`) instead of being stored as the user's currency, and `matching.offer_currency` only
-  falls back to the user's currency for stores that price in exactly one currency (`providers.country`).
-  `offers.currency_source` records the reading (optional column, see the migration).
+- **Currency never decides whether a user gets products.** Two rules:
+  1. A job never asks a store for the USER's currency (MAD / DZD ... come back as text the extractor cannot read, or
+     the store ignores them). It asks for a deterministic CANONICAL currency per store family
+     (`device_fetch.canonical_currency`): Amazon = its host's own (amazon.com USD, .co.uk GBP, .fr/.de/.it/.es/.nl
+     EUR, .ca CAD, .in INR, .ae AED, .sa SAR, .eg EGP, .com.tr TRY, .co.jp JPY, .com.au AUD), `i18n-prefs` set to
+     that; AliExpress = **USD** (`c_tp=USD`, whatever the user's country); eBay = the site's own (ebay.com USD,
+     .co.uk GBP, .fr/.de/.it/.es EUR ...); Google Shopping = EUR for the countries it prices in EUR, else the
+     country's own; Walmart / Best Buy USD; MediaMarkt / OTTO EUR; Nike / Steam = the country's. Language,
+     `Accept-Language` and country cookies are unchanged. `/v1/device/test` reports `requested_currency` (canonical)
+     and `user_currency` (info only).
+  2. Offers keep the STORE currency; ranking, budgets ("under 8000 MAD"), compare tables, follow-ups and texts
+     convert to the user's currency through `fx` (live rates, static table for anything unknown, never raises).
+- **Currency fallback chain** (`device_fetch.finish_currency`) for a price the page did not label
+  (`items[].currency_source`: `page` = a code in the page's data, `meta` = JSON-LD / og tags, `symbol` = the rendered
+  price text, `unknown`): (1) the page-level currency the page itself reported, (2) the HOST-native currency of a
+  single-currency store site (`host`: amazon.fr = EUR), (3) the canonical currency REQUESTED in the job
+  (`requested`) - safe because it is deterministic per store and not the user's. Google Shopping and the generic
+  extractor only *expect* a currency, so they have no step 3. Only when all fail the listing is kept with
+  `price: null`. This replaces the old "drop the price when unknown" rule, which emptied searches of users whose
+  currency the store printed as "MAD 45,90" / "45,90 Dhs" / "DH 45,90". `page_currency` stays what the page really
+  served (never a fallback). `host` / `requested` are stored in `offers.currency_source` as `unknown` until a
+  migration widens its check constraint (`matching.db_currency_source`).
+- **Unpriced listings are still results**: `ranking.rank` keeps a product whose offers have no price
+  (`unpriced_offer`), orders it after the priced ones of the same relevance band (score x `UNPRICED_FACTOR` 0.6) and
+  the app shows "Price on request" (`price: null`). The orchestrator queues a phone `product` job for up to
+  `UNPRICED_READ_MAX` (6) of them (`device_detail_plans`), and the price is written to the offer when it arrives.
+  The extractor reads `MAD 45,90`, `45,90 Dhs`, `DH 45,90`, `45,90 د.م.`, `US $12.34`, `CA$`, `Rs.`, `₺`, `kr`,
+  `zł`, Arabic-Indic digits and the usual 1.234,56 / 1 234,56 / 1,234.56 number formats
+  (`tests/test_currency_fallback.py`).
 - **Resident-proxy mode** (`DEVICE_FETCH_IMAGES_FIRST`, on): while the phone is online it is the default source
   for photos, specs, rating, stock and price of the top products - the per-store enrich wave skips its `images`
   task, and `page_images` / Hermes only run for products the phone did not deliver (or when no phone is online).

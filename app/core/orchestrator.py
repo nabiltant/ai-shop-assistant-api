@@ -27,6 +27,7 @@ from app.db.postgrest import db, eq, gte
 
 log = logging.getLogger(__name__)
 
+UNPRICED_READ_MAX = 6  # listings without a price that get a phone product job (first answer stays fast)
 UNPRICED_MIN_ITEMS = 3  # relevant items without a single price -> the market counts a failure
 
 # Store choice per user lives in app/core/regions.py (re-exported here for older imports).
@@ -813,9 +814,15 @@ class SearchRun:
             log.exception("device details: ranking failed")
             return []
         plans: list[tuple[dict, dict, dict]] = []  # (product, offer, job)
-        for r in ranked[: s.device_fetch_product_top]:
+        price_reads = 0
+        top = ranked[: s.device_fetch_product_top]
+        # listings shown without a price get their product page read too (a few per search, ranked ones first)
+        unpriced = [r for r in ranked if r.best_offer and r.best_offer.get("price") is None]
+        for r in [*top, *(u for u in unpriced[:UNPRICED_READ_MAX] if u not in top)]:
             p = r.product
-            if len(p.get("images") or []) >= cache.MIN_IMAGES and p.get("specs"):
+            needs_price = bool(r.best_offer) and r.best_offer.get("price") is None and price_reads < UNPRICED_READ_MAX
+            if not needs_price and (r not in top or (len(p.get("images") or []) >= cache.MIN_IMAGES
+                                                     and p.get("specs"))):
                 continue
             best_id = (r.best_offer or {}).get("id")
             cands = sorted(offers.get(p["id"], []), key=lambda o: o.get("id") != best_id)
@@ -824,6 +831,7 @@ class SearchRun:
                 job = device_fetch.build_job(prov, self.profile, "product", url=o.get("url")) if prov else None
                 if job:
                     plans.append((p, o, job))
+                    price_reads += int(needs_price)
                     self._images_planned.add(p["id"])
                     break
         return plans
@@ -1058,8 +1066,8 @@ class SearchRun:
 async def apply_device_product(item: dict, *, product_id: str, offer_id: str | None,
                                country: str | None = None) -> None:
     """A product page read by the phone (already validated) -> price / photos / specs / rating on the catalog.
-    A price is only written with the currency the page itself showed (`currency_source`); an item whose currency
-    could not be read has no price at all (device_fetch.clean_item), so nothing is ever priced by assumption."""
+    The item always has a currency when it has a price (page -> host-native -> canonical requested, see
+    device_fetch.finish_currency); a price-less item leaves the offer as it is."""
     if item.get("price") is not None and offer_id and item.get("currency"):
         await matching.apply_enrichment("price", {k: item.get(k) for k in (
             "price", "original_price", "currency", "currency_source", "in_stock", "delivery_eta")},

@@ -113,6 +113,12 @@ def user_money(v: float | None, currency: str | None, user_currency: str | None)
     return money(fx.convert(v, currency, user_currency), user_currency)
 
 
+def unpriced_offer(offers: list[dict]) -> dict | None:
+    """An offer without a price (listing seen, price unread): still a result, ranked after the priced ones."""
+    cands = [o for o in offers if o.get("price") is None]
+    return next((o for o in cands if o.get("in_stock") is not False), cands[0] if cands else None)
+
+
 def best_offer(offers: list[dict]) -> dict | None:
     priced = [o for o in offers if landed_price(o) is not None and o.get("in_stock") is not False]
     if not priced:
@@ -188,6 +194,7 @@ def _dedupe(rows: list[Ranked]) -> list[Ranked]:
     return [r for r in rows if seen.get(key(r)) is r]
 
 
+UNPRICED_FACTOR = 0.6  # score multiplier for a listing whose price is not known yet
 UNKNOWN_SHIP_FACTOR = 0.92  # score multiplier for an offer nobody confirmed ships to the user (never hidden)
 
 
@@ -240,19 +247,20 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
             log.debug("relevance: dropped %r (%.2f, %s)", (p.get("title") or "")[:80], v.score, v.reason)
             continue
         offers = offers_by_product.get(p["id"], [])
-        rows.append(Ranked(product=p, best_offer=best_offer(offers), score=0, offer_count=len(offers),
+        rows.append(Ranked(product=p, best_offer=best_offer(offers) or unpriced_offer(offers), score=0,
+                           offer_count=len(offers),
                            store_ids={o.get("provider_id") for o in offers},
                            relevance=v.score, relevance_reason=v.reason, tier=v.tier or 1))
     if not rows:
         return []
 
-    prices = [landed_price(r.best_offer) for r in rows if r.best_offer]
+    prices = [lp for lp in (landed_price(r.best_offer) for r in rows if r.best_offer) if lp is not None]
     lo, hi = (min(prices), max(prices)) if prices else (0.0, 0.0)
 
     for r in rows:
         lp = landed_price(r.best_offer) if r.best_offer else None
         if lp is None:
-            price_s = 0.2
+            price_s = 0.0
         else:
             price_s = 1.0 if hi == lo else 1 - (lp - lo) / (hi - lo)
             # the budget is in the user's currency (intent.currency): same unit as the EUR-converted offer
@@ -273,13 +281,15 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
         if country and r.best_offer and ship_state(r.best_offer, country,
                                                    providers.get(r.best_offer.get("provider_id"))) is None:
             r.score = round(r.score * UNKNOWN_SHIP_FACTOR, 2)  # shipping unverified: lower, never hidden
+        if lp is None:
+            r.score = round(r.score * UNPRICED_FACTOR, 2)  # no price read yet: shown ("Price on request"), last
 
     rows = _dedupe(rows)
     # Relevance band first, score second: a weak match can never outrank a strong one. In 'specific' mode the
     # product offered by the most stores comes first, so the user compares the SAME product's prices.
     specific = intent_mode(intent) == "specific"
-    rows.sort(key=lambda x: (x.tier == 1, _band(x.relevance), x.store_count if specific else 0, x.score),
-              reverse=True)
+    rows.sort(key=lambda x: (x.tier == 1, _band(x.relevance), _has_price(x),
+                             x.store_count if specific else 0, x.score), reverse=True)
     if not specific:
         rows = _spread_over_stores(rows)
     _trust_top(rows)
@@ -290,6 +300,10 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
     for r in rows:
         r.reason = _reason(r, providers, currency)
     return rows
+
+
+def _has_price(r: Ranked) -> bool:
+    return bool(r.best_offer) and landed_price(r.best_offer) is not None
 
 
 def _store_of(r: Ranked) -> str:
@@ -303,7 +317,8 @@ def _spread_over_stores(rows: list[Ranked], penalty: float = 6.0) -> list[Ranked
         return rows
     left, out, used = list(rows), [], Counter()
     while left:
-        best = max(left, key=lambda r: (r.tier == 1, _band(r.relevance), r.score - penalty * used[_store_of(r)]))
+        best = max(left, key=lambda r: (r.tier == 1, _band(r.relevance), _has_price(r),
+                                        r.score - penalty * used[_store_of(r)]))
         left.remove(best)
         used[_store_of(best)] += 1
         out.append(best)
@@ -324,6 +339,8 @@ def _trust_top(rows: list[Ranked]) -> None:
     for i, r in enumerate(rows[1:], start=1):
         if _band(r.relevance) < _band(top.relevance) or r.tier != top.tier:
             return
+        if _has_price(top) and not _has_price(r):
+            continue
         if is_solid(r.product.get("rating"), r.product.get("review_count")):
             rows.insert(0, rows.pop(i))
             return

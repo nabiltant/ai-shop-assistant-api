@@ -6,11 +6,12 @@
  *   {ok, final_url, blocked, items: [...], page_language, page_currency, page_currency_source,
  *    requested_currency, duration_ms, bytes, error, html}
  *
- * Currency is NEVER guessed: every item carries `currency_source`
+ * Currency is read, not guessed, by the extractor: every item carries `currency_source`
  *   'page'    - a currency code from the page's own data (embedded state JSON, price objects)
  *   'meta'    - JSON-LD `priceCurrency` / `og:price:currency` / `product:price:currency`
  *   'symbol'  - the code or symbol inside the rendered price text ("MAD 45,90", "45,90 Dhs", "US $12.34")
- *   'unknown' - nothing on the page said which currency it is -> `currency: null` (the API then drops the price)
+ *   'unknown' - nothing on the page said which currency it is -> `currency: null`; the API then falls back to the host-native
+ *              / canonical requested currency of the job (never the user's), else keeps the listing without a price
  * Shipping to the user's country (additive): every item may carry `ships_to_user` (true / false / null = the page did
  * not say) and `shipping_text` (the page's own wording), read from the page THIS phone loaded (the phone is in the
  * user's country, so stores render their own "ships to your location" state). Cues are language-agnostic
@@ -106,15 +107,24 @@
   // ------------------------------------------------------------------ prices / currencies
   var ISO = ['EUR', 'USD', 'GBP', 'MAD', 'CHF', 'AED', 'SAR', 'EGP', 'INR', 'CAD', 'AUD', 'PLN', 'SEK', 'NOK', 'DKK',
     'TRY', 'JPY', 'DZD', 'TND', 'BRL', 'MXN', 'CNY', 'KRW', 'SGD', 'HKD', 'NZD', 'ZAR', 'CZK', 'HUF', 'RON', 'QAR',
-    'KWD', 'ILS', 'RUB'];
+    'KWD', 'ILS', 'RUB', 'NGN', 'KES', 'BHD', 'OMR', 'JOD', 'LBP', 'THB', 'MYR', 'IDR', 'PHP'];
+  // Symbols / words, longest first (checked in order; case-sensitive unless noted). Arabic forms included.
   var SYMBOLS = [
-    ['US$', 'USD'], ['C$', 'CAD'], ['CA$', 'CAD'], ['A$', 'AUD'], ['AU$', 'AUD'], ['R$', 'BRL'], ['S$', 'SGD'],
-    ['HK$', 'HKD'], ['NZ$', 'NZD'], ['E£', 'EGP'], ['د.م.', 'MAD'], ['د.إ', 'AED'], ['ر.س', 'SAR'], ['ج.م', 'EGP'],
-    ['€', 'EUR'], ['£', 'GBP'], ['₹', 'INR'], ['¥', 'JPY'], ['₩', 'KRW'], ['₺', 'TRY'], ['zł', 'PLN'], ['Kč', 'CZK'],
-    ['Fr.', 'CHF']
+    ['US$', 'USD'], ['CA$', 'CAD'], ['AU$', 'AUD'], ['NZ$', 'NZD'], ['HK$', 'HKD'], ['C$', 'CAD'], ['A$', 'AUD'],
+    ['R$', 'BRL'], ['S$', 'SGD'], ['E\u00a3', 'EGP'],
+    ['\u062f.\u0645.', 'MAD'], ['\u062f.\u0645', 'MAD'], ['\u062f.\u0625', 'AED'], ['\u062f.\u062c', 'DZD'],
+    ['\u062f.\u062a', 'TND'], ['\u0631.\u0633', 'SAR'], ['\u062c.\u0645', 'EGP'],
+    ['\u062f\u0631\u0647\u0645 \u0625\u0645\u0627\u0631\u0627\u062a\u064a', 'AED'],
+    ['\u062f\u0631\u0647\u0645', 'MAD'], ['\u0631\u064a\u0627\u0644', 'SAR'], ['\u062c\u0646\u064a\u0647', 'EGP'],
+    ['\u20ac', 'EUR'], ['\u00a3', 'GBP'], ['\u20b9', 'INR'], ['\u20a6', 'NGN'], ['\u20a9', 'KRW'],
+    ['\u20ba', 'TRY'], ['\u5186', 'JPY'], ['\u00a5', 'JPY'], ['\uffe5', 'JPY'], ['\u5143', 'CNY'],
+    ['z\u0142', 'PLN'], ['K\u010d', 'CZK'], ['Fr.', 'CHF'], ['\u20aa', 'ILS']
   ];
   var WORDS = [[/\bdhs?\b/i, 'MAD'], [/\bdirhams?\b/i, 'MAD'], [/\btl\b/i, 'TRY'], [/\bkr\.?(?=\s|\d|$)/i, 'SEK'],
-    [/\brs\.?\s?(?=\d)/i, 'INR']];
+    [/\brs\.?\s?(?=\d)|\d\s?rs\.?(?=\s|$)/i, 'INR'], [/\bz\u0142\b/i, 'PLN'], [/\bkc\b/i, 'CZK'],
+    [/\brmb\b/i, 'CNY'], [/\bsh\.?\s?(?=\d)|\bksh\b/i, 'KES'], [/\brand\b/i, 'ZAR']];
+  // "US $12", "C $12", "AU $12", "A $12", "CA $12" -> "US$12" ... (a space between the prefix and the dollar sign)
+  var DOLLAR_PREFIX = /\b(US|CA|AU|NZ|HK|SG|C|A|S)\s?\$/;
 
   function dollarCurrency() {
     var h = typeof location !== 'undefined' ? location.hostname : '';
@@ -128,7 +138,8 @@
 
   function detectCurrency(s) {
     if (!s) return null;
-    var m = String(s).toUpperCase().match(/\b([A-Z]{3})\b/g);
+    s = String(s).replace(DOLLAR_PREFIX, '$1$$');
+    var m = s.toUpperCase().match(/\b([A-Z]{3})\b/g);
     if (m) { for (var i = 0; i < m.length; i++) if (ISO.indexOf(m[i]) >= 0) return m[i]; }
     for (var j = 0; j < SYMBOLS.length; j++) if (s.indexOf(SYMBOLS[j][0]) >= 0) return SYMBOLS[j][1];
     for (var k = 0; k < WORDS.length; k++) if (WORDS[k][0].test(s)) return WORDS[k][1];
@@ -140,7 +151,11 @@
   function parseNumber(s) {
     if (s == null) return null;
     if (typeof s === 'number') return isFinite(s) ? s : null;
-    s = String(s).replace(/[,.][–—-]+/g, '').replace(/[\u00a0\u202f\u2009' ]/g, '');
+    // Arabic-Indic digits and separators -> ASCII
+    s = String(s).replace(/[\u0660-\u0669]/g, function (d) { return String(d.charCodeAt(0) - 0x660); })
+      .replace(/[\u06f0-\u06f9]/g, function (d) { return String(d.charCodeAt(0) - 0x6f0); })
+      .replace(/\u066b/g, '.').replace(/\u066c/g, ',').replace(/\u060c/g, ',');
+    s = s.replace(/[,.][–—-]+/g, '').replace(/[\u00a0\u202f\u2009' ]/g, '');
     var m = s.match(/\d[\d.,]*/);
     if (!m) return null;
     var n = m[0].replace(/[.,]+$/, '');
@@ -160,8 +175,14 @@
     return isFinite(v) ? Math.round(v * 100) / 100 : null;
   }
 
+  function asciiDigits(s) {
+    return String(s).replace(/[\u0660-\u0669]/g, function (d) { return String(d.charCodeAt(0) - 0x660); })
+      .replace(/[\u06f0-\u06f9]/g, function (d) { return String(d.charCodeAt(0) - 0x6f0); })
+      .replace(/\u066b/g, '.').replace(/\u066c/g, ',').replace(/\u060c/g, ',');
+  }
+
   function parsePrice(s) {
-    var t = clean(s);
+    var t = clean(s == null ? '' : asciiDigits(s));
     if (!t || !/\d/.test(t)) return { value: null, currency: detectCurrency(t) };
     // ranges ("10,00 € à 20,00 €", "$5 - $9"): the first price
     var range = t.split(/\s(?:-|–|à|to|bis|a)\s/i)[0];
