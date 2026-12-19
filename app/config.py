@@ -3,7 +3,7 @@ import os
 from functools import lru_cache
 from typing import Annotated, Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_model: str = ""
+    # no LLM_* given: the chat brain is Hermes itself (its OpenAI-compatible /v1/chat/completions, the owner's
+    # subscription behind it). LLM_VIA_HERMES=false turns that off.
+    llm_via_hermes: bool = True
     llm_timeout_s: float = 20.0
     # None = auto: temperature is left out for Claude models / api.anthropic.com (they reject temperature < 1)
     llm_omit_temperature: bool | None = None
@@ -173,6 +176,15 @@ class Settings(BaseSettings):
         if v is None or (isinstance(v, str) and not v.strip()):
             return {}
         return json.loads(v) if isinstance(v, str) else v
+
+    @model_validator(mode="after")
+    def _llm_from_hermes(self) -> "Settings":
+        if (self.llm_via_hermes and not self.llm_base_url and self.hermes_mode == "http" and self.hermes_url
+                and self.hermes_api_key):
+            self.llm_base_url = self.hermes_url.rstrip("/") + "/v1"
+            self.llm_api_key = self.llm_api_key or self.hermes_api_key
+            self.llm_model = self.llm_model or self.hermes_model
+        return self
 
     @property
     def llm_enabled(self) -> bool:

@@ -370,3 +370,16 @@ def test_a_brand_typed_as_two_words_keeps_its_first_word():
     assert lex.extract_product("I want one plus 12 case").phrase == "oneplus 12 case"
     assert lex.extract_product("air pods case").phrase == "airpods case"
     assert lex.extract_product("buy one pillow").phrase  # "one" alone is still a filler word
+
+
+def test_llm_defaults_to_hermes_when_no_llm_is_configured(monkeypatch):
+    from app.config import Settings
+
+    env = {"HERMES_MODE": "http", "HERMES_URL": "https://agent.example/", "HERMES_API_KEY": "k",
+           "HERMES_MODEL": "hermes-agent", "LLM_BASE_URL": "", "LLM_MODEL": "", "LLM_API_KEY": ""}
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    s = Settings(_env_file=None)
+    assert s.llm_enabled and s.llm_base_url == "https://agent.example/v1" and s.llm_model == "hermes-agent"
+    monkeypatch.setenv("LLM_VIA_HERMES", "false")
+    assert not Settings(_env_file=None).llm_enabled
