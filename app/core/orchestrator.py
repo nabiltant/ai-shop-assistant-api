@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from pydantic import ValidationError
 
 from app.config import get_settings
-from app.core import device_fetch, fx, matching, ranking, relevance, writer
+from app.core import device_fetch, fx, matching, ranking, relevance, store_names, writer
 from app.core import intent as intent_mod
 from app.core import markets as markets_mod
 from app.core.executors import api_anything, cache, hermes, page_images
@@ -137,6 +137,11 @@ class SearchRun:
         self.providers_by_id = {p["id"]: p for p in providers}
         self.message_id = assistant_message_id
         self.intent = Intent.model_validate({**(search.get("intent") or {}), "query": search["query"]})
+        # a store named in the request ("hybrid book from amazon"): only that store is searched, its words leave the
+        # query (app/core/store_names.py)
+        clean_q, self.named_stores = store_names.detect(self.intent.query, providers, profile.get("country"))
+        if self.named_stores:
+            self.intent.query = clean_q
         # 'specific' (one named product, compared across stores) | 'broad' (a variety of products). Recomputed
         # here so searches stored before the field existed get it too.
         intent_mod.set_mode(self.intent)
@@ -237,6 +242,10 @@ class SearchRun:
     def _pick(self, providers: list[dict], country: str | None, currency: str, limit: int) -> list[dict]:
         """Stores for this search: the market rows of the user's country when there are any, else regions.py."""
         lang = device_fetch.user_language(self.profile)  # CH / BE: the language picks the affinity order
+        if self.named_stores:  # the user chose the store(s)
+            named = [self.providers_by_id[i] for i in self.named_stores if i in self.providers_by_id]
+            if named:
+                return named[:limit]
         if self.location:
             country = self.location["country"]  # the place the user asked for, not the profile country
         if not self.market_rows:
@@ -511,7 +520,8 @@ class SearchRun:
         """Up to LOCAL_DEVICE_PROBES local markets of the user's own country that were never tried on a phone
         (blocked / dead / unproven on the server) and are due: the user's phone is a real local IP, the server's is
         not. Never from a phone of another country (a foreign location disables the phone path)."""
-        if not (self.device and not self.foreign_location and self.market_rows and self.settings.markets_explore):
+        if self.named_stores or not (self.device and not self.foreign_location and self.market_rows
+                                     and self.settings.markets_explore):
             return []
         skip = set(self._used_ids)
         if self.selection and self.selection.explore:
@@ -665,7 +675,7 @@ class SearchRun:
             wait_s = max(wait_s, self.settings.device_fetch_wait_s + 2)
         tasks = [self._track(asyncio.create_task(one(sp)), self._discover_tasks) for sp in specs]
         sel = self.selection
-        if sel and sel.explore and sel.explore_row and self.settings.markets_explore:
+        if sel and sel.explore and sel.explore_row and self.settings.markets_explore and not self.named_stores:
             # not part of `tasks`: the exploration probe never extends the wait window below
             prov = self.providers_by_id.get(sel.explore["id"], sel.explore)
             self._track(asyncio.create_task(self._explore(prov, sel.explore_row, terms)), self._bg)
@@ -685,6 +695,8 @@ class SearchRun:
     # ---- progressive widening: a second wave keeps filling the SAME search until 10 relevant products exist
     def _more_providers(self) -> list[dict]:
         """Stores of the user's market list the first wave did not use, best first (same local / global rules)."""
+        if self.named_stores:
+            return []  # the user asked for these stores only
         limit = max(len(self.providers), 1)
         if self.market_rows:
             cand = markets_mod.select_markets(self.providers, self.market_rows, self._store_country(),

@@ -676,6 +676,22 @@ def device_untried(row: dict) -> bool:
     return sum(device_counts(row)) == 0
 
 
+DEVICE_RETRY_S = 20 * 60  # a phone may retry this soon while it failed fewer than DEVICE_FAILS_BACKOFF times
+DEVICE_FAILS_BACKOFF = 4
+
+
+def _device_due(row: dict, now: datetime) -> bool:
+    """Is this market due for a PHONE try? The server's backoff (`next_check_at`, pushed to tomorrow by HTTP 403s from
+    the data-centre IP) says nothing about the phone: until the phone itself failed DEVICE_FAILS_BACKOFF times in a
+    row-ish, it may try again every DEVICE_RETRY_S. Production bug: Jumia / Avito / Zara / Decathlon loaded on the
+    phone but the first (generic-extractor) verdict pushed the next try to the next day, so Morocco stayed eBay-only."""
+    if device_counts(row)[1] < DEVICE_FAILS_BACKOFF:
+        last = repo._parse_ts(row.get("last_checked_at"))
+        return not last or (now - last).total_seconds() >= DEVICE_RETRY_S
+    due = repo._parse_ts(row.get("next_check_at"))
+    return not (due and due > now)
+
+
 def device_reprobe_targets(rows: list[dict], providers: dict[str, dict], country: str, now: datetime, *,
                            only_untried: bool = False, exclude: set[str] | frozenset[str] = frozenset(),
                            limit: int = DEVICE_REPROBE_BATCH) -> list[tuple[dict, dict]]:
@@ -698,8 +714,7 @@ def device_reprobe_targets(rows: list[dict], providers: dict[str, dict], country
             continue
         if only_untried and not device_untried(r):
             continue
-        due = repo._parse_ts(r.get("next_check_at"))
-        if due and due > now:
+        if not _device_due(r, now):
             continue
         prov = {**p, "search_url_template": r.get("search_url_template") or p.get("search_url_template")}
         if not device_fetch.supported(prov):

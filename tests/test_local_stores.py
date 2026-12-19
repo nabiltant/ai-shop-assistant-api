@@ -15,6 +15,7 @@ from app.db import postgrest, repo
 from tests.fake_db import FakeDB
 
 USER = "00000000-0000-0000-0000-0000000000aa"
+LONG_AGO = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
 PAST = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
 
 
@@ -86,6 +87,7 @@ async def test_blocked_market_is_reprobed_on_a_phone_of_the_country_and_promoted
     assert row["status"] == "testing" and row["via"] == "device"
     assert row["success_count"] == 2 and row["device_ok_count"] == 2 and row["server_ok_count"] == 0
     row["next_check_at"] = PAST
+    row["last_checked_at"] = LONG_AGO
     await markets.reprobe_via_device("MA", profile=phone())  # promotion from device evidence alone
     row = fake.t("provider_markets")[0]
     assert row["status"] == "active" and row["via"] == "device" and row["success_count"] == 4
@@ -162,11 +164,11 @@ def test_targets_are_local_due_and_worth_a_phone_try():
             mrow("e", next_check_at=(datetime.now(UTC) + timedelta(hours=1)).isoformat()),
             mrow("a", "*", kind="global")]
     got = markets.device_reprobe_targets(rows, provs, "MA", datetime.now(UTC))
-    # untried first; active / not due / global rows excluded; a testing market proven only on a phone keeps being
-    # probed (that is how it reaches `active`)
-    assert [p["id"] for p, _ in got] == ["a", "b", "d"]
+    # untried first (a server backoff in the future does NOT block a phone try); active / global rows excluded;
+    # a testing market proven only on a phone keeps being probed (that is how it reaches `active`)
+    assert [p["id"] for p, _ in got] == ["a", "e", "b", "d"]
     only = markets.device_reprobe_targets(rows, provs, "MA", datetime.now(UTC), only_untried=True)
-    assert [p["id"] for p, _ in only] == ["a"]
+    assert [p["id"] for p, _ in only] == ["a", "e"]
 
 
 async def test_markets_tick_reprobes_blocked_markets_when_a_phone_is_online(fake, monkeypatch):

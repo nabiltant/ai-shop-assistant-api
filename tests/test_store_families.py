@@ -221,3 +221,24 @@ def test_extractor_ids_registered_and_mapped_by_host():
     assert df.build_job(other, prof, "search", query="clavier")["extractor"] == "generic"
     assert {s["domain"]: s["family"] for s in known_stores.known_stores("MA")}["jumia.ma"] == "jumia"
     assert known_stores.family("kitea.com") == "magento" and known_stores.family("unknown.example") is None
+
+
+FIX = Path(__file__).resolve().parent / "fixtures"
+
+
+def test_real_jumia_ma_cards_captured_from_the_live_site(tmp_path):
+    """Cards copied from the live jumia.ma (2026-12-19): the title is `div.name`, the price `div.prc`."""
+    res = run(tmp_path, "jumia_search", "https://www.jumia.ma/catalog/?q=telephone",
+              (FIX / "jumia_ma_real.html").read_text(encoding="utf-8"))
+    items = res["items"]
+    assert len(items) == 3 and all(i["price"] and i["url"].startswith("https://www.jumia.ma/") for i in items)
+    assert items[0]["price"] == 1379 and items[0]["currency"] == "MAD" and items[0]["title"].startswith("Samsung Galaxy A07")
+
+
+def test_real_electroplanet_cards_use_the_full_title_not_the_truncated_link(tmp_path):
+    """electroplanet.ma (Magento) cuts the link text with "..."; the image alt holds the full title."""
+    res = run(tmp_path, "magento_search", "https://www.electroplanet.ma/catalogsearch/result/?q=samsung",
+              (FIX / "electroplanet_ma_real.html").read_text(encoding="utf-8"))
+    items = res["items"]
+    assert len(items) == 3 and not any(i["title"].endswith("...") for i in items)
+    assert items[0]["price"] == 1449 and items[0]["currency"] == "MAD"
