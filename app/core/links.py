@@ -6,6 +6,9 @@ the user opens them (GET /v1/go, and the same table in the Expo app; keep both i
   - Amazon (any amazon.* marketplace, URL with an ASIN): https://www.<user's marketplace>/dp/<ASIN>
     (tracking / query params dropped). Countries without their own Amazon use amazon.com, except the ones in
     AMAZON_MARKETPLACE that map to a nearby marketplace (MA / DZ / TN -> amazon.fr, AT / CH -> amazon.de, ...).
+    A link that is ALREADY on a site that serves the user (regions.amazon_hosts: for Morocco amazon.com and the
+    affinity sites amazon.fr / .es / .de / .it) keeps its host, because ASINs differ between marketplaces and the
+    search loaded exactly that site for this user.
   - AliExpress (any aliexpress.* host): https://www.aliexpress.com/item/<id>.html (AliExpress picks the user's
     language / currency / shipping country itself).
   - everything else: unchanged.
@@ -13,6 +16,8 @@ the user opens them (GET /v1/go, and the same table in the Expo app; keep both i
 
 import re
 from urllib.parse import parse_qs, urlparse
+
+from app.core.regions import amazon_hosts, has_own_amazon
 
 AMAZON_DEFAULT = "amazon.com"
 AMAZON_MARKETPLACE: dict[str, str] = {
@@ -49,6 +54,9 @@ def localize_url(url: str, country: str | None) -> str:
     if _AMAZON_HOST.search(host):
         m = _ASIN.search(u.path)
         if m:
+            served = host.removeprefix("www.")
+            if not has_own_amazon(country) and served in amazon_hosts(country):  # MA: amazon.com / amazon.fr as loaded
+                return f"https://www.{served}/dp/{m.group(1).upper()}"
             return f"https://www.{amazon_domain(country)}/dp/{m.group(1).upper()}"
         return url
     if _ALI_HOST.search(host):

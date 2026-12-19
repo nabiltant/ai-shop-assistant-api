@@ -246,6 +246,11 @@ class DiscoverItem(BaseModel):
     # where `currency` comes from: 'page' | 'meta' | 'symbol' (a real page signal) | 'unknown' (nothing said it).
     # Smart browsing fills it; server executors leave it None (their currency is the store's / the request's).
     currency_source: str | None = None
+    # smart browsing only: does the store ship this listing to the user's country, as the user's own phone saw it
+    # (True / False / None = the page did not say) + the page's wording (EN / FR / ... "Does not ship to Morocco")
+    ships_to_user: bool | None = None
+    shipping_text: str | None = None
+    merchant_url: str | None = None  # Google Shopping: the real merchant URL decoded from the redirect `url`
     image: HttpStr = None
     images: list[str] = Field(default_factory=list)
     gtin: str | None = None

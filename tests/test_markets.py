@@ -75,12 +75,13 @@ def test_local_and_global_get_a_slot_each():
             not p["country"] for p in s.providers))
 
 
-def test_morocco_without_local_markets_uses_nearest_region_and_global():
+def test_morocco_without_local_markets_global_first_then_affinity():
     got = ids(sel("MA", "MAD", limit=6))
-    assert "amazon_com" not in got and "bestbuy" not in got  # far US stores never
-    assert "amazon_de" in got  # the Amazon store loaded as amazon.fr (links / device jobs localize it)
+    assert "bestbuy" not in got and "walmart" not in got  # US-only stores never
+    assert "amazon_com" in got  # the .com Amazon store is GLOBAL for Morocco
+    assert "amazon_de" in got  # the Amazon store loaded as amazon.fr (affinity family FR)
     assert {"ebay", "google_shopping"} <= set(got)
-    assert got.index("amazon_de") < got.index("ebay")  # nearest-region store before the global ones
+    assert got.index("amazon_de") > got.index("ebay")  # local -> global -> affinity
 
 
 def test_morocco_with_local_market_keeps_one_nearby_store():

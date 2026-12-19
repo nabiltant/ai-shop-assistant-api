@@ -154,6 +154,18 @@ class ConversationContext:
         return "\n".join(lines)
 
 
+def _history_item(m: dict) -> dict:
+    """{role, content} (+ `clarify` when the assistant message was a clarifying question: the dialogue manager
+    resolves the user's next message against it, see app/core/dialogue.py)."""
+    item = {"role": m["role"], "content": m["content"]}
+    clarify = (m.get("metadata") or {}).get("clarify") if m["role"] == "assistant" else None
+    if isinstance(clarify, dict):
+        item["clarify"] = clarify
+    if m["role"] == "assistant" and (m.get("metadata") or {}).get("type"):
+        item["type"] = m["metadata"]["type"]
+    return item
+
+
 def _intent(data: dict | None, query: str | None = None) -> Intent | None:
     if not data and not query:
         return None
@@ -213,7 +225,7 @@ async def load(conversation_id: str, *, current: str | None = None, history_limi
                         if hist[i]["role"] == "user" and hist[i]["content"] == current), None)
             if idx is not None:
                 hist = hist[:idx] + hist[idx + 1:]
-        ctx.history = [{"role": m["role"], "content": m["content"]} for m in hist]
+        ctx.history = [_history_item(m) for m in hist]
 
         searches = await db.select("searches", columns="id,query,intent,status,created_at",
                                    filters={"conversation_id": eq(conversation_id),

@@ -39,9 +39,12 @@ async def test_looking_for_girls_is_never_researched(fake):  # noqa: F811
     assert "**Girls** isn't a product" in m["content"] and "gift" in m["content"]
     quick = m["metadata"]["quick_replies"]
     assert quick == ["Gift for a girl", "Girls' shoes", "Girls' clothes", "Toys for girls"]
-    for q in quick:  # every suggestion is itself a valid product request
-        offer = await _say(fake, conv, q)
-        assert offer["metadata"]["type"] == "research_offer", q
+    for q in quick:  # every suggestion is itself a valid request: an offer, or (gifts) the dialogue's next question
+        reply = await _say(fake, conv, q)
+        if q.startswith("Gift for"):
+            assert reply["metadata"]["guidance"] == "clarify" and reply["metadata"]["clarify"]["term"] == "gift", q
+        else:
+            assert reply["metadata"]["type"] == "research_offer", q
 
 
 async def test_only_the_product_phrase_is_extracted(fake):  # noqa: F811

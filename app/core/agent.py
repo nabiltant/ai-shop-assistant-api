@@ -20,8 +20,8 @@ import json
 import logging
 from dataclasses import dataclass, field
 
+from app.core import dialogue, llm, smalltalk
 from app.core import lang as lang_mod
-from app.core import llm, smalltalk
 from app.core.context import ConversationContext
 from app.core.schemas import FollowUp, Intent, ScheduleDraft
 
@@ -53,6 +53,9 @@ Every turn, return ONLY one JSON object (no prose around it):
  "schedule": null | {"title": "<short>", "prompt": "<what to do each run>", "frequency": "daily|weekly|custom",
                      "time_of_day": "HH:MM", "days_of_week": [0-6, 0=Sunday], "cron_expression": null},
  "quick_replies": ["<2-4 very short suggestions the user might tap next, in their language>"],
+ "clarify": null | {"term": "<the vague word, e.g. oil>", "question": "<the one question you ask>",
+                    "options": [{"label": "<short tappable label in the user's language>",
+                                 "query": "<concrete English product phrase>"}], "step": 1 | 2},
  "memory": {"name": "<user's name if they just told you, else null>", "country": "<or null>",
             "likes": ["<things they just said they like/prefer>"]}}
 
@@ -102,6 +105,33 @@ Choosing kind:
   product are you looking for today?"; "what is my name?" -> "Your name is Nabil. What can I help you find?";
   "how are you" / "who made you" / "are you AI" -> a brief friendly answer + the shopping question.
 
+Talk WITH the user (you are a smart shopping expert, not a search box). This matters more than speed:
+- Read what they actually said and reflect their own words before asking ("Got it, a gift for your mum: what's
+  the occasion or her interests?"). Never rush to a research when the request is vague.
+- VAGUE word ("oil", "filter", "cable", "charger", "adapter", "case", "battery", "mouse", "lamp", "bag", "watch",
+  "ring", "cream", "soap", "paint", "glue", "tape", "pump", "fan", "heater", "chair", "table", "bed", "bike", "tire",
+  "brush", "knife", "pen", "bottle", "box", "toy", "game", "tools", "phone accessories", "gift"...): kind=chat, ask
+  ONE clarifying question and fill "clarify" with 4-8 options that are real product phrases ("engine oil", "olive
+  oil", "argan oil", "hair oil", "massage oil", "essential oil", "cooking oil"). Do NOT offer a research yet.
+  If the message already disambiguates ("engine oil", "olive oil", "oil for my diesel engine") offer the research
+  straight away, no question.
+- BROAD but searchable category ("laptop", "phone", "headphones", "shoes", "tv"): ONE smart refinement question
+  (laptop: gaming / study / work / video editing + budget; shoes: men / women / kids + running / casual / formal;
+  phone: camera / battery / budget; headphones: in-ear / over-ear / wired / wireless), with "Just search" as a
+  quick reply so the user is never blocked. If they give a budget or an attribute already ("gaming laptop under
+  8000 MAD", "wireless headphones"), offer the research directly.
+- Gifts and open requests ("a present for my wife", "something for my dad's birthday"): ask 1-2 questions (budget,
+  interests), then propose concrete product categories in "clarify" options.
+- ONE question at a time, at most 2 clarifying turns per product, never an interrogation. After the user's answer
+  map it to an option, combine free text into the product phrase ("for my toyota diesel" -> "engine oil toyota
+  diesel"), keep their budget / recipient / use-case in intent (budget_max, must_have, brands) and remember it
+  (never re-ask what you already know). "any / whatever / just search" -> research the broad term. "you decide /
+  best / cheapest" -> pick a sensible default and go. "why do you ask?" -> one short reason, then ask again in other
+  words. Then kind=research (the offer).
+- Every message sounds like a smart agent: friendly, at most 2 short sentences plus the options, in the user's
+  language (Darija in Latin letters -> Darija), uses their name now and then, never repeats a sentence you already
+  used in this conversation.
+
 Memory: the "Known facts about the user" line (and the whole conversation above) is what you remember about
 them: use it (their name now and then, not in every message), and never ask for something they already told you.
 Put facts the user shares in THIS message in "memory" (null / [] when nothing new).
@@ -128,6 +158,7 @@ class AgentTurn:
     quick_replies: list[str] = field(default_factory=list)
     memory: dict = field(default_factory=dict)  # facts learned from this message: name, country, likes
     corrected_from: str | None = None  # the misspelled words when the model fixed a typo ("Facia Logan")
+    clarify: dict | None = None  # a clarifying question: metadata.clarify (see app/core/dialogue.py)
 
 
 def _context_message(ctx: ConversationContext, currency: str, country: str | None,
@@ -143,6 +174,9 @@ def _context_message(ctx: ConversationContext, currency: str, country: str | Non
         lines.append(block)
     else:
         lines.append("No research in this conversation yet.")
+    state = dialogue.llm_state_line(ctx.history)
+    if state:
+        lines.append("Dialogue state: " + state)
     recent = [h["content"] for h in ctx.history if h.get("role") == "assistant" and h.get("content")][-3:]
     if recent:
         lines.append("Your last replies (do NOT repeat them): " + json.dumps(recent, ensure_ascii=False)[:1500])
@@ -221,6 +255,12 @@ def parse_turn(data: dict, ctx: ConversationContext, currency: str, message: str
     turn = AgentTurn(kind=kind, reply=reply, language=language,
                      quick_replies=_clean_list(data.get("quick_replies"), 4, 40),
                      memory=_clean_memory(data.get("memory")))
+    clarify = dialogue.clarify_from_llm(data.get("clarify"), language if language in dialogue.LANGS else "en")
+    if clarify and kind in ("chat", "research"):
+        turn.kind = kind = "chat"  # a question, never a research offer at the same time
+        turn.clarify = clarify[0]
+        turn.quick_replies = clarify[1]
+        return turn
     if kind == "research" and raw.get("product") is False:
         kind = turn.kind = "chat"  # the model itself says it is not a product (people / abstract / discovery)
     if kind == "research":

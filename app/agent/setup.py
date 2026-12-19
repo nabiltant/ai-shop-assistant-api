@@ -22,6 +22,7 @@ from pydantic import ValidationError
 from app.agent import hermes_client as hc
 from app.agent import prompts
 from app.config import get_settings
+from app.core import provider_docs
 from app.core.executors.api_anything import arg_value, normalize
 from app.core.schemas import DiscoverResult, PriceResult
 from app.db import repo
@@ -249,6 +250,7 @@ def _op_status(v: Any) -> str:
 
 async def _set_provider(provider_id: str, **values) -> None:
     await db.update("providers", values | {"last_setup_at": repo.now_iso()}, {"id": eq(provider_id)})
+    provider_docs.schedule(provider_id)  # the store's agent doc follows its setup state
 
 
 async def learn(provider: dict, inst: dict, on_text: Emit | None = None) -> dict:
@@ -256,7 +258,8 @@ async def learn(provider: dict, inst: dict, on_text: Emit | None = None) -> dict
     await _set_provider(provider["id"], setup_status="learning", setup_error=None)
     run_id, t0 = await _log_start("learn", provider["id"]), time.monotonic()
     try:
-        data, tokens, _ = await _ask(prompts.learn_prompt(provider, inst, examples_for(provider)),
+        notes = await provider_docs.hermes_notes([provider["id"]])
+        data, tokens, _ = await _ask(prompts.learn_prompt(provider, inst, examples_for(provider), notes=notes),
                                      timeout=s.setup_timeout_s, on_text=on_text)
         if not isinstance(data, dict):
             raise SetupError("learn result is not a JSON object")
@@ -360,7 +363,8 @@ async def test(provider: dict, inst: dict, query: str | None = None, on_text: Em
             result = await _direct_report(site, discover, product, query, provider.get("domain"))
         else:
             result, tokens, _ = await _ask(
-                prompts.test_prompt(provider, inst, site, as_prompt_op(discover), as_prompt_op(product), query),
+                prompts.test_prompt(provider, inst, site, as_prompt_op(discover), as_prompt_op(product), query,
+                                    notes=await provider_docs.hermes_notes([provider["id"]])),
                 timeout=600, on_text=on_text)
         status, sample, error = judge(result if isinstance(result, dict) else {}, provider.get("domain"))
         if isinstance(result, dict):

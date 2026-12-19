@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from app.agent import onboard
 from app.agent import setup as agent_setup
 from app.config import get_settings
-from app.core import agent, followup, fx, matching, ranking, smalltalk, writer
+from app.core import agent, dialogue, followup, fx, matching, ranking, smalltalk, writer
 from app.core import context as context_mod
 from app.core import intent as intent_mod
 from app.core import lang as lang_mod
@@ -19,6 +19,7 @@ from app.core import product_lexicon as lex
 from app.core.executors.base import TaskSpec
 from app.core.orchestrator import execute, run_search
 from app.core.schedule_time import next_for_row
+from app.core.schemas import Intent
 from app.db import repo
 from app.db.postgrest import db, eq, gte, in_, is_, lt
 from app.workers.notifier import notify_and_push
@@ -79,9 +80,22 @@ async def process_chat_turn(
 
         # "I'm Nabil and I want argan oil": the introduction is remembered, the rest is the request
         request = smalltalk.strip_intro(message) if facts.get("name") and product_ask else message
+        # the dialogue manager: vague words ("oil") and broad ones ("laptop") are asked about before any research,
+        # and the user's answer to such a question is resolved here (app/core/dialogue.py)
+        dlg = dialogue.handle(request, ctx.history, language=smalltalk.reply_language(request), name=known.get("name"),
+                              currency=currency, has_results=ctx.has_results, probe=_followup_probe(ctx))
+        if dlg.action == "ask":
+            await writer.set_message(assistant_message_id, status="complete", content=dlg.content,
+                                     metadata=dlg.metadata)
+            return
+        resolved = dlg if dlg.action == "offer" else None
+        if resolved:
+            request = resolved.request
         intent = await intent_mod.parse(request, history=ctx.history, currency=currency, country=country,
-                                        context=ctx, use_llm=False)
-        language = intent.language or lang_mod.detect(request)
+                                        context=None if resolved else ctx, use_llm=False)
+        language = resolved.language if resolved else (intent.language or lang_mod.detect(request))
+        if resolved:
+            intent = _resolved_intent(intent, resolved, request, currency, country, language)
 
         if intent.kind == "schedule" and intent.schedule:
             await _write_schedule(intent.schedule, profile, assistant_message_id)
@@ -135,10 +149,16 @@ async def process_chat_turn(
             if await _reuse_research(conversation_id, intent, assistant_message_id):
                 return  # this product was already researched in this conversation
             title, what, corrected = _offer_parts(intent, request, language, ctx.history)
-            content, metadata = writer.research_offer(intent, title, what, history=ctx.history)
-            if corrected:
-                content = _corrected_note(title, corrected) + content
-                metadata["offer"]["corrected_from"] = corrected
+            if resolved:
+                content, metadata = writer.research_offer(intent, title, what,
+                                                          content=dialogue.offer_text(resolved, what))
+                metadata["offer"]["clarified"] = resolved.mode
+            else:
+                content, metadata = writer.research_offer(intent, title, what, history=ctx.history)
+                if corrected:
+                    content = _corrected_note(title, corrected) + content
+                    metadata["offer"]["corrected_from"] = corrected
+                content += dialogue.budget_note(intent.query, message, bool(intent.budget_max), currency, language)
         await writer.set_message(assistant_message_id, status="complete", content=content, metadata=metadata)
     except Exception:
         log.exception("chat turn failed")
@@ -176,6 +196,35 @@ def _offer_parts(intent, request: str, language: str, history: list[dict]) -> tu
     except Exception:  # noqa: BLE001 - cosmetic only
         log.exception("offer title extraction failed")
     return title, what, corrected
+
+
+def _followup_probe(ctx: context_mod.ConversationContext):
+    """probe(text) for the dialogue manager: is `text` a question about the previous research (never an answer to a
+    clarifying question)?"""
+    def probe(text: str) -> bool:
+        if not ctx.has_results:
+            return False
+        try:
+            hit = followup.detect(text, ctx)
+        except Exception:  # noqa: BLE001
+            return False
+        return hit is not None and hit.kind == "answer"
+    return probe
+
+
+def _resolved_intent(intent: Intent, turn: dialogue.Turn, request: str, currency: str, country: str | None,
+                     language: str) -> Intent:
+    """The research intent of a clarified request: the refined phrase + what the dialogue collected (budget,
+    currency, must-haves)."""
+    if intent.kind != "research" or not intent.query.strip():
+        intent = Intent(kind="research", query=request, currency=currency, language=language)
+    intent.kind, intent.country, intent.language = "research", country, language
+    if turn.currency:
+        intent.currency = turn.currency
+    if turn.budget_max and not intent.budget_max:
+        intent.budget_max = turn.budget_max
+    intent.must_have = list(dict.fromkeys([*intent.must_have, *turn.must_have]))
+    return intent
 
 
 def _corrected_note(title: str, typed: str) -> str:
@@ -295,8 +344,19 @@ async def _write_agent_turn(turn: agent.AgentTurn, ctx: context_mod.Conversation
     if turn.kind == "schedule" and intent and intent.schedule:
         await _write_schedule(intent.schedule, profile, assistant_message_id, content=reply)
         return
+    if turn.clarify:  # the model asks a clarifying question (same message shape as the rule-based dialogue)
+        await writer.set_message(assistant_message_id, status="complete", content=reply,
+                                 metadata={"type": "chat", "guidance": "clarify", "clarify": turn.clarify,
+                                           "quick_replies": turn.quick_replies})
+        return
     if turn.kind == "research" and intent:
         intent.country = profile.get("country")
+        if not (intent.followup and intent.followup.type == "refine"):  # safety net: a bare vague word is asked
+            vague = dialogue.vague_query(intent.query, ctx.history)
+            if vague.action == "ask":
+                await writer.set_message(assistant_message_id, status="complete", content=vague.content,
+                                         metadata=vague.metadata)
+                return
         ex = lex.extract_product(intent.query)  # safety net after the model: people / abstract words, wrappers
         if ex.verdict == "no":
             an = lex.Analysis("clarify", ex)

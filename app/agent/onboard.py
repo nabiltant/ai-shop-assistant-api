@@ -25,7 +25,7 @@ from urllib.parse import urlparse
 from app.agent import known_stores, prompts
 from app.agent import setup as agent_setup
 from app.config import get_settings
-from app.core import device_fetch, markets
+from app.core import device_fetch, markets, provider_docs, regions
 from app.core.executors import api_anything
 from app.core.executors.base import TaskSpec
 from app.core.lang import country_name
@@ -226,9 +226,14 @@ def parse_stores(data, country: str, max_n: int) -> list[dict]:
         if not probe or probe.scheme not in ("http", "https") or not (host == dom or host.endswith("." + dom)):
             tpl = ""
         ships = st.get("ships_to_country")
+        tier = str(st.get("tier") or st.get("kind") or "local").strip().lower()
+        tier = tier if tier in ("local", "global", "affinity") else ("global" if str(st.get("kind")).lower() == "global"
+                                                                       else "local")
+        home = cc(str(st.get("home_country") or st.get("store_country") or ""))
         out.append({
             "name": (str(st.get("name") or dom).strip() or dom)[:80], "domain": dom,
-            "kind": "global" if str(st.get("kind")).lower() == "global" else "local",
+            "kind": "local" if tier == "local" else "global", "tier": tier,
+            "home": home if len(home) == 2 and home.isalpha() and home != cc(country) else None,
             "ships": ships if isinstance(ships, bool) else None, "template": tpl[:500] or None,
             "categories": ", ".join(str(c) for c in (st.get("categories") or [])[:6]
                                     if isinstance(c, str))[:200],
@@ -249,9 +254,13 @@ async def register_stores(country: str, stores: list[dict]) -> int:
     have = {(r["provider_id"], r["country"]): r for r in rows}
     added = 0
     for st in stores:
-        mcountry = "*" if st["kind"] == "global" else country
+        tier = st.get("tier") or st["kind"]
+        # affinity stores (amazon.fr for Morocco) are stores of ANOTHER country: their market row belongs to the
+        # user's country (kind 'global': not a store OF this country), so health / shipping are tracked per country
         prov = by_dom.get(st["domain"])
-        if prov and prov.get("country") and cc(prov["country"]) != mcountry:
+        has_home = bool(st.get("home") or (prov and prov.get("country")))
+        mcountry = country if tier == "affinity" and has_home else ("*" if st["kind"] == "global" else country)
+        if prov and prov.get("country") and cc(prov["country"]) != mcountry and tier != "affinity":
             continue  # amazon.de listed as "global" for MA: the DE store stays a DE store (links are localized)
         if not prov:
             pid = agent_setup._slug(st["domain"])
@@ -260,7 +269,8 @@ async def register_stores(country: str, stores: list[dict]) -> int:
             ids.add(pid)
             await db.insert("providers", {
                 "id": pid, "name": st["name"], "domain": st["domain"],
-                "country": None if st["kind"] == "global" else country, "priority": 60, "is_enabled": True,
+                "country": (st.get("home") if tier == "affinity" else None) if st["kind"] == "global" else country,
+                "priority": 60, "is_enabled": True,
                 "needs_proxy": True, "setup_status": "pending"}, returning=False)
             prov = {"id": pid, "domain": st["domain"]}
             by_dom[st["domain"]] = prov
@@ -276,7 +286,7 @@ async def register_stores(country: str, stores: list[dict]) -> int:
             "provider_id": prov["id"], "country": mcountry, "kind": st["kind"],
             "priority": 70 if st["kind"] == "global" else 50, "status": "candidate", "via": "none",
             "ships_to_country": st["ships"], "search_url_template": st["template"],
-            "notes": f"onboarding {country}: {st['categories']}"[:300]},
+            "notes": f"onboarding {country} [{tier}]: {st['categories']}"[:300]},
             upsert=True, on_conflict="provider_id,country", ignore_duplicates=True, returning=False)
         added += 1
     markets._cache.clear()
@@ -381,6 +391,10 @@ async def _finish(country: str, status: str, *, error: str | None = None, retry:
     values = {"status": status, "finished_at": _iso(), "stores_found": len(rows), "stores_active": active,
               "tokens_used": max(tokens, 0) + carried, "error": error, "next_refresh_at": _iso(_now() + refresh)}
     await _set_onboarding(country, **values)
+    try:  # every store of this country gets a fresh agent doc (markets, languages, shipping, quirks)
+        await provider_docs.refresh_all(sorted({r["provider_id"] for r in rows + glob}), force=True)
+    except Exception:  # noqa: BLE001
+        log.exception("provider docs refresh after onboarding failed")
     return {"country": country, **{k: values[k] for k in ("status", "stores_found", "stores_active", "error")}}
 
 
@@ -427,7 +441,8 @@ async def _onboard(country: str, ignore_budget: bool = False) -> dict:
         try:
             data, tokens, _ = await agent_setup._ask(
                 prompts.market_scout_prompt(country, country_name(country) or country, known,
-                                            s.onboard_max_stores_listed),
+                                            s.onboard_max_stores_listed,
+                                            ", ".join(regions.affinity(country))),
                 timeout=s.setup_timeout_s, session=f"onboard-{country}")
         except Exception as e:  # noqa: BLE001
             await agent_setup._log_end(run_id, "failed", error=f"onboard {country}: {e}", t0=t_run)

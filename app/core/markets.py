@@ -29,7 +29,7 @@ from app.core import device_fetch, relevance
 from app.core.executors import page_images
 from app.core.http import client
 from app.core.proxy import proxy_url
-from app.core.regions import GLOBAL, cc, pick_providers, shopping_region
+from app.core.regions import BIG_LOCAL, GLOBAL, cc, classify, pick_providers, shopping_region
 from app.db import repo
 from app.db.postgrest import db, eq, in_, lt
 
@@ -49,7 +49,7 @@ RECHECK_ACTIVE_S = 12 * 3600  # healthy stores are re-probed by the cron this of
 RECHECK_PROBATION_S = 10 * 60  # candidate / testing stores: the next exploration slot may take them again
 MIN_SELECTED = 3  # degraded / unproven stores only fill up to this many stores
 EMA = 0.3  # weight of the newest sample in avg_items / avg_relevance
-MODE_ORDER = {"local": 0, "near": 1, "global": 2, "filler": 3}
+MODE_ORDER = {"local": 0, "global": 1, "near": 2, "filler": 3}  # local -> global -> affinity -> filler
 
 _down_until = 0.0  # tables missing / unreachable: don't ask again before this (monotonic)
 _warned = False
@@ -182,17 +182,19 @@ def pick_explore(providers_by_id: dict[str, dict], rows: list[dict], chosen: set
 
 def select_markets(providers: list[dict], rows: list[dict] | None, country: str | None, currency: str | None,
                    device_available: bool, limit: int, *, now: datetime | None = None,
-                   rng: random.Random | None = None) -> Selection:
-    """The stores of one search, from the market rows of the user's country (see the README for the rules):
+                   rng: random.Random | None = None, language: str | None = None) -> Selection:
+    """The stores of one search, from the market rows of the user's country (see the README "Store tiers"):
 
-    1. local ACTIVE markets (country == the user's) and global ('*') ACTIVE markets, interleaved so both kinds
-       get a slot (local first), blocked / dead ones only when the user's phone can load them;
-    2. a country without local markets gets its nearest-region stores from regions.py instead (a Moroccan user:
-       amazon.fr via the DE / FR Amazon store + the global stores); with local markets one nearby store is kept;
-    3. degraded stores only fill up to MIN_SELECTED stores;
+    1. LOCAL: ACTIVE markets of the user's own country; GLOBAL: ACTIVE '*' markets (+ the `.com` Amazon store for
+       countries without an Amazon site of their own). They are interleaved (local first) so both get slots;
+       blocked / dead ones only when the user's phone can load them;
+    2. AFFINITY (regions.AFFINITY: Morocco -> the French / Spanish / German stores): at most `limit // 3` slots,
+       the rest only when local + global give fewer stores; with local markets one affinity store is kept;
+    3. markets known NOT to ship to the user's country are skipped; degraded stores only fill up to MIN_SELECTED;
     4. at most one candidate / testing market is returned in `.explore` for the exploration slot.
+    The result is ordered local -> global -> affinity -> filler.
     Nothing usable in the table -> the legacy regions.pick_providers list (source == "regions")."""
-    legacy = pick_providers(providers, country, currency, limit)
+    legacy = pick_providers(providers, country, currency, limit, language=language)
     if not rows:
         return Selection(legacy)
     region = shopping_region(country, currency) or ""
@@ -201,31 +203,54 @@ def select_markets(providers: list[dict], rows: list[dict] | None, country: str 
                                                                or r.get("country") == GLOBAL)]
     local_rows: dict[str, dict] = {}
     global_rows: dict[str, dict] = {}
+    aff_rows: dict[str, dict] = {}  # stores of ANOTHER country registered for this one (amazon.fr for Morocco)
     for r in mine:
-        (global_rows if r.get("country") == GLOBAL else local_rows)[r["provider_id"]] = r
+        pc = cc(by_id[r["provider_id"]].get("country"))
+        if r.get("country") == GLOBAL:
+            global_rows[r["provider_id"]] = r
+        elif r.get("kind") == "global" and pc and pc != region:
+            aff_rows[r["provider_id"]] = r
+        else:
+            local_rows[r["provider_id"]] = r
     for pid in list(global_rows):
-        if pid in local_rows:  # a store listed for the country AND globally counts as local
+        if pid in local_rows or pid in aff_rows:  # a store listed for the country AND globally counts as local
             del global_rows[pid]
 
     def grade(rs: dict[str, dict], want: str) -> list[tuple[dict, dict]]:
         out = [(by_id[pid], r) for pid, r in rs.items() if _viable(r, by_id[pid], device_available) == want]
         return sorted(out, key=lambda x: _order(x[1], x[0]))
 
-    local_main, global_main = grade(local_rows, "main"), grade(global_rows, "main")
-    filler = grade(local_rows, "filler") + grade(global_rows, "filler")
+    local_main, global_main, aff_main = grade(local_rows, "main"), grade(global_rows, "main"), grade(aff_rows, "main")
+    filler = grade(local_rows, "filler") + grade(global_rows, "filler") + grade(aff_rows, "filler")
 
-    # nearest-region stores: all of them when the country has no local market, one when it has
-    used = {p["id"] for p, _ in local_main + global_main}
-    near_all = [p for p in legacy if cc(p.get("country")) and cc(p.get("country")) != region
-                and p["id"] not in used and not (p["id"] in local_rows or p["id"] in global_rows)]
-    near = [(p, None) for p in (near_all if not local_main else near_all[:1])]
+    # stores the tier table (regions.py) adds without a market row of this country: the `.com` Amazon store is
+    # GLOBAL (a Moroccan user gets amazon.com), the affinity families' stores (amazon.fr ...) are AFFINITY
+    used = {p["id"] for p, _ in local_main + global_main + aff_main}
+    wide = pick_providers(providers, country, currency, max(len(providers), limit), language=language)
+    extra_global, near_all = [], []
+    for p in wide:
+        if p["id"] in used or p["id"] in local_rows or p["id"] in global_rows or p["id"] in aff_rows:
+            continue
+        kind = classify(p, country, currency, language, pool=providers)
+        if kind == "global" and cc(p.get("country")):
+            extra_global.append((p, None))
+        elif kind == "affinity":
+            near_all.append((p, None))
+    near_all = aff_main + near_all
+    near = near_all if not local_main else near_all[:1]
+    global_all = global_main + extra_global
 
-    streams = [local_main, global_main, near]
-    chosen: list[tuple[dict, dict | None, str]] = []
-    for group in zip_longest(*streams):
-        for kind, item in zip(("local", "global", "near"), group, strict=True):
-            if item is not None and not any(c[0]["id"] == item[0]["id"] for c in chosen):
-                chosen.append((item[0], item[1], kind))
+    primary: list[tuple[dict, dict | None, str]] = []
+    for pair in zip_longest(local_main, global_all):
+        for kind, item in zip(("local", "global"), pair, strict=True):
+            if item is not None and not any(c[0]["id"] == item[0]["id"] for c in primary):
+                primary.append((item[0], item[1], kind))
+    aff = [(p, r, "near") for p, r in near]
+    reserve = min(len(aff), limit // 3)
+    if region in BIG_LOCAL:
+        reserve = min(reserve, 1)
+    take = max(limit - reserve, 0)
+    chosen = primary[:take] + aff + primary[take:]  # affinity fills the reserved slots, then any slot left
     chosen = chosen[:limit]
     for p, r in filler:
         if len(chosen) >= min(limit, MIN_SELECTED):
@@ -365,6 +390,9 @@ async def record_market_result(provider_id: str, country: str, outcome: str, ite
         _cache.clear()
         if values["status"] != row.get("status"):
             log.info("market %s/%s: %s -> %s", provider_id, country, row.get("status"), values["status"])
+            from app.core import provider_docs  # local import: the docs read the markets tables
+
+            provider_docs.schedule(provider_id)  # a material change: the store's agent doc follows
         return {**row, **values}
     except Exception as e:  # noqa: BLE001
         _mark_down(e)

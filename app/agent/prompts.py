@@ -75,7 +75,13 @@ Never print the token back. Result JSON:
   "error": null}}"""
 
 
-def learn_prompt(provider: dict, install: dict, examples: list[str]) -> str:
+def _notes_block(notes: str) -> str:
+    """Current store documentation (app/core/provider_docs.py) so the agent never relearns what we already know."""
+    head = "What we already know about our stores (auto-generated, trust it over guesses):"
+    return f"\n{head}\n{notes}\n" if notes else ""
+
+
+def learn_prompt(provider: dict, install: dict, examples: list[str], notes: str = "") -> str:
     cli = install.get("cli_command") or "api-anything"
     return f"""Create fast api-anything read operations for this store, using the api-anything copy in
 `{install.get('repo_path')}` (CLI: `{cli}`).
@@ -83,7 +89,7 @@ def learn_prompt(provider: dict, install: dict, examples: list[str]) -> str:
 Store: {provider['name']}  domain: {provider['domain']}  country: {provider.get('country') or 'global'}
 api-anything site name hint: {provider.get('api_anything_site') or 'none'}
 Example searches (use the store's language): {json.dumps(examples, ensure_ascii=False)}
-
+{_notes_block(notes)}
 Steps:
 1. Check if the catalog already knows this site (`{cli} find {provider['domain']}`, then list its operations).
    Reuse existing operations when they return what we need.
@@ -143,7 +149,8 @@ Result JSON (include blocked ones too, with works=false):
 ]}}"""
 
 
-def test_prompt(provider: dict, install: dict, site: str, discover: dict, product: dict | None, query: str) -> str:
+def test_prompt(provider: dict, install: dict, site: str, discover: dict, product: dict | None, query: str,
+                notes: str = "") -> str:
     cli = install.get("cli_command") or "api-anything"
     d_arg = discover.get("arg") or "query"
     d_tier = discover.get("max_tier", 2)
@@ -153,7 +160,7 @@ def test_prompt(provider: dict, install: dict, site: str, discover: dict, produc
                      f'{product.get("arg") or "url"}=<that url> --max-tier {product.get("max_tier", 2)}`')
     return f"""Verify the learned api-anything operations for {provider['name']} ({provider['domain']}).
 Use ONLY the api-anything CLI (`{cli}`). Do not use the browser tool or web search for this test.
-
+{_notes_block(notes)}
 {chr(10).join(steps)}
 
 Report exactly what came back (copy values, do not invent any):
@@ -195,34 +202,43 @@ def research_prompt(task_type: str, provider: dict, target: str, schema: dict, f
     )
 
 
-def market_scout_prompt(country: str, country_name: str, known_domains: list[str], max_stores: int) -> str:
+def market_scout_prompt(country: str, country_name: str, known_domains: list[str], max_stores: int,
+                        affinity_hint: str = "") -> str:
     """Country onboarding, step 1: LIST the stores (no per-store testing: probing is done by our own code first,
     so Hermes tokens are only spent on stores that really return products)."""
     known = ", ".join(known_domains[:120]) or "none"
+    hint = (f"\nStore families that normally serve {country_name} after its own and the global stores: "
+            f"{affinity_hint}.") if affinity_hint else ""
     return f"""We are opening a PHYSICAL-PRODUCT shopping assistant for users in {country_name} ({country}). List the
 online stores a shopper there really uses, so we can search them. Be fast: use what you know, a quick web search
 only when unsure. Do NOT test stores one by one and do NOT run api-anything here.
 
-Cover three groups (balanced, most useful first):
-1. LOCAL e-commerce marketplaces and big retailers of {country_name}: electronics, supermarkets / home / DIY /
-   furniture, fashion, beauty, kids. kind = "local".
-2. LOCAL CLASSIFIEDS, because shoppers search for used items and cars (e.g. Avito in Morocco, Leboncoin in
-   France, Kleinanzeigen in Germany, OLX where it operates, Marktplaats, Subito, Dubizzle ...). kind = "local",
-   category "classifieds".
-3. GLOBAL stores that really ship to {country_name} (e.g. amazon.com, ebay.com, aliexpress.com, bestbuy.com...).
-   kind = "global"; set ships_to_country to true / false / null (null = unknown). Use the store's real
-   international domain, never another country's domain presented as local.
-
-Exclude: stock-photo / image sites, trading or crypto platforms, coupon-only sites, price-comparison sites that
-sell nothing, and anything that is not a shop for physical products (no movies, music, apps, services).
+Every store belongs to exactly ONE tier for {country_name} (in this priority order):
+1. LOCAL: e-commerce marketplaces and big retailers of {country_name} itself (electronics, supermarkets / home / DIY /
+   furniture, fashion, beauty, kids) AND LOCAL CLASSIFIEDS, because shoppers search for used items and cars (Avito
+   in Morocco, Leboncoin in France, Kleinanzeigen in Germany, OLX where it operates, Marktplaats, Subito, Dubizzle
+   ...). kind = "local", tier = "local".
+2. GLOBAL: international marketplaces on a `.com`-style domain that really ship to {country_name} (amazon.com,
+   ebay.com, aliexpress.com, alibaba.com, ...). kind = "global", tier = "global". Use the store's real international
+   domain, never another country's domain presented as global.
+3. REGIONAL AFFINITY: stores focused on a neighbouring / culturally close country that ship to {country_name}
+   (e.g. amazon.fr / cdiscount.com / fnac.com for francophone countries and the Maghreb, amazon.de / otto.de for
+   Austria / Switzerland, noon.com / amazon.ae for the Gulf, amazon.in for South Asia). kind = "global",
+   tier = "affinity" (they are registered as global markets because they are not stores OF {country_name}).
+{hint}
+For EVERY store say whether it ships to {country_name}: ships_to_country = true / false / null (null = unknown). A
+store that does not ship there must not be listed at all (false is only for a store you are unsure about).
+Exclude: stock-photo / image sites, trading or crypto platforms, coupon-only sites, price-comparison sites that sell
+nothing, and anything that is not a shop for physical products (no movies, music, apps, services).
 Already configured (skip these): {known}
-List at most {max_stores} stores in total. For each give a SEARCH URL pattern that works in a normal browser,
-with {{q}} where the search words go (e.g. https://www.example.com/search?q={{q}}). Keep the answer compact.
+List at most {max_stores} stores in total, local first, balanced across tiers. For each give a SEARCH URL pattern that
+works in a normal browser, with {{q}} where the search words go (e.g. https://www.example.com/search?q={{q}}). Keep
+the answer compact.
 
 Result JSON:
 {{"stores": [
   {{"name": "<store name>", "domain": "<registrable domain, e.g. jumia.ma>", "kind": "local" or "global",
-    "ships_to_country": true, "search_url": "https://<domain>/...{{q}}...", "language": "<ISO-2 language>",
-    "currency": "<ISO-3 currency>", "categories": ["electronics", "classifieds"],
+    "tier": "local" or "global" or "affinity", "ships_to_country": true, "search_url": "https://<domain>/...{{q}}...",
+    "language": "<ISO-2 language>", "currency": "<ISO-3 currency>", "categories": ["electronics", "classifieds"],
     "confidence": 0.0 to 1.0 (how sure you are the store exists, sells physical goods and this URL pattern works)}}
 ]}}"""

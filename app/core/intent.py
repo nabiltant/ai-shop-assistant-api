@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 # ------------------------------------------------------------------ budget / currency
-_CUR_WORDS = (r"€|\$|£|₹|eur(?:os?)?|usd|dollars?|bucks|gbp|pounds?|inr|rs\.?|rupees?|cad|ca\$|c\$")
+_CUR_WORDS = (r"€|\$|£|₹|eur(?:os?)?|usd|dollars?|bucks|gbp|pounds?|inr|rs\.?|rupees?|cad|ca\$|c\$|mad|dhs?|dirhams?")
 _BUDGET = re.compile(
     r"(?P<kw>under|below|less than|cheaper than|max(?:imum)?|up to|upto|<|budget(?: of| is)?|for|around|about|"
     r"within|unter|bis|moins de)\s*"
@@ -40,7 +40,8 @@ _AMOUNT = re.compile(
 _CURRENCY = {"€": "EUR", "eur": "EUR", "euro": "EUR", "euros": "EUR", "$": "USD", "usd": "USD", "dollar": "USD",
              "dollars": "USD", "bucks": "USD", "£": "GBP", "gbp": "GBP", "pound": "GBP", "pounds": "GBP",
              "₹": "INR", "inr": "INR", "rs": "INR", "rs.": "INR", "rupee": "INR", "rupees": "INR",
-             "cad": "CAD", "ca$": "CAD", "c$": "CAD"}
+             "cad": "CAD", "ca$": "CAD", "c$": "CAD", "mad": "MAD", "dh": "MAD", "dhs": "MAD", "dirham": "MAD",
+             "dirhams": "MAD"}
 
 # ------------------------------------------------------------------ schedule
 _SCHEDULE = re.compile(

@@ -27,6 +27,8 @@ from app.db.postgrest import db, eq, gte
 
 log = logging.getLogger(__name__)
 
+UNPRICED_MIN_ITEMS = 3  # relevant items without a single price -> the market counts a failure
+
 # Store choice per user lives in app/core/regions.py (re-exported here for older imports).
 __all__ = ["CURRENCY_REGION", "EUROZONE", "pick_providers", "shopping_region"]
 
@@ -205,9 +207,11 @@ class SearchRun:
 
     def _pick(self, providers: list[dict], country: str | None, currency: str, limit: int) -> list[dict]:
         """Stores for this search: the market rows of the user's country when there are any, else regions.py."""
+        lang = device_fetch.user_language(self.profile)  # CH / BE: the language picks the affinity order
         if not self.market_rows:
-            return pick_providers(providers, country, currency, limit)
-        sel = markets_mod.select_markets(providers, self.market_rows, country, currency, self.device, limit)
+            return pick_providers(providers, country, currency, limit, language=lang)
+        sel = markets_mod.select_markets(providers, self.market_rows, country, currency, self.device, limit,
+                                         language=lang)
         self.selection = sel
         return sel.providers
 
@@ -222,7 +226,7 @@ class SearchRun:
         so a product that an earlier, thinner wave put in the top 10 is removed again when better ones arrive."""
         async with self._rank_lock:
             products, offers = await repo.products_with_offers(self.product_ids)
-            ranked = ranking.rank(products, offers, self.providers_by_id, self.intent, self.currency)
+            ranked = ranking.rank(products, offers, self.providers_by_id, self.intent, self.currency, self.country)
             ranked = ranked[: ranking.result_cap()]  # belt and braces: never more than 10 cards
             if ranked:
                 await db.insert("search_results", [
@@ -350,9 +354,13 @@ class SearchRun:
         st = self._store_stats.get(spec.provider["id"]) or {"items": 0, "ok": 0}
         n, ok = st["items"], st["ok"]
         outcome = "ok" if ok else ("fail" if not n else "neutral")  # irrelevant products: no verdict on the store
+        if ok >= UNPRICED_MIN_ITEMS and not st.get("priced"):
+            # relevant products but not one price (Google Shopping in a country where its cards carry none):
+            # useless for a price comparison, so the market is demoted like any other failing one, per country
+            outcome = "fail"
         await markets_mod.record_market_result(
             spec.provider["id"], row["country"], outcome, items=n, relevance=(ok / n if n else None),
-            error=None if n else "no products", via=via)
+            error=("no priced products" if outcome == "fail" and n else None if n else "no products"), via=via)
 
     async def _explore(self, provider: dict, row: dict, query: str) -> None:
         """Exploration slot: probe ONE candidate / testing store of the user's country in parallel with the real
@@ -411,13 +419,14 @@ class SearchRun:
             counts["ok"] += int(relevant)
             self._raw_total += 1
             if self.selection and pid in self.selection.rows:  # market health bookkeeping
-                st = self._store_stats.setdefault(pid, {"items": 0, "ok": 0})
+                st = self._store_stats.setdefault(pid, {"items": 0, "ok": 0, "priced": 0})
                 st["items"] += 1
                 st["ok"] += int(relevant)
+                st["priced"] = st.get("priced", 0) + int(relevant and item.price is not None)
             if not relevant:
                 return
             try:
-                product, offer = await matching.upsert_item(item, spec.provider, self.currency)
+                product, offer = await matching.upsert_item(item, spec.provider, self.currency, self.country)
             except Exception as e:  # noqa: BLE001
                 log.warning("upsert failed for %s: %s", item.url, e)
                 return
@@ -515,9 +524,11 @@ class SearchRun:
         limit = max(len(self.providers), 1)
         if self.market_rows:
             cand = markets_mod.select_markets(self.providers, self.market_rows, self.profile.get("country"),
-                                              self.currency, self.device, limit).providers
+                                              self.currency, self.device, limit,
+                                              language=device_fetch.user_language(self.profile)).providers
         else:
-            cand = pick_providers(self.providers, self.profile.get("country"), self.currency, limit)
+            cand = pick_providers(self.providers, self.profile.get("country"), self.currency, limit,
+                                  language=device_fetch.user_language(self.profile))
         out = [p for p in cand if p["id"] not in self._used_ids]
         if self.device:  # server-blocked stores only when the phone can load them
             return [p for p in out if not device_fetch.server_blocked(p) or device_fetch.supported(p)]
@@ -735,7 +746,7 @@ class SearchRun:
             if not item:
                 missed.append(product["id"])
                 return
-            await apply_device_product(item, product_id=product["id"], offer_id=offer["id"])
+            await apply_device_product(item, product_id=product["id"], offer_id=offer["id"], country=self.country)
             self._schedule_rank()
             if len(item.get("images") or []) < cache.MIN_IMAGES:
                 missed.append(product["id"])  # the page gave few photos: let the server fill (it re-checks)
@@ -887,8 +898,9 @@ class SearchRun:
         # photos for the top cards that have none / only a thumbnail (e.g. search ops that return image: null)
         self._track(asyncio.create_task(self.fill_images(list(self.product_ids))), self._enrich_tasks)
         if self.message_id and self.product_ids:
-            _, offers = await repo.products_with_offers(self.product_ids)
-            n = sum(len(v) for v in offers.values())
+            prods, offers = await repo.products_with_offers(self.product_ids)
+            _, offers = ranking.drop_unshippable(prods, offers, self.providers_by_id, self.country)
+            n = sum(len(v) for v in offers.values())  # offers that don't ship to the user are not counted
             await writer.set_message(self.message_id, content=f"Comparing {n} offer{'s' if n != 1 else ''}…")
 
         # Answer as soon as the discover wave is in; details keep arriving live on the cards.
@@ -923,7 +935,8 @@ class SearchRun:
         await repo.bump_usage(self.user_id, searches=1, tokens=tokens)
 
 
-async def apply_device_product(item: dict, *, product_id: str, offer_id: str | None) -> None:
+async def apply_device_product(item: dict, *, product_id: str, offer_id: str | None,
+                               country: str | None = None) -> None:
     """A product page read by the phone (already validated) -> price / photos / specs / rating on the catalog.
     A price is only written with the currency the page itself showed (`currency_source`); an item whose currency
     could not be read has no price at all (device_fetch.clean_item), so nothing is ever priced by assumption."""
@@ -931,6 +944,8 @@ async def apply_device_product(item: dict, *, product_id: str, offer_id: str | N
         await matching.apply_enrichment("price", {k: item.get(k) for k in (
             "price", "original_price", "currency", "currency_source", "in_stock", "delivery_eta")},
             product_id=product_id, offer_id=offer_id)
+    if item.get("ships_to_user") is not None:  # the product page's shipping block is the most reliable signal
+        await matching.record_shipping(offer_id, country, item["ships_to_user"], item.get("shipping_text"))
     if item.get("images"):
         await matching.apply_enrichment("images", {"images": item["images"]}, product_id=product_id, offer_id=None)
     specs = {k: item.get(k) for k in ("brand", "model", "gtin", "description", "specs") if item.get(k)}

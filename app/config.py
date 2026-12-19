@@ -132,6 +132,7 @@ class Settings(BaseSettings):
     onboard_concurrency: int = 2  # stores set up in parallel during onboarding (1-2)
     onboard_refresh_days: int = 30  # discovery is re-run for a country this often
     onboard_max_stores_listed: int = 25  # stores Hermes is asked to list per country
+    provider_docs_enabled: bool = True  # per-store docs for agents (app/core/provider_docs.py, table provider_docs)
     markets_tick_batch: int = 6  # due markets re-checked per markets_tick run
 
     @field_validator("cors_origins", mode="before")

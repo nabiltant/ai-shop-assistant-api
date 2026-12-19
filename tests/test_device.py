@@ -236,7 +236,7 @@ def test_extractor_endpoint(client):
     assert r.headers["content-type"].startswith("application/javascript")
     v = r.headers["x-extractor-version"]
     assert len(v) == 12 and r.headers["etag"] == f'"{v}"' and "max-age" in r.headers["cache-control"]
-    assert "window" in r.text and "__SA_EXTRACT" in r.text and len(r.text) < 60_000
+    assert "window" in r.text and "__SA_EXTRACT" in r.text and len(r.text) < 80_000
     assert client.get("/v1/device/extractor.js", headers={"If-None-Match": f'"{v}"'}).status_code == 304
 
 
@@ -279,7 +279,13 @@ def test_build_job_morocco():
     assert {"name": "sp-cdn", "value": '"L5Z9:MA"', "domain": ".amazon.fr", "path": "/"} in amz["cookies"]
     assert amz["headers"]["Accept-Language"] == "fr-FR,fr;q=0.9,ar;q=0.8,en;q=0.7"
     ebay = df.build_job(BY_ID["ebay"], p, query="earbuds")
-    assert ebay["url"] == "https://www.ebay.fr/sch/i.html?_nkw=earbuds" and ebay["currency"] == "EUR"
+    # no eBay site of its own: the GLOBAL ebay.com (the French site is affinity: a regional `ebay_fr` store)
+    assert ebay["url"] == "https://www.ebay.com/sch/i.html?_nkw=earbuds" and ebay["currency"] == "USD"
+    ebay_fr = df.build_job({"id": "ebay_fr", "domain": "ebay.fr", "country": "FR"}, p, query="earbuds")
+    assert ebay_fr["url"] == "https://www.ebay.fr/sch/i.html?_nkw=earbuds" and ebay_fr["currency"] == "EUR"
+    amz_global = df.build_job(BY_ID["amazon_com"], p, query="earbuds")
+    assert amz_global["url"] == "https://www.amazon.com/s?k=earbuds&language=en_US" and amz_global["currency"] == "MAD"
+    assert {"name": "sp-cdn", "value": '"L5Z9:MA"', "domain": ".amazon.com", "path": "/"} in amz_global["cookies"]
     g = df.build_job(BY_ID["google_shopping"], p, query="earbuds")
     # Google Shopping prices Morocco in EUR whatever we ask: the job says so instead of promising MAD
     assert g["url"] == "https://www.google.com/search?tbm=shop&q=earbuds&hl=fr&gl=ma&cr=countryMA"
@@ -334,7 +340,9 @@ def test_plan_search_allows_blocked_stores_and_dedupes_amazon():
     provs, jobs = df.plan_search(PROVIDERS, _profile("MA", "MAD"), "MAD", 5, "earbuds")
     ids = [p["id"] for p in provs]
     assert "aliexpress" in ids and "aliexpress" in jobs  # server-blocked, reachable through the phone
-    assert sum(1 for j in jobs.values() if "amazon" in j["allowed_host"]) <= 1
+    # Morocco: the GLOBAL amazon.com store and the FRENCH-affinity amazon.fr store, one job each (never twice a page)
+    assert sorted(j["allowed_host"] for j in jobs.values() if "amazon" in j["allowed_host"]) in (
+        ["amazon.com"], ["amazon.com", "amazon.fr"], ["amazon.fr"])
     assert "walmart" not in ids and "mediamarkt_de" not in ids
 
 
@@ -571,8 +579,8 @@ def test_test_endpoint_reports_what_each_store_was_asked_for(client, fake):
     by = {j["provider_id"]: j for j in r.json()["jobs"]}
     assert by["amazon_de"]["requested_currency"] == "MAD" and by["amazon_de"]["currency_honoured"] is True
     assert by["amazon_de"]["user_language"] == "fr" and by["amazon_de"]["requested_language"] == "fr"
-    # eBay France and Google Shopping cannot serve MAD: the app can say so before the page even loads
-    assert by["ebay"]["requested_currency"] == "EUR" and by["ebay"]["currency_honoured"] is False
+    # eBay (the global .com site for Morocco) and Google Shopping cannot serve MAD: the app can say so up front
+    assert by["ebay"]["requested_currency"] == "USD" and by["ebay"]["currency_honoured"] is False
     assert by["google_shopping"]["requested_currency"] == "EUR"
     assert by["google_shopping"]["currency_honoured"] is False
 

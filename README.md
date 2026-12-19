@@ -59,6 +59,7 @@ Simple CRUD (saved products, tracking, notifications, profile) goes **directly f
 | `metadata` | when | next step |
 |---|---|---|
 | `{"type": "chat", "quick_replies": ["Find wireless headphones", "Best laptop under €800", ...]}` | greetings, thanks, small talk, general questions, and **answers about the previous research** (see Follow-ups) | none |
+| `{"type": "chat", "guidance": "clarify", "clarify": {"term", "question", "options": [{"label", "query"}], "skip": {"label", "query"}, "step", "max_steps": 2, "kind": "options" \| "budget", "lang", "original", "collected": {"budget"?, "currency"?, "query"?, "must_have"?, "recipient"?}, "parent", "repeats"}, "quick_replies": [...]}` | a vague word ("oil", "charger", "case", "cable"...), a broad category ("laptop", "phone", "shoes", "headphones", "tv") or a gift request: ONE clarifying question with tappable options that are real product phrases (the last quick reply is "Just search") | none: the user's next message / quick-reply tap is resolved against the pending clarification (option, free text like "for my toyota diesel", "any", "you decide", "why?", a budget) and becomes a `research_offer` for the refined phrase (max 2 clarifying turns, see `app/core/dialogue.py`, `app/core/ambiguity.py`) |
 | `{"type": "chat", "action": {"kind": "track", "product_id": "<uuid>"}, "quick_replies": [...]}` | "Track price" / "alert me when it drops" after a research: the app can highlight / open the Track button of that product (text: "Tap **Track** on …") | optional: the app tracks `product_id` like the card's Track button |
 | `{"type": "chat", "compare": {...}, "quick_replies": [...]}` | "Compare top 2 / top 3 / 1 and 3" after a research: a short text + **structured data for a comparison table with images** (shape below) | the app renders `compare`; the text is the intro + verdict |
 | `{"type": "research_offer", "state": "pending", "offer": {"query", "title", "budget_max", "currency", "category", "must_have": [], "brands": [], "exclude_brands": [], "refines"?: "cheaper", "intent": {...}}}` | the message is about a product, or refines the previous research ("cheaper options", "other brands", …) | `POST /v1/messages/{id}/research` → `state` becomes `accepted` (+ `search_id`) or `declined` |
@@ -272,41 +273,81 @@ compatibility layer only accepts a strict `json_schema` there): JSON is requeste
 tolerantly. Anthropic notes its OpenAI-compatible layer is meant mainly for testing/comparing models; it works
 for this use, and the native Messages API would be the long-term option. Check `GET /health` -> `llm_model`.
 
-**Stores per user** (`app/core/regions.py`): the profile `country` (ISO-2, set in the app) is the source of truth.
-When it is empty, the profile currency points to a region (EUR -> DE, USD -> US, GBP -> GB, INR -> IN,
-CAD -> CA, MAD -> MA, DZD -> DZ, TND -> TN, AED -> AE, SAR -> SA, ...). Stores are picked in this order
-(`*` = global stores, `providers.country` null: AliExpress, eBay, ...; `ANY` = every other store); stores of regions
-not listed are skipped, blocked / failed stores are always skipped, at most `MAX_PROVIDERS_PER_SEARCH`.
-**Never one store only**: when fewer than 2 stores qualify, the other usable stores are added. **Mixing**: when
-more stores qualify than the limit, one store per region comes first (e.g. AliExpress + Amazon DE + Amazon FR),
-then the rest by preference, so AliExpress can't take every slot. Countries without a store of their own
-(MA, DZ, TN, EG, ...) fall back to nearby stores (never far ones such as amazon.in / amazon.ca: a far store is only
-added, one at a time, when fewer than 2 stores exist at all): Amazon DE results are fine there: the link is localized to the
-user's Amazon marketplace by ASIN (`/v1/go`), offers are stored in the store's own currency (a DE store -> EUR,
-shown as "€4.19" to a MAD user; global stores -> the user's currency) and compared in EUR-equivalent
-(`fx.to_eur`, live rates, see "Exchange rates") for ranking, badges and "cheapest"/compare:
+**Store tiers and the affinity map** (`app/core/regions.py`, same rule for EVERY country): the profile `country`
+(ISO-2, set in the app) is the source of truth; when it is empty, the profile currency points to a region (EUR -> DE,
+USD -> US, GBP -> GB, INR -> IN, CAD -> CA, MAD -> MA, DZD -> DZ, TND -> TN, AED -> AE, SAR -> SA, ...). A user gets,
+in this priority order:
 
-| User country | Store regions, in order |
+1. **LOCAL** - stores of the user's own country (`providers.country == country`), plus `LOCAL_ALIASES` where another
+   country's stores are home (AT -> DE, LI -> DE, IE -> GB, MC -> FR, LU -> FR + DE). Once onboarded: Avito / Jumia
+   for Morocco, Leboncoin for France, ...
+2. **GLOBAL** - international `.com`-style marketplaces (`providers.country` null: AliExpress, eBay, Google Shopping,
+   ...) plus the `.com` Amazon store (`amazon_com`) for every country that has no Amazon store of its own in the
+   pool (a Moroccan user gets amazon.com here; a Japanese user's `amazon_com` job loads amazon.co.jp).
+3. **REGIONAL AFFINITY** - stores of the "families" close to the country (`AFFINITY`, closest first): the French sites
+   (amazon.fr, cdiscount, fnac, ...) are focused on France, so they serve francophone / nearby countries and not
+   everyone. Countries with big local stores (US, DE, FR, GB, ES, IT, JP, AU, BR, TR, ...) have an empty / tiny list:
+   local stores dominate there.
+
+| Country | Affinity families after local + global (`regions.AFFINITY`) |
 |---|---|
-| MA | `*`, FR, ES, DE, IT, NL, then AE, GB only if fewer than 3 stores qualified (never IN / CA / US / AU / ...) |
-| DZ | `*`, FR, ES, DE, IT, NL, then AE, GB only if fewer than 3 stores qualified |
-| TN | `*`, FR, DE, ES, IT, NL, then AE, GB only if fewer than 3 stores qualified |
-| EG | `*`, AE, DE, FR, IT, ES, NL, then GB only if fewer than 3 stores qualified |
-| DE | DE, `*` |
-| AT / CH | AT / CH, DE, `*` |
-| FR | FR, `*` |
-| BE | BE, FR, `*` |
-| LU | LU, FR, DE, `*` |
-| NL | NL, DE, `*` |
-| ES / IT | own, `*` |
-| GB | GB, `*` |
-| IE | IE, GB, `*` |
-| US / CA / IN / AE | own, `*` |
-| SA | SA, AE, `*` |
-| no country, currency EUR | DE, `*`, any euro-area store |
-| other euro-area country | own, `*`, DE, FR |
-| any other country | own, `*`, US (+ any other store when that leaves a single one) |
-| nothing known | `*`, US |
+| MA | FR, ES, DE, IT |
+| DZ | FR, ES, DE |
+| TN | FR, IT, DE |
+| SN CI CM ML BF NE TG BJ GN MG CD CG GA DJ MR TD CF KM BI RW HT | FR |
+| BE | FR, NL, DE (language `nl`: NL, FR, DE; `de`: DE, NL, FR) |
+| CH | DE, FR, IT (language `fr`: FR, DE, IT; `it`: IT, DE, FR) |
+| DE AT LI FR GB IE ES IT US BR JP AU AE TR IN SG RU LU | none (local stores dominate; AT / LI -> DE, IE -> GB, LU -> FR + DE are local aliases) |
+| NL | DE, BE |
+| SE / NO / DK / FI / IS | DE (SE), SE + DE (NO), DE + SE (DK), SE + DE (FI), DE + GB (IS) |
+| PL / EE / LV / LT | DE (+ PL for the Baltics) |
+| CZ SK HU RO BG HR SI RS BA MK AL ME XK | DE, PL |
+| UA | PL, DE |
+| GR | DE, IT |
+| CY | GR, GB, DE |
+| MT | IT, GB |
+| PT / AD | ES (AD: ES, FR) |
+| MX | US, ES |
+| AR CL CO PE UY PY BO EC VE CR PA GT HN SV NI DO CU | ES, US |
+| CA / PR | US |
+| SA | AE |
+| KW QA BH OM | AE, SA |
+| EG, JO LB IQ SY PS YE LY SD | AE, SA |
+| IL | US, GB |
+| PK BD LK NP BT MV | IN, AE |
+| MY ID TH VN PH BN KH LA MM | SG |
+| HK | SG, JP |
+| TW | JP, SG |
+| KR | JP |
+| NZ FJ PG | AU |
+| ZA | GB |
+| NG GH KE UG TZ ZM ZW ET NA BW MU | GB, AE |
+| KZ / UZ | TR, AE |
+| any other country | none (local + global only; euro-area countries not listed: DE, FR) |
+
+**Which Amazon / eBay site a job loads** (`regions.amazon_host` / `ebay_host`, used by `device_fetch.build_job`):
+the user's own site when the country has one (US amazon.com, CA .ca, GB .co.uk, DE / AT / CH .de, FR / MC / LU .fr,
+ES / PT .es, IT, NL, PL, SE, TR, EG, AE, SA, IN, JP, AU, SG, BE .com.be, BR, MX; eBay: US, CA, GB, IE, DE, AT, CH, FR,
+ES, IT, NL, PL, AU, SG, BE / LU / MC -> ebay.fr, PT -> ebay.es); otherwise the **global** site (`amazon.com` for the
+`amazon_com` store, `ebay.com` for the country-less `ebay` store), and a **regional** store (provider country set:
+`amazon_de`, `ebay_fr`, ...) gets the site of the user's first affinity family that has one (Morocco: amazon.fr).
+Result: a Moroccan user searches amazon.com + amazon.fr + ebay.com (+ AliExpress), a German one amazon.de + ebay.de
+only; stores that resolve to the same page are loaded once. AliExpress always gets the user's country / currency /
+language cookies (`aep_usuc_f`). Links: `/v1/go` keeps an Amazon link that is already on a site that serves the
+user (Morocco: amazon.com and amazon.fr) and rewrites any other marketplace by ASIN.
+
+**Selection** (`regions.pick_providers` without market rows, `markets.select_markets` with them): tiers are
+interleaved so every search mixes local and global stores, affinity stores take at most `limit // 3` slots (1 for
+big local markets) and fill the rest only when local + global give fewer stores; the result is ordered local ->
+global -> affinity. Blocked / failed stores are skipped (blocked ones come back only through the phone path),
+**markets known not to ship to the country (`provider_markets.ships_to_country = false`) are skipped**, and
+"never one store only" still applies. The table below is the legacy `REGION_PREFERENCES` tail (stores used only when
+fewer than 3 stores qualified before it): MA / DZ / TN then AE, GB; EG then GB. Far stores (IN, CA, US, AU, ...)
+are only added, one at a time, when fewer than 2 stores exist at all.
+
+Offers are stored in the store's own currency (a DE store -> EUR, shown as "EUR 4.19" to a MAD user; global stores
+-> the page's own currency) and compared in EUR-equivalent (`fx.to_eur`, live rates, see "Exchange rates") for
+ranking, badges and "cheapest" / compare.
 
 If no store matches at all, every enabled store is used (better some results than none). Research progress and
 answers mention the country only generically ("Scanning 4 trusted stores for you in Morocco…"), never a store.
@@ -322,7 +363,7 @@ client-side; keep both in sync:
 | anything else (incl. amazon search pages, `amzn.to`) | unchanged |
 
 Amazon marketplace per country: US amazon.com · CA amazon.ca · MX amazon.com.mx · BR amazon.com.br ·
-GB/UK/IE amazon.co.uk · DE/AT/CH/LI amazon.de · FR/MC/LU amazon.fr · BE amazon.com.be · **MA/DZ/TN amazon.fr** ·
+GB/UK/IE amazon.co.uk · DE/AT/CH/LI amazon.de · FR/MC/LU amazon.fr · BE amazon.com.be · **MA/DZ/TN amazon.fr** (default for a foreign ASIN link; a link already on amazon.com / amazon.fr stays, see above) ·
 ES/PT amazon.es · IT amazon.it · NL amazon.nl · PL amazon.pl · SE amazon.se · TR amazon.com.tr · EG amazon.eg ·
 AE amazon.ae · SA amazon.sa · IN amazon.in · JP amazon.co.jp · AU amazon.com.au · SG amazon.sg ·
 every other country amazon.com. `/v1/go` uses the profile country, or the currency's region when it is empty.
@@ -454,18 +495,59 @@ repo (DB: migration `20261218000000_device_fetch.sql`). Code: `app/core/device_f
   app in the heartbeat), `DEVICE_FETCH_MAX_ATTEMPTS` (2), `DEVICE_FETCH_IMAGES_FIRST` (true),
   `DEVICE_FETCH_USER_AGENT` ("").
 
+### Shipping to the user's country
+
+Offers are shared by all users, so what a phone sees about shipping is stored **per country**
+(`offers.ships_to`, migration `20261222000000_shipping_docs.sql`):
+`{"MA": {"ok": false, "at": "<iso>", "text": "Does not ship to Morocco"}, "US": {"ok": true, ...}}`.
+
+- **Reading it**: `extractor.js` reads the shipping / delivery signal from the page the user's phone loaded (stores
+  render their own "ships to your location" state there): eBay search cards (delivery cost / free / "Does not ship
+  to") and the item page's shipping block (`ebay_product`), Amazon cards and product pages ("cannot be shipped to
+  your selected delivery location", `#exports_desktop_undeliverable_buybox`, delivery date lines), AliExpress
+  product pages ("Ship to", "Cannot ship", "not available in your country"). Cues are language-agnostic
+  (EN / FR / DE / ES / IT / AR); a negative cue always beats a positive one. Each item gets `ships_to_user`
+  (true / false / null) and `shipping_text`.
+- **Storing it**: `matching.upsert_item(item, provider, currency, country)` merges the answer into
+  `offers.ships_to[country]` (other countries stay; no answer = nothing written); product jobs refresh it
+  (`matching.record_shipping`). Both tolerate the column being missing (first rejected write drops it).
+- **Using it**: `ranking.rank(..., country)` **drops offers whose `ships_to[user country]` is false** (a product left
+  without offers disappears; "Comparing N offers" doesn't count them), **ranks unknown ones lower**
+  (`UNKNOWN_SHIP_FACTOR` 0.92, never hidden; stores of the user's own country count as shipping) and the reason text
+  adds "+<cost> shipping" when the cost is known. At market level `provider_markets.ships_to_country=false` keeps
+  a store out of the selection.
+- **Google Shopping**: prices are read from classes, `aria-label`s and price-looking leaf spans (never struck-through
+  ones); the redirect URL stays the item `url`, the real merchant URL is decoded into `merchant_url`. A market whose
+  relevant items carry no price at all (>= 3 relevant items, none priced) counts as a failure for THAT country, so the
+  normal health machine demotes it there (no country is special-cased).
+
+## Store documentation for agents
+
+`app/core/provider_docs.py` keeps one doc per store in `provider_docs` (markdown + JSON), generated from live state:
+domain, family, how it loads (phone extractor id / server), every market (kind, tier, status, path, shipping verdict,
+search URL template, health, last error), languages / currencies the phones really got per country
+(`device_fetch_jobs`), shipping coverage (`offers.ships_to`), api-anything operations and known quirks (bot checks,
+consent pages). It is rebuilt after onboarding, setup / test runs and whenever a market changes status (debounced to
+one rebuild a minute); a short version of the relevant docs is added to the Hermes learn / test prompts. Admin
+(`X-Admin-Key`): `GET /v1/admin/providers/docs` (index, `?refresh=true` rebuilds all) and
+`GET /v1/admin/providers/{id}/doc` (markdown; `?format=json` for the data, `?refresh=true` to rebuild first).
+`PROVIDER_DOCS_ENABLED=false` turns it off. Tolerant to the table being missing.
+
 ## Self-learning store markets
 
-Stores are data, not code: every user gets stores that are **local to their country** plus **global** ones
-(a US user: amazon.com / ebay.com / bestbuy, never amazon.fr; a Moroccan user: the nearest-region Amazon
-(amazon.fr), global stores and, once discovered, Moroccan stores), and the list keeps growing and healing itself.
+Stores are data, not code: every user gets **local** stores of their country, then **global** ones, then
+**regional-affinity** ones (see "Store tiers and the affinity map"): a US user amazon.com / ebay.com / bestbuy, never
+amazon.fr; a Moroccan user Moroccan stores once discovered, then amazon.com / ebay.com / AliExpress, then amazon.fr
+(the French family); and the list keeps growing and healing itself.
 At most 10 products per search (ranking) is unchanged; the store count per search is `MAX_PROVIDERS_PER_SEARCH`.
 
 **Flow**
 1. *First search from a country works immediately* with the stores that already exist (seeded markets / regions).
 2. In the background `onboard_country(country)` (arq job, queued once, `_job_id=onboard:<CC>` + the
-   `country_onboarding` row as lock) asks Hermes for the country's local and global stores (only a list: domain,
-   kind, ships-to-country, search URL with `{q}`), registers them as `providers` (enabled, `needs_proxy`,
+   `country_onboarding` row as lock) asks Hermes for the country's stores (only a list: domain,
+   kind local | global, **tier** local | global | affinity, ships-to-country, search URL with `{q}`; an affinity store
+   of another country is registered as a `global` market row of THIS country with `[affinity]` in its notes, so its
+   health and shipping are tracked per country; stores that don't ship there are not listed), registers them as `providers` (enabled, `needs_proxy`,
    `setup_status='pending'`) + `provider_markets` rows (`candidate`), probes each one cheaply (a phone of that
    country when one is online, plain server HTTP through the country proxy; 0 tokens) and only for stores that
    return products runs Hermes/api-anything learn + test (`agent.setup.setup_provider`). Verified stores become
@@ -481,11 +563,12 @@ At most 10 products per search (ranking) is unchanged; the store count per searc
    `ONBOARD_REFRESH_DAYS`, default 30) and about hourly re-learns broken api-anything operations (`repair_tick`).
 
 **Selection** (`app/core/markets.py: select_markets`): rows of the user's country + `*` (global). Local ACTIVE and
-global ACTIVE markets are interleaved (local first), so both kinds get a slot; `blocked`/`dead` markets only when
+global ACTIVE markets (plus the `.com` Amazon store) are interleaved (local first), so both kinds get a slot; affinity
+stores (rows of kind `global` for the country, or the `AFFINITY` families from `regions.py`) fill at most `limit // 3`
+slots and the rest only when local + global are short; final order local -> global -> affinity -> filler; `blocked`/`dead` markets only when
 the user's phone is online and the market's `via` is `device`/`both`; `ships_to_country=false` is skipped;
 `degraded` (and `testing` markets seeded from a `partial` setup) only fill up to 3 stores. A country without local
-markets takes its nearest-region stores from `regions.py` (all of them); with local markets one nearby store is
-kept. No rows / table missing / nothing usable -> the old `regions.pick_providers` list. Stores without a dedicated
+markets takes all its affinity stores from `regions.py`; with local markets one affinity store is kept. No rows / table missing / nothing usable -> the old `regions.pick_providers` list. Stores without a dedicated
 phone extractor are loaded with the `generic` extractor from the market's `search_url_template`.
 
 **Health** (`record_market_result`; thresholds are constants in `markets.py`):
@@ -517,7 +600,8 @@ API logs one warning and keeps using `regions.py`.
 
 **Admin** (`X-Admin-Key`): `GET /v1/admin/markets?country=MA` lists the markets that serve that country (its own +
 global) with status / via / counters, and the onboarding rows; `POST /v1/admin/markets/onboard {"country": "MA"}`
-forces a discovery run (202; `queued:false` when one is already pending or running).
+forces a discovery run (202; `queued:false` when one is already pending or running). Store docs:
+`GET /v1/admin/providers/docs`, `GET /v1/admin/providers/{id}/doc` (see "Store documentation for agents").
 
 ## Production
 

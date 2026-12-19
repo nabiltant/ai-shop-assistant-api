@@ -25,14 +25,17 @@ Contract with the app: `docs/smart-browsing.md` in the Expo repo; DB: `device_fe
 
 Per-store URL / cookie rules (best effort, not verified against every live store; the app's "Test smart browsing"
 screen shows what each store really served):
-  - Amazon family: user's marketplace from links.AMAZON_MARKETPLACE (MA -> amazon.fr). Search
+  - Amazon family: the site comes from regions.amazon_host (store tiers: own marketplace, else the GLOBAL
+    amazon.com for the `amazon_com` store and the nearest AFFINITY family's site for a regional store: Morocco
+    gets amazon.com AND amazon.fr, a German user amazon.de only). Search
     `https://www.<host>/s?k=<q>&language=<ll_CC>`, product `https://www.<host>/dp/<ASIN>?language=<ll_CC>`.
     Cookies on `.<host>`: `i18n-prefs=<CUR>` (Amazon Currency Converter display currency) and `lc-<site>=<ll_CC>`.
     `language` falls back to the marketplace's own language when it doesn't offer the user's.
   - AliExpress: `https://www.aliexpress.com/w/wholesale-<q-dashed>.html?SearchText=<q>`, cookies on
     `.aliexpress.com`: `aep_usuc_f=site=<site>&c_tp=<CUR>&region=<CC>&b_locale=<ll_CC>`, `intl_locale=<ll_CC>`.
-  - eBay: the country site (MA/DZ/TN/BE/LU -> ebay.fr, AT -> ebay.at, ...) `/sch/i.html?_nkw=<q>`; prices in the
-    site currency (eBay converts foreign listings itself).
+  - eBay: regions.ebay_host: the country's own site (US ebay.com, DE ebay.de, AT ebay.at, ...), else the GLOBAL
+    ebay.com (Morocco), a regional store (`ebay_fr`, provider country set) the affinity family's site.
+    `/sch/i.html?_nkw=<q>`; prices in the site currency (eBay converts foreign listings itself).
   - Google Shopping: `https://www.google.com/search?tbm=shop&q=<q>&hl=<ll>&gl=<cc>`.
   - Walmart / Best Buy: US users only (`intl=nosplash` + `intl_splash=false` cookie skip Best Buy's country page).
   - MediaMarkt: DE -> mediamarkt.de, AT -> mediamarkt.at. OTTO: DE only.
@@ -49,13 +52,22 @@ import re
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib.parse import quote, quote_plus, urljoin, urlparse
+from urllib.parse import parse_qs, quote, quote_plus, urljoin, urlparse
 
 from app.config import get_settings
 from app.core import fx, relevance
 from app.core.executors.page_images import _LD_JSON, _meta_images, normalize
-from app.core.links import _ALI_ID, _ASIN, amazon_domain
-from app.core.regions import EUROZONE, STORE_CURRENCY, cc, pick_providers, shopping_region
+from app.core.links import _ALI_ID, _ASIN
+from app.core.regions import (
+    EUROZONE,
+    STORE_CURRENCY,
+    amazon_host,
+    amazon_hosts,
+    cc,
+    ebay_host,
+    pick_providers,
+    shopping_region,
+)
 from app.core.schemas import clean_images, parse_count, parse_currency, parse_price, parse_rating
 from app.db import repo
 from app.db.postgrest import db, in_
@@ -208,15 +220,11 @@ ALI_SITE = {"en": "glo", "fr": "fra", "de": "deu", "es": "esp", "it": "ita", "pt
 ALI_LOCALE = {"en": "en_US", "fr": "fr_FR", "de": "de_DE", "es": "es_ES", "it": "it_IT", "pt": "pt_BR",
               "ru": "ru_RU", "nl": "nl_NL", "ar": "ar_MA", "tr": "tr_TR", "ja": "ja_JP", "ko": "ko_KR",
               "pl": "pl_PL", "he": "he_IL"}
-EBAY_SITE = {"US": "ebay.com", "GB": "ebay.co.uk", "IE": "ebay.ie", "DE": "ebay.de", "AT": "ebay.at",
-             "CH": "ebay.ch", "FR": "ebay.fr", "BE": "ebay.fr", "LU": "ebay.fr", "MC": "ebay.fr", "MA": "ebay.fr",
-             "DZ": "ebay.fr", "TN": "ebay.fr", "ES": "ebay.es", "PT": "ebay.es", "IT": "ebay.it", "NL": "ebay.nl",
-             "PL": "ebay.pl", "CA": "ebay.ca", "AU": "ebay.com.au", "SG": "ebay.com.sg"}
 EBAY_LOCALE = {"ebay.com": ("en", "USD"), "ebay.co.uk": ("en", "GBP"), "ebay.ie": ("en", "EUR"),
                "ebay.de": ("de", "EUR"), "ebay.at": ("de", "EUR"), "ebay.ch": ("de", "CHF"),
                "ebay.fr": ("fr", "EUR"), "ebay.es": ("es", "EUR"), "ebay.it": ("it", "EUR"),
                "ebay.nl": ("nl", "EUR"), "ebay.pl": ("pl", "PLN"), "ebay.ca": ("en", "CAD"),
-               "ebay.com.au": ("en", "AUD"), "ebay.com.sg": ("en", "SGD")}
+               "ebay.com.au": ("en", "AUD"), "ebay.com.sg": ("en", "SGD"), "ebay.be": ("fr", "EUR")}
 NIKE_PATH = {"US": ("", "en", "USD"), "GB": ("gb", "en", "GBP"), "FR": ("fr", "fr", "EUR"),
              "DE": ("de", "de", "EUR"), "AT": ("at", "de", "EUR"), "ES": ("es", "es", "EUR"),
              "IT": ("it", "it", "EUR"), "NL": ("nl", "nl", "EUR"), "BE": ("be", "fr", "EUR"),
@@ -357,7 +365,7 @@ def _build_job(provider: dict, profile: dict, kind: str = "search", *, query: st
     ext = SEARCH_EXTRACTOR[fam]
 
     if fam == "amazon":
-        host = amazon_domain(country)
+        host = amazon_host(country, provider.get("country"), lang)
         tag = _amazon_lang(host, lang)
         return _job(provider, kind, f"https://www.{host}/s?k={quote_plus(q)}&language={tag}", host, ext, country,
                     cur, tag[:2], _amazon_cookies(host, tag, cur, country))
@@ -368,7 +376,7 @@ def _build_job(provider: dict, profile: dict, kind: str = "search", *, query: st
                     f"{quote_plus(q)}", "aliexpress.com", ext, country, cur, tag[:2],
                     _ali_cookies(tag, lang, cur, country))
     if fam == "ebay":
-        host = EBAY_SITE.get(country or "", "ebay.com")
+        host = ebay_host(country, provider.get("country"), lang)
         site_lang, site_cur = EBAY_LOCALE.get(host, ("en", "USD"))
         return _job(provider, kind, f"https://www.{host}/sch/i.html?_nkw={quote_plus(q)}", host, ext, country,
                     site_cur, site_lang)
@@ -450,7 +458,9 @@ def _product_job(fam: str, provider: dict, profile: dict, url: str | None) -> di
         m = _ASIN.search(u.path)
         if not m:
             return None
-        host = amazon_domain(country)
+        host = u.hostname.lower().removeprefix("www.")
+        if host not in amazon_hosts(country, lang):  # the offer's own site when the search loaded it for this user
+            host = amazon_host(country, provider.get("country"), lang)
         tag = _amazon_lang(host, lang)
         return _job(provider, "product", f"https://www.{host}/dp/{m.group(1).upper()}?language={tag}", host, ext,
                     country, cur, tag[:2], _amazon_cookies(host, tag, cur, country))
@@ -477,7 +487,8 @@ def plan_search(providers: list[dict], profile: dict, currency: str, limit: int,
     amazon_com both -> amazon.fr for a Moroccan user) are loaded once."""
     pool = [{**p, "setup_status": None} if supported(p) and server_blocked(p) else p for p in providers]
     by_id = {p["id"]: p for p in providers}
-    pick = picker or pick_providers  # picker(pool, country, currency, limit): the data-driven markets selection
+    lang = user_language(profile)
+    pick = picker or (lambda pl, c, cur, n: pick_providers(pl, c, cur, n, language=lang))  # markets selection
     chosen = [by_id[p["id"]] for p in pick(pool, profile.get("country"), currency, limit)]
     # stores that can't serve this country's currency go last (Google Shopping answers a Moroccan shopper in EUR)
     low = {"google_shopping"} if cc(profile.get("country")) in GOOGLE_FOREIGN_CURRENCY else set()
@@ -751,6 +762,29 @@ def _currency_of(raw: dict, page_currency: str | None, page_source: str | None) 
 _MEDIA_URL = relevance.MEDIA_URL
 
 
+def merchant_url(url: str | None) -> str | None:
+    """The real merchant URL inside a Google redirect (`google.com/url?q=...`, `/goto?url=...`, `&adurl=`), or None.
+    Only https URLs on a different public host are returned; the redirect itself stays the item's `url`."""
+    try:
+        u = urlparse(url or "")
+    except ValueError:
+        return None
+    if not u.hostname or family_of_host(u.hostname) != "google":
+        return None
+    for key in ("url", "q", "adurl", "dest"):
+        for v in parse_qs(u.query).get(key, []):
+            t = _abs(v, "")
+            if t and family_of_host(_host(t)) != "google" and _host(t):
+                return t
+    return None
+
+
+def _ships(raw: dict) -> bool | None:
+    """`ships_to_user` as the phone read it from the page the user's own phone loaded (true / false / unknown)."""
+    v = raw.get("ships_to_user")
+    return v if isinstance(v, bool) else None
+
+
 def clean_item(raw: Any, *, base: str, allowed_host: str, page_currency: str | None,
                page_currency_source: str | None = None) -> dict | None:
     """One item from the phone -> a DiscoverItem-compatible dict, or None when it must be dropped."""
@@ -794,7 +828,9 @@ def clean_item(raw: Any, *, base: str, allowed_host: str, page_currency: str | N
         "currency_source": currency_source, "original_price": original,
         "image": images[0] if images else None, "images": images, "rating": rating,
         "review_count": count if count is not None and count >= 0 else None, "in_stock": in_stock,
-        "delivery_eta": _str(raw.get("delivery_eta"), 120), "brand": _str(raw.get("brand"), 120),
+        "delivery_eta": _str(raw.get("delivery_eta"), 120), "ships_to_user": _ships(raw),
+        "shipping_text": _str(raw.get("shipping_text"), 160),
+        "merchant_url": _abs(raw.get("merchant_url"), base) or merchant_url(url), "brand": _str(raw.get("brand"), 120),
         "model": _str(raw.get("model"), 120), "gtin": gtin if gtin and re.fullmatch(r"\d{8,14}", gtin) else None,
         "specs": specs, "description": _str(raw.get("description"), 2000),
     }

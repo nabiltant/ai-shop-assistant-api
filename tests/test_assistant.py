@@ -317,17 +317,17 @@ PROVS = [
 
 
 @pytest.mark.parametrize(("country", "currency", "expected"), [
-    # MA: global, FR, ES, DE, then any other store (never AliExpress/eBay alone)
-    ("MA", "MAD", ["aliexpress", "ebay", "amazon_fr", "cdiscount", "amazon_es", "amazon_de"]),
-    (None, "MAD", ["aliexpress", "ebay", "amazon_fr", "cdiscount", "amazon_es", "amazon_de"]),
-    ("DZ", "EUR", ["aliexpress", "ebay", "amazon_fr", "cdiscount", "amazon_es", "amazon_de"]),
-    ("TN", None, ["aliexpress", "ebay", "amazon_fr", "cdiscount", "amazon_de", "amazon_es"]),
-    ("EG", "EGP", ["aliexpress", "ebay", "amazon_ae", "amazon_de", "amazon_fr", "cdiscount", "amazon_es"]),
+    # MA: no local store -> GLOBAL (AliExpress, eBay, the .com Amazon) first, then the affinity families FR, ES, DE
+    ("MA", "MAD", ["aliexpress", "ebay", "amazon_com", "amazon_fr", "cdiscount", "amazon_es", "amazon_de"]),
+    (None, "MAD", ["aliexpress", "ebay", "amazon_com", "amazon_fr", "cdiscount", "amazon_es", "amazon_de"]),
+    ("DZ", "EUR", ["aliexpress", "ebay", "amazon_com", "amazon_fr", "cdiscount", "amazon_es", "amazon_de"]),
+    ("TN", None, ["aliexpress", "ebay", "amazon_com", "amazon_fr", "cdiscount", "amazon_de"]),
+    ("EG", "EGP", ["aliexpress", "ebay", "amazon_com", "amazon_ae"]),
     ("DE", "EUR", ["amazon_de", "aliexpress", "ebay"]),
     ("AT", "EUR", ["amazon_de", "aliexpress", "ebay"]),
-    ("BE", "EUR", ["amazon_fr", "cdiscount", "aliexpress", "ebay"]),
+    ("BE", "EUR", ["aliexpress", "ebay", "amazon_com", "amazon_fr", "cdiscount", "amazon_de"]),
     ("GB", "GBP", ["amazon_uk", "aliexpress", "ebay"]),
-    ("SA", "SAR", ["amazon_ae", "aliexpress", "ebay"]),
+    ("SA", "SAR", ["aliexpress", "ebay", "amazon_com", "amazon_ae"]),  # Gulf: AE family = affinity
     ("JP", "JPY", ["aliexpress", "ebay", "amazon_com"]),
 ])
 def test_region_map(country, currency, expected):
@@ -353,18 +353,19 @@ FAR = [{"id": "amazon_in", "country": "IN"}, {"id": "amazon_ca", "country": "CA"
 def test_north_africa_never_gets_far_stores_when_near_ones_exist():
     provs = [*FAR, {"id": "aliexpress", "country": None}, {"id": "amazon_fr", "country": "FR"}]
     ids = [p["id"] for p in regions.pick_providers(provs, "MA", "MAD", 10)]
-    assert ids == ["aliexpress", "amazon_fr"]
-    # fewer than 3 near stores: AE / GB come in (after the near ones), still never IN / CA / US
+    # the .com Amazon store is GLOBAL for Morocco (tier 2), amazon.fr is AFFINITY (tier 3); IN / CA never
+    assert ids == ["amazon_com", "aliexpress", "amazon_fr"]
+    # three near stores already: AE / GB (the last-resort tail) stay out
     provs += [{"id": "amazon_uk", "country": "GB"}, {"id": "amazon_ae", "country": "AE"}]
     ids = [p["id"] for p in regions.pick_providers(provs, "MA", "MAD", 10)]
-    assert ids == ["aliexpress", "amazon_fr", "amazon_ae", "amazon_uk"]
-    assert not {"amazon_in", "amazon_ca", "amazon_com"} & set(ids)
+    assert ids == ["amazon_com", "aliexpress", "amazon_fr"]
+    assert not {"amazon_in", "amazon_ca"} & set(ids)
 
 
 def test_north_africa_far_stores_only_as_last_resort():
     provs = [*FAR, {"id": "aliexpress", "country": None}]
     ids = [p["id"] for p in regions.pick_providers(provs, "MA", "MAD", 10)]
-    assert ids == ["aliexpress", "amazon_in"]  # never one store only: one far store, no more than needed
+    assert ids == ["amazon_com", "aliexpress"]  # amazon.com is global for Morocco: two stores already
     only_far = [p["id"] for p in regions.pick_providers(FAR, "MA", "MAD", 10)]
     assert len(only_far) == 2
 

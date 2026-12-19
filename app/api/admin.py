@@ -1,9 +1,9 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel
 
 from app.agent import onboard
 from app.agent import setup as agent_setup
-from app.core import markets
+from app.core import markets, provider_docs
 from app.core.regions import cc
 from app.db.postgrest import db, eq, in_
 from app.deps import require_admin
@@ -62,6 +62,29 @@ async def stats() -> dict:
         "avg_ms": int(sum(r["duration_ms"] for r in done) / len(done)) if done else None,
         "tokens": sum(r["tokens_used"] or 0 for r in rows),
     }
+
+
+@router.get("/providers/docs")
+async def provider_docs_index(refresh: bool = False) -> dict:
+    """Index of the per-store documentation agents read (one entry per store). `?refresh=true` rebuilds every doc
+    from live state first. Declared before `/providers/{provider_id}/doc` so `docs` is never taken as an id."""
+    if refresh:
+        await provider_docs.refresh_all()
+    return {"docs": await provider_docs.index(),
+            "note": "GET /v1/admin/providers/{id}/doc returns one store's markdown (?format=json for the data)"}
+
+
+@router.get("/providers/{provider_id}/doc", response_model=None)
+async def provider_doc(provider_id: str, format: str = Query(default="markdown", pattern="^(markdown|json)$"),
+                       refresh: bool = False) -> Response | dict:
+    """One store's documentation for agents: how it loads, where it serves, languages / currencies, shipping,
+    health and known quirks (markdown by default, `?format=json` for the same facts as data)."""
+    row = await provider_docs.refresh(provider_id, force=True) if refresh else await provider_docs.get(provider_id)
+    if not row:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "unknown provider")
+    if format == "json":
+        return {"provider_id": provider_id, "updated_at": row.get("updated_at"), "data": row.get("data")}
+    return Response(content=row.get("markdown") or "", media_type="text/markdown; charset=utf-8")
 
 
 class OnboardRequest(BaseModel):

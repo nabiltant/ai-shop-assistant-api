@@ -169,6 +169,122 @@ KNOWN: dict[str, list[_S]] = {
         ("Yodobashi", "yodobashi.com", "https://www.yodobashi.com/?word={q}", "electronics"),
         ("Kakaku", "kakaku.com", "https://kakaku.com/search_results/{q}/", "price comparison"),
     ],
+    "CH": [
+        ("Digitec", "digitec.ch", "https://www.digitec.ch/en/search?q={q}", "electronics"),
+        ("Galaxus", "galaxus.ch", "https://www.galaxus.ch/en/search?q={q}", "marketplace, general"),
+        ("Ricardo", "ricardo.ch", "https://www.ricardo.ch/en/s/{q}/", "classifieds, used"),
+    ],
+    "AT": [
+        ("Willhaben", "willhaben.at", "https://www.willhaben.at/iad/kaufen-und-verkaufen/marktplatz?keyword={q}",
+         "classifieds, used, cars"),
+        ("Geizhals", "geizhals.at", "https://geizhals.at/?fs={q}", "price comparison"),
+    ],
+    "SE": [
+        ("Blocket", "blocket.se", "https://www.blocket.se/annonser/hela_sverige?q={q}", "classifieds, used, cars"),
+        ("Elgiganten", "elgiganten.se", "https://www.elgiganten.se/search?SearchTerm={q}", "electronics"),
+        ("Prisjakt", "prisjakt.nu", "https://www.prisjakt.nu/search?search={q}", "price comparison"),
+    ],
+    "DK": [
+        ("DBA", "dba.dk", "https://www.dba.dk/soeg/?soeg={q}", "classifieds, used"),
+        ("Elgiganten", "elgiganten.dk", "https://www.elgiganten.dk/search?SearchTerm={q}", "electronics"),
+    ],
+    "NO": [
+        ("Finn", "finn.no", "https://www.finn.no/bap/forsale/search.html?q={q}", "classifieds, used"),
+        ("Elkjop", "elkjop.no", "https://www.elkjop.no/search?SearchTerm={q}", "electronics"),
+    ],
+    "IE": [
+        ("DoneDeal", "donedeal.ie", "https://www.donedeal.ie/all?words={q}", "classifieds, used, cars"),
+        ("Harvey Norman", "harveynorman.ie", "https://www.harveynorman.ie/catalogsearch/result/?q={q}",
+         "electronics, home"),
+    ],
+    "GR": [
+        ("Skroutz", "skroutz.gr", "https://www.skroutz.gr/search?keywords={q}", "price comparison, marketplace"),
+        ("Plaisio", "plaisio.gr", "https://www.plaisio.gr/search?q={q}", "electronics"),
+    ],
+    "RO": [
+        ("eMAG", "emag.ro", "https://www.emag.ro/search/{q}", "marketplace, general"),
+        ("OLX Romania", "olx.ro", "https://www.olx.ro/oferte/q-{q}/", "classifieds, used"),
+    ],
+    "SN": [
+        ("Jumia Senegal", "jumia.sn", "https://www.jumia.sn/catalog/?q={q}", "marketplace, electronics, fashion"),
+        ("Expat-Dakar", "expat-dakar.com", "https://www.expat-dakar.com/recherche?q={q}", "classifieds, used"),
+    ],
+    "CI": [
+        ("Jumia Cote d'Ivoire", "jumia.ci", "https://www.jumia.ci/catalog/?q={q}",
+         "marketplace, electronics, fashion"),
+    ],
+    "GH": [
+        ("Jumia Ghana", "jumia.com.gh", "https://www.jumia.com.gh/catalog/?q={q}", "marketplace, electronics"),
+    ],
+    "KW": [
+        ("Noon", "noon.com", "https://www.noon.com/kuwait-en/search/?q={q}", "marketplace, general"),
+        ("Xcite", "xcite.com", "https://www.xcite.com/catalogsearch/result/?q={q}", "electronics"),
+    ],
+    "QA": [
+        ("Noon", "noon.com", "https://www.noon.com/qatar-en/search/?q={q}", "marketplace, general"),
+        ("Lulu Hypermarket", "luluhypermarket.com", "https://www.luluhypermarket.com/en-qa/search?q={q}",
+         "supermarket, general"),
+    ],
+    "JO": [
+        ("Opensooq", "jo.opensooq.com", "https://jo.opensooq.com/en/find?term={q}", "classifieds, used"),
+    ],
+    "PK": [
+        ("Daraz", "daraz.pk", "https://www.daraz.pk/catalog/?q={q}", "marketplace, general"),
+        ("OLX Pakistan", "olx.com.pk", "https://www.olx.com.pk/items/q-{q}", "classifieds, used"),
+    ],
+    "BD": [
+        ("Daraz", "daraz.com.bd", "https://www.daraz.com.bd/catalog/?q={q}", "marketplace, general"),
+    ],
+    "SG": [
+        ("Shopee", "shopee.sg", "https://shopee.sg/search?keyword={q}", "marketplace, general"),
+        ("Lazada", "lazada.sg", "https://www.lazada.sg/catalog/?q={q}", "marketplace, general"),
+        ("Carousell", "carousell.sg", "https://www.carousell.sg/search/{q}", "classifieds, used"),
+    ],
+    "MY": [
+        ("Shopee", "shopee.com.my", "https://shopee.com.my/search?keyword={q}", "marketplace, general"),
+        ("Lazada", "lazada.com.my", "https://www.lazada.com.my/catalog/?q={q}", "marketplace, general"),
+        ("Mudah", "mudah.my", "https://www.mudah.my/malaysia/all?q={q}", "classifieds, used"),
+    ],
+    "ID": [
+        ("Tokopedia", "tokopedia.com", "https://www.tokopedia.com/search?q={q}", "marketplace, general"),
+        ("Shopee", "shopee.co.id", "https://shopee.co.id/search?keyword={q}", "marketplace, general"),
+        ("Bukalapak", "bukalapak.com", "https://www.bukalapak.com/products?search%5Bkeywords%5D={q}",
+         "marketplace, general"),
+    ],
+    "TH": [
+        ("Shopee", "shopee.co.th", "https://shopee.co.th/search?keyword={q}", "marketplace, general"),
+        ("Lazada", "lazada.co.th", "https://www.lazada.co.th/catalog/?q={q}", "marketplace, general"),
+    ],
+    "VN": [
+        ("Shopee", "shopee.vn", "https://shopee.vn/search?keyword={q}", "marketplace, general"),
+        ("Tiki", "tiki.vn", "https://tiki.vn/search?q={q}", "marketplace, general"),
+    ],
+    "PH": [
+        ("Shopee", "shopee.ph", "https://shopee.ph/search?keyword={q}", "marketplace, general"),
+        ("Lazada", "lazada.com.ph", "https://www.lazada.com.ph/catalog/?q={q}", "marketplace, general"),
+    ],
+    "KR": [
+        ("Coupang", "coupang.com", "https://www.coupang.com/np/search?q={q}", "marketplace, general"),
+        ("Danawa", "danawa.com", "https://search.danawa.com/dsearch.php?query={q}", "price comparison"),
+    ],
+    "CL": [
+        ("Mercado Libre", "mercadolibre.cl", "https://listado.mercadolibre.cl/{q}", "marketplace, general"),
+        ("Falabella", "falabella.com", "https://www.falabella.com/falabella-cl/search?Ntt={q}", "general, fashion"),
+    ],
+    "CO": [
+        ("Mercado Libre", "mercadolibre.com.co", "https://listado.mercadolibre.com.co/{q}",
+         "marketplace, general"),
+        ("Exito", "exito.com", "https://www.exito.com/s?q={q}", "general, supermarket"),
+    ],
+    "PE": [
+        ("Mercado Libre", "mercadolibre.com.pe", "https://listado.mercadolibre.com.pe/{q}",
+         "marketplace, general"),
+    ],
+    "NZ": [
+        ("Trade Me", "trademe.co.nz", "https://www.trademe.co.nz/a/search?search_string={q}",
+         "marketplace, classifieds"),
+        ("Noel Leeming", "noelleeming.co.nz", "https://www.noelleeming.co.nz/search?q={q}", "electronics"),
+    ],
 }
 
 

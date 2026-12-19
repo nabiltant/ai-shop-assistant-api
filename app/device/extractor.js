@@ -11,6 +11,11 @@
  *   'meta'    - JSON-LD `priceCurrency` / `og:price:currency` / `product:price:currency`
  *   'symbol'  - the code or symbol inside the rendered price text ("MAD 45,90", "45,90 Dhs", "US $12.34")
  *   'unknown' - nothing on the page said which currency it is -> `currency: null` (the API then drops the price)
+ * Shipping to the user's country (additive): every item may carry `ships_to_user` (true / false / null = the page did
+ * not say) and `shipping_text` (the page's own wording), read from the page THIS phone loaded (the phone is in the
+ * user's country, so stores render their own "ships to your location" state). Cues are language-agnostic
+ * (EN / FR / DE / ES / IT / AR): see shippingSignal(). Google Shopping items may carry `merchant_url` (the real
+ * merchant decoded from the Google redirect).
  * `page_currency` is what the store REALLY served, even when the job asked for another currency
  * (`requested_currency`): a mismatch is reported, never overridden.
  * Pure DOM, ES2017, no dependencies. Never throws (every extractor is wrapped); waits up to ~8 s for products to
@@ -44,7 +49,7 @@
     u = u.trim();
     if (!u || /^(javascript|data|mailto|tel):/i.test(u)) return null;
     try {
-      var x = new URL(u, location.href);
+      var x = new URL(u, typeof location !== 'undefined' ? location.href : undefined);
       if (x.protocol === 'http:') x.protocol = 'https:';
       return x.protocol === 'https:' ? x.href : null;
     } catch (e) { return null; }
@@ -261,6 +266,40 @@
     } catch (e) { /* ignore */ }
   }
 
+  // ------------------------------------------------------------------ shipping to the user's country
+  // NO beats YES: "Does not ship to Morocco" also contains "ship to".
+  var SHIP_NO = /does(?:n['\u2019]t| not) (?:ship|deliver|post)|(?:can(?:not|['\u2019]t)|unable to|won['\u2019]t) (?:be )?(?:ship(?:ped|ping)?|deliver(?:ed)?|sent)|not (?:available|eligible|deliverable|shippable) (?:in|for|to) (?:your|this)|undeliverable|no international shipping|ne livre pas|ne (?:peut|pourra) pas \u00eatre (?:livr|exp\u00e9di)|impossible de (?:vous )?livrer|livraison (?:non disponible|impossible|indisponible)|n['\u2019]est pas (?:livrable|disponible dans)|pas de livraison vers|n['\u2019]exp\u00e9die pas|nicht lieferbar|liefert nicht|versendet nicht|kein versand|nicht (?:an (?:ihre|diese) )?(?:lieferadresse |adresse )?geliefert|nicht geliefert werden|lieferung nach .{0,40} nicht m\u00f6glich|no (?:se )?(?:env\u00eda|envia|realiza env\u00edos)|no podemos enviar|no se puede enviar|no es posible enviar|non (?:spedisce|spedibile)|non \u00e8 possibile spedire|non consegna|\u0644\u0627 \u064a\u062a\u0645 \u0627\u0644\u0634\u062d\u0646|\u0644\u0627 \u064a\u0634\u062d\u0646|\u0644\u0627 \u064a\u0645\u0643\u0646 (?:\u0627\u0644\u0634\u062d\u0646|\u0627\u0644\u062a\u0648\u0635\u064a\u0644)|\u063a\u064a\u0631 (?:\u0645\u062a\u0648\u0641\u0631|\u0645\u062a\u0627\u062d) \u0641\u064a (?:\u0628\u0644\u062f\u0643|\u0645\u0646\u0637\u0642\u062a\u0643)|\u0644\u0627 \u0646\u0634\u062d\u0646/i;
+  var SHIP_YES = /free (?:shipping|delivery|postage|international shipping)|(?:shipping|delivery|postage|livraison|frais de (?:port|livraison)|versand|lieferung|env[i\u00ed]o|spedizione)\s*:?\s*(?:\+|plus)?\s*[^\s\d]{0,3}\s?\d|\d[\d.,\u00a0\u202f ]*[^\d]{0,24}?(?:shipping|delivery|postage|livraison|port\b|versand|lieferung|env[i\u00ed]o|spedizione)|\b(?:delivery|livraison|lieferung|entrega)\s+(?:mon|tue|wed|thu|fri|sat|sun|lun|mar|mer|jeu|ven|sam|dim|mo|di|mi|do|fr|sa|so|tomorrow|demain|morgen|ma\u00f1ana)|livraison (?:gratuite|offerte|estim\u00e9e|pr\u00e9vue|\u00e0 partir)|exp\u00e9dition gratuite|estimated delivery|get it (?:by|between)|delivery (?:by|on|between|from)|arrives? (?:by|on|between)|ships? to |(?:kostenlose|gratis) (?:lieferung|versand)|lieferung (?:bis|am|zwischen)|versandkosten|env\u00edo (?:gratis|gratuito)|entrega (?:gratis|el|entre)|consegna (?:gratuita|prevista|entro)|spedizione (?:gratuita|gratis)|\u0627\u0644\u0634\u062d\u0646 \u0625\u0644\u0649|\u0634\u062d\u0646 \u0645\u062c\u0627\u0646\u064a|\u062a\u0648\u0635\u064a\u0644 \u0645\u062c\u0627\u0646\u064a|\u0627\u0644\u062a\u0648\u0635\u064a\u0644 (?:\u064a\u0648\u0645|\u0628\u064a\u0646|\u062e\u0644\u0627\u0644)/i;
+
+  function snippet(t, i) { return clean(t.slice(Math.max(0, i - 20), i + 110)).slice(0, 120); }
+  // text from a shipping / delivery area of the page -> {ships: true|false|null, text}
+  function shippingSignal(text) {
+    var t = clean(text);
+    if (!t) return { ships: null, text: '' };
+    var no = SHIP_NO.exec(t);
+    if (no) return { ships: false, text: snippet(t, no.index) };
+    var yes = SHIP_YES.exec(t);
+    if (yes) return { ships: true, text: snippet(t, yes.index) };
+    return { ships: null, text: '' };
+  }
+  // the shipping / delivery area of one card (selectors first); a negative cue anywhere in the card still counts
+  function cardShipping(card, sels) {
+    var area = sels.map(function (sl) { return qa(sl, card).map(txt).join(' '); }).join(' ');
+    var r = shippingSignal(area);
+    if (r.ships === null) {
+      var neg = SHIP_NO.exec(clean(card.textContent).slice(0, 700));
+      if (neg) return { ships: false, text: snippet(clean(card.textContent), neg.index) };
+    }
+    return r;
+  }
+  function pageShipping(sels) {
+    return shippingSignal(sels.map(function (sl) { return qa(sl).map(txt).join(' '); }).join(' ').slice(0, 1500));
+  }
+  function withShipping(o, sig) {
+    if (sig && typeof sig.ships === 'boolean') { o.ships = sig.ships; o.shipping_text = sig.text; }
+    return o;
+  }
+
   function item(o) {
     var p = o.priceText != null ? parsePrice(o.priceText) : { value: o.price, currency: null };
     var op = o.originalText != null ? parsePrice(o.originalText) : { value: o.original_price, currency: null };
@@ -288,6 +327,9 @@
       currency: cur, currency_source: curSrc, original_price: orig,
       image: images[0] || null, images: images.slice(0, 12), rating: rating == null ? null : rating,
       review_count: typeof rc === 'number' && isFinite(rc) ? rc : null,
+      ships_to_user: typeof o.ships === 'boolean' ? o.ships : null,
+      shipping_text: o.shipping_text ? clean(o.shipping_text).slice(0, 160) : null,
+      merchant_url: o.merchant_url ? abs(o.merchant_url) : null,
       in_stock: typeof o.in_stock === 'boolean' ? o.in_stock : null, delivery_eta: o.delivery_eta ? clean(o.delivery_eta).slice(0, 120) : '',
       brand: o.brand ? clean(o.brand).slice(0, 120) : null, model: o.model ? clean(o.model).slice(0, 120) : null,
       gtin: o.gtin ? String(o.gtin).replace(/\D/g, '') || null : null, specs: o.specs || {},
@@ -469,11 +511,12 @@
       var origEl = first(c, ['.a-price[data-a-strike] .a-offscreen', '.a-text-price .a-offscreen']);
       var ratingText = firstText(c, ['.a-icon-star-small .a-icon-alt', '.a-icon-star-mini .a-icon-alt', 'i[class*="a-star"] .a-icon-alt', '.a-icon-alt']);
       var rcEl = first(c, ['a[href*="customerReviews"] span', '[data-csa-c-func-deps="aui-da-a-popover"] + span', 'span.s-underline-text', '[aria-label*="rating" i]']);
-      return item({
+      var sig = cardShipping(c, ['[data-cy="delivery-recipe"]', '.udm-primary-delivery-message', '[class*="delivery" i]']);
+      return item(withShipping({
         title: title, url: amazonCardUrl(c, asin), priceText: priceEl ? txt(priceEl) : null,
         originalText: origEl ? txt(origEl) : null, image: imgSrc(q('img.s-image', c)), rating: ratingText || null,
         review_count: rcEl ? (rcEl.getAttribute('aria-label') || txt(rcEl)) : null
-      });
+      }, sig));
     });
   }
 
@@ -537,7 +580,10 @@
     var asin = (location.pathname.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})/i) || [])[1];
     // the price text usually carries the symbol / code; when it doesn't, the page's own signals decide
     var amzCur = (priceText ? detectCurrency(priceText) : null) ? null : (pageCurrency() || {});
-    return [item({
+    var amzShip = q('#exports_desktop_undeliverable_buybox, #undeliverable_buybox') ?
+      { ships: false, text: txt(q('#exports_desktop_undeliverable_buybox, #undeliverable_buybox')).slice(0, 120) } :
+      pageShipping(['#mir-layout-DELIVERY_BLOCK', '#deliveryBlockMessage', '#delivery-block-ags-dcp-wrapper-desktop', '#buybox [data-csa-c-content-id*="DELIVERY" i]', '#availability']);
+    return [item(withShipping({
       title: txt(q('#productTitle')) || txt(q('#title')), url: asin ? location.origin + '/dp/' + asin.toUpperCase() : (canonical && canonical.getAttribute('href')) || location.href,
       priceText: priceText, originalText: origEl ? txt(origEl) : null, images: amazonImages(),
       currency: amzCur ? (amzCur.currency || null) : null,
@@ -548,7 +594,7 @@
       brand: brand, model: specs['Model Number'] || specs['Item model number'] || specs['Numéro du modèle de l\'article'] || specs['Modellnummer'] || null,
       gtin: specs.EAN || specs.UPC || specs.GTIN || null, specs: specs,
       description: txt(q('#productDescription')) || null
-    })];
+    }, amzShip))];
   }
 
   // ------------------------------------------------------------------ AliExpress
@@ -667,14 +713,15 @@
     var pmCur = (pm.minActivityAmount && pm.minActivityAmount.currency) || (pm.minAmount && pm.minAmount.currency) ||
       (pm.maxAmount && pm.maxAmount.currency) || null;
     var aliCur = pmCur ? { currency: pmCur, source: 'page' } : (aliCurrency() || {});
-    return [item({
+    var aliShip = pageShipping(['[class*="dynamic-shipping"]', '[class*="shipping--wrap"]', '[class*="delivery-v2"]', '[class*="shipping"]', '[class*="notAvailable" i]', '[class*="not-available" i]']);
+    return [item(withShipping({
       title: title, url: id ? aliItemUrl(id) : location.href, priceText: priceText, originalText: origText,
       currency: aliCur.currency || null, currency_source: aliCur.source || 'unknown',
       images: uniq(imgs.map(function (u) { return aliFull(abs(u)); }).filter(Boolean)),
       rating: firstText(document, ['[class*="reviewer--rating"] strong', '.overview-rating-average', '[data-pl="product-reviewer"] strong']) || null,
       review_count: firstText(document, ['[class*="reviewer--reviews"]', 'a[href="#nav-review"]', '.product-reviewer-reviews']) || null,
       specs: specs, delivery_eta: firstText(document, ['[class*="delivery-v2--wrap"]', '[class*="dynamic-shipping-line"] strong'])
-    })];
+    }, aliShip))];
   }
 
   // ------------------------------------------------------------------ eBay
@@ -688,7 +735,8 @@
       if (!m || m[1] === '123456') return null;
       var title = firstText(c, ['.s-item__title span[role="heading"]', '.s-item__title', '.s-card__title .su-styled-text', '.s-card__title']).replace(/^(new listing|nouvelle annonce|neues angebot)\s*/i, '');
       if (/^shop on ebay$/i.test(title)) return null;
-      return item({
+      var ebSig = cardShipping(c, ['.s-item__shipping', '.s-item__logisticsCost', '.s-item__freeXDays', '.s-item__dynamic', '[class*="shipping" i]', '[class*="logistics" i]', '[class*="delivery" i]']);
+      return item(withShipping({
         title: title, url: location.origin + '/itm/' + m[1],
         priceText: firstText(c, ['.s-item__price', '.s-card__price']) || null,
         originalText: firstText(c, ['.s-item__trending-price .STRIKETHROUGH', '.s-item__additional-price .STRIKETHROUGH', '.s-card__price--original', '.STRIKETHROUGH']) || null,
@@ -696,27 +744,77 @@
         rating: firstText(c, ['.x-star-rating .clipped', '.s-card__reviews .clipped']) || null,
         review_count: firstText(c, ['.s-item__reviews-count span', '.s-card__reviews-count']) || null,
         delivery_eta: firstText(c, ['.s-item__shipping', '.s-item__logisticsCost'])
-      });
+      }, ebSig));
     }).filter(Boolean);
+  }
+  // item page: the "Shipping" block says whether the seller ships to the visitor's location
+  async function ebayProduct() {
+    var items = await genericProduct();
+    var sig = pageShipping(['.ux-labels-values--shipping', '[data-testid="ux-layout-section--shipping"]', '#SRPSection', '.d-shipping-minview', '#shippingSection', '[class*="shipping" i]']);
+    items.forEach(function (it) { if (typeof sig.ships === 'boolean') { it.ships_to_user = sig.ships; it.shipping_text = sig.text; } });
+    return items;
   }
 
   // ------------------------------------------------------------------ Google Shopping
+  var PRICE_TOKEN = /(?:(?:[$\u20ac\u00a3\u00a5\u20b9]|US\$|CA\$|A\$|\b(?:MAD|EUR|USD|GBP|AED|SAR|EGP|CHF|DH|Dhs?)\b|\u062f\.\u0645\.?|\u062f\.\u0625|\u0631\.\u0633)\s?\d[\d.,\u00a0\u202f ]*|\d[\d.,\u00a0\u202f ]*\s?(?:[$\u20ac\u00a3\u00a5\u20b9]|\b(?:MAD|EUR|USD|GBP|AED|SAR|EGP|CHF|DH|Dhs?|z\u0142|kr)\b|\u062f\.\u0645\.?|\u062f\.\u0625|\u0631\.\u0633))/i;
+  function isStruck(el) {
+    try {
+      for (var e = el, d = 0; e && d < 4; e = e.parentElement, d++) {
+        if (/^(S|DEL|STRIKE)$/.test(e.tagName)) return true;
+        if (/line-through/.test((root.getComputedStyle(e) || {}).textDecorationLine || '')) return true;
+      }
+    } catch (x) { /* ignore */ }
+    return false;
+  }
+  // The price of one Google Shopping card: known classes, aria-labels ("Current price: $19.99"), then any short
+  // leaf that is just a price (not struck through). Never the rating / review count.
+  function googlePrice(c) {
+    var el = first(c, ['.a8Pemb', '.kHxwFf span', '.T14wmb', '.lmQWe', '[data-price]', 'span[class*="price" i]']);
+    var t = el ? (el.getAttribute('data-price') || txt(el)) : '';
+    if (t && PRICE_TOKEN.test(t) && !isStruck(el)) return (t.match(PRICE_TOKEN) || [t])[0];
+    var labelled = qa('[aria-label]', c).map(function (n) { return n.getAttribute('aria-label') || ''; })
+      .filter(function (l) { return PRICE_TOKEN.test(l) && /price|prix|preis|precio|prezzo|\u0633\u0639\u0631|cost|from|\u00e0 partir/i.test(l); })[0];
+    if (labelled) return (labelled.match(PRICE_TOKEN) || [''])[0];
+    var leaves = qa('span, div, b, strong, ins', c).filter(function (n) {
+      if (n.children.length > 1) return false;
+      var x = txt(n);
+      return x.length > 0 && x.length < 32 && PRICE_TOKEN.test(x) && !isStruck(n);
+    });
+    return leaves.length ? (txt(leaves[0]).match(PRICE_TOKEN) || [''])[0] : null;
+  }
+  // google.com/url?q=<merchant>, /goto?url=<merchant>, aclk?...&adurl=<merchant>
+  function googleMerchant(href) {
+    try {
+      var u = new URL(href, typeof location !== 'undefined' ? location.href : undefined);
+      if (!/(^|\.)google\./.test(u.hostname)) return null;
+      var keys = ['url', 'q', 'adurl', 'dest'];
+      for (var i = 0; i < keys.length; i++) {
+        var v = u.searchParams.get(keys[i]);
+        var t = v && abs(v);
+        if (t && !/(^|\.)google\./.test(new URL(t).hostname)) return t;
+      }
+    } catch (e) { /* ignore */ }
+    return null;
+  }
   async function googleShopping() {
     if (/^consent\./.test(location.hostname)) return { error: 'consent_required' };
     var sel = '.sh-dgr__grid-result, .sh-dlr__list-result, [data-docid], .i0X6df, .KZmu8e, g-inner-card';
     await waitFor(function () { return qa(sel).length > 1 || qa('a[href*="/shopping/product/"]').length > 1; });
     var items = qa(sel).map(function (c) {
-      var a = first(c, ['a[href*="/shopping/product/"]', 'a[href^="/url"]', 'a[href*="aclk"]', 'a[href]']);
-      var priceEl = first(c, ['.a8Pemb', '.kHxwFf span', '[aria-hidden="true"] .a8Pemb', 'span[class*="price" i]']);
-      var priceText = priceEl ? txt(priceEl) : (txt(c).match(PRICE_RX) ? (txt(c).match(/[^\s]*\s?\d[\d.,\u00a0 ]*\s?[^\s\d]*/) || [''])[0] : null);
+      var a = first(c, ['a[href*="/shopping/product/"]', 'a[href^="/url"]', 'a[href*="/goto"]', 'a[href*="aclk"]', 'a[href]']);
+      var href = a ? a.getAttribute('href') : null;
       return item({
         title: firstText(c, ['h3', 'h4', '.tAxDx', '.Xjkr3b', '[role="heading"]']) || (a ? clean(a.getAttribute('aria-label')) : ''),
-        url: a ? a.getAttribute('href') : null, priceText: priceText, image: imgSrc(q('img', c)),
-        rating: firstText(c, ['.Rsc7Yb', '[aria-label*="stars" i]', '[aria-label*="étoiles" i]']) || null
+        url: href, merchant_url: href ? googleMerchant(href) : null, priceText: googlePrice(c), image: imgSrc(q('img', c)),
+        rating: firstText(c, ['.Rsc7Yb', '[aria-label*="stars" i]', '[aria-label*="\u00e9toiles" i]']) || null
       });
     });
     items = finalize(items);
-    return items.length ? items : finalize(heuristicCards(/\/shopping\/product\/|\/url\?|aclk/));
+    if (!items.length) {
+      items = finalize(heuristicCards(/\/shopping\/product\/|\/url\?|\/goto|aclk/));
+      items.forEach(function (it) { if (it.url) it.merchant_url = googleMerchant(it.url); });
+    }
+    return items;
   }
 
   // ------------------------------------------------------------------ US stores
@@ -846,7 +944,7 @@
   var EXTRACTORS = {
     amazon_search: amazonSearch, amazon_product: amazonProduct,
     aliexpress_search: aliexpressSearch, aliexpress_product: aliexpressProduct,
-    ebay_search: ebaySearch, google_shopping: googleShopping, walmart_search: walmartSearch,
+    ebay_search: ebaySearch, ebay_product: ebayProduct, google_shopping: googleShopping, walmart_search: walmartSearch,
     bestbuy_search: bestbuySearch, mediamarkt_search: mediamarktSearch, otto_search: ottoSearch,
     steam_search: steamSearch, generic: generic, generic_product: genericProduct
   };
@@ -932,6 +1030,7 @@
   };
   root.__SA_EXTRACTORS = Object.keys(EXTRACTORS);
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { parseNumber: parseNumber, parsePrice: parsePrice, detectCurrency: detectCurrency, parseCount: parseCount };
+    module.exports = { parseNumber: parseNumber, parsePrice: parsePrice, detectCurrency: detectCurrency, parseCount: parseCount,
+      shippingSignal: shippingSignal, googleMerchantUrl: googleMerchant, googlePriceToken: function (t) { var m = PRICE_TOKEN.exec(t || ''); return m ? m[0] : null; } };
   }
 })(typeof window !== 'undefined' ? window : this);

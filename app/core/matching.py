@@ -3,7 +3,7 @@
 import re
 from datetime import UTC, datetime
 
-from app.core.regions import store_currency
+from app.core.regions import cc, store_currency
 from app.core.schemas import DiscoverItem, clean_images
 from app.db.postgrest import db, eq
 
@@ -43,8 +43,10 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-async def upsert_item(item: DiscoverItem, provider: dict, currency: str) -> tuple[dict, dict | None]:
-    """Create/merge the product and its offer for one discovered listing. Returns (product, offer)."""
+async def upsert_item(item: DiscoverItem, provider: dict, currency: str,
+                      country: str | None = None) -> tuple[dict, dict | None]:
+    """Create/merge the product and its offer for one discovered listing. Returns (product, offer).
+    `country` (the user's) stores what the phone saw about shipping into `offers.ships_to[country]`."""
     fp = fingerprint(item)
     new_product = {
         "fingerprint": fp,
@@ -88,6 +90,11 @@ async def upsert_item(item: DiscoverItem, provider: dict, currency: str) -> tupl
         }
         if item.currency_source:
             values["currency_source"] = item.currency_source
+        if country and item.ships_to_user is not None and "ships_to" not in _missing_cols:
+            ships = await merged_ships(product["id"], provider["id"], item.url, country, item.ships_to_user,
+                                       item.shipping_text)
+            if ships is not None:
+                values["ships_to"] = ships
         rows = await _insert_offer(values)
         offer = rows[0] if rows else None
     return product, offer
@@ -108,37 +115,75 @@ def offer_currency(item: DiscoverItem, provider: dict, currency: str) -> str | N
     return currency
 
 
-# offers.currency_source needs migration 20261218000100_device_fetch_resident.sql; without it the API keeps working
-_no_currency_source = False
+# Optional offer columns: currency_source (20261218000100_device_fetch_resident.sql) and ships_to
+# (20261222000000_shipping_docs.sql). Without the migration the API keeps working: the first write PostgREST rejects
+# drops the column and it is not sent again.
+OPTIONAL_OFFER_COLS = ("currency_source", "ships_to")
+_missing_cols: set[str] = set()
 
 
-def _without_source(values: dict) -> dict:
-    return {k: v for k, v in values.items() if k != "currency_source"}
+def _strip(values: dict) -> dict:
+    return {k: v for k, v in values.items() if k not in _missing_cols}
+
+
+def _note_missing(e: Exception) -> bool:
+    new = {c for c in OPTIONAL_OFFER_COLS if c in str(e)} - _missing_cols
+    _missing_cols.update(new)
+    return bool(new)
+
+
+def ships_entry(ships: bool, text: str | None = None) -> dict:
+    return {"ok": ships, "at": _now(), **({"text": text[:160]} if text else {})}
+
+
+async def merged_ships(product_id: str, provider_id: str, url: str, country: str, ships: bool,
+                       text: str | None) -> dict | None:
+    """The offer's `ships_to` map with this country's fresh answer merged in (other countries stay). None when the
+    column does not exist (migration not applied)."""
+    if "ships_to" in _missing_cols:
+        return None
+    try:
+        row = await db.select_one("offers", columns="ships_to", filters={
+            "product_id": eq(product_id), "provider_id": eq(provider_id), "url": eq(url)})
+    except Exception as e:  # noqa: BLE001
+        if _note_missing(e):
+            return None
+        raise
+    cur = (row or {}).get("ships_to")
+    return {**(cur if isinstance(cur, dict) else {}), cc(country): ships_entry(ships, text)}
+
+
+async def record_shipping(offer_id: str | None, country: str | None, ships: bool | None,
+                          text: str | None = None) -> None:
+    """A product page read by the phone said whether the store ships to the user's country: merge it into the offer."""
+    if not offer_id or not country or ships is None or "ships_to" in _missing_cols:
+        return
+    try:
+        row = await db.select_one("offers", columns="ships_to", filters={"id": eq(offer_id)})
+        cur = (row or {}).get("ships_to")
+        await db.update("offers", {"ships_to": {**(cur if isinstance(cur, dict) else {}),
+                                                cc(country): ships_entry(ships, text)}}, {"id": eq(offer_id)})
+    except Exception as e:  # noqa: BLE001
+        if not _note_missing(e):
+            raise
 
 
 async def _insert_offer(values: dict) -> list[dict]:
-    global _no_currency_source
-    vals = _without_source(values) if _no_currency_source else values
     try:
-        return await db.insert("offers", vals, upsert=True, on_conflict="product_id,provider_id,url")
-    except Exception as e:  # noqa: BLE001 - an older DB (no offers.currency_source) must still work
-        if _no_currency_source or "currency_source" not in str(e):
+        return await db.insert("offers", _strip(values), upsert=True, on_conflict="product_id,provider_id,url")
+    except Exception as e:  # noqa: BLE001 - an older DB (no offers.currency_source / ships_to) must still work
+        if not _note_missing(e):
             raise
-        _no_currency_source = True
-        return await db.insert("offers", _without_source(values), upsert=True,
-                               on_conflict="product_id,provider_id,url")
+        return await db.insert("offers", _strip(values), upsert=True, on_conflict="product_id,provider_id,url")
 
 
 async def _update_offer(values: dict, offer_id: str) -> None:
-    global _no_currency_source
-    vals = _without_source(values) if _no_currency_source else values
     try:
-        await db.update("offers", vals, {"id": eq(offer_id)})
+        await db.update("offers", _strip(values), {"id": eq(offer_id)})
     except Exception as e:  # noqa: BLE001
-        if _no_currency_source or "currency_source" not in str(e):
+        if not _note_missing(e):
             raise
-        _no_currency_source = True
-        await db.update("offers", _without_source(values), {"id": eq(offer_id)})
+        await db.update("offers", _strip(values), {"id": eq(offer_id)})
 
 
 async def apply_enrichment(task_type: str, data: dict, *, product_id: str | None, offer_id: str | None) -> None:

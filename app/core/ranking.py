@@ -188,13 +188,45 @@ def _dedupe(rows: list[Ranked]) -> list[Ranked]:
     return [r for r in rows if seen.get(key(r)) is r]
 
 
+UNKNOWN_SHIP_FACTOR = 0.92  # score multiplier for an offer nobody confirmed ships to the user (never hidden)
+
+
+def ship_state(offer: dict, country: str | None, provider: dict | None = None) -> bool | None:
+    """Does this offer ship to the user's country? True / False from `offers.ships_to[country]` (what a phone of
+    that country saw), True for a store of the user's own country, None = nobody knows."""
+    c = (country or "").strip().upper()
+    if not c:
+        return None
+    entry = (offer.get("ships_to") or {}).get(c) if isinstance(offer.get("ships_to"), dict) else None
+    if isinstance(entry, dict):
+        entry = entry.get("ok")
+    if isinstance(entry, bool):
+        return entry
+    pc = ((provider or {}).get("country") or "").strip().upper()
+    return True if pc and pc == c else None
+
+
+def drop_unshippable(products: list[dict], offers_by_product: dict[str, list[dict]], providers: dict[str, dict],
+                     country: str | None) -> tuple[list[dict], dict[str, list[dict]]]:
+    """Offers the user's country is known NOT to be served by are removed; a product left without any offer
+    disappears. Unknown shipping stays (ranked lower, see rank)."""
+    if not country:
+        return products, offers_by_product
+    kept: dict[str, list[dict]] = {}
+    for pid, offs in offers_by_product.items():
+        kept[pid] = [o for o in offs if ship_state(o, country, providers.get(o.get("provider_id"))) is not False]
+    return [p for p in products if kept.get(p["id"]) or not offers_by_product.get(p["id"])], kept
+
+
 def rank(products: list[dict], offers_by_product: dict[str, list[dict]], providers: dict[str, dict],
-         intent: Intent, currency: str | None = None) -> list[Ranked]:
+         intent: Intent, currency: str | None = None, country: str | None = None) -> list[Ranked]:
     """Relevance gate + deterministic score, capped at `result_cap()` (<= 10) products.
 
     `currency` = the user's currency: the texts (reason) are written in it; prices are compared in EUR.
+    `country` = the user's country: offers known not to ship there are dropped, unknown ones rank lower.
     """
     rows: list[Ranked] = []
+    products, offers_by_product = drop_unshippable(products, offers_by_product, providers, country)
     if intent.exclude_brands:  # "other brands" / "not Sony" (keep everything if nothing else is left)
         excluded = {b.lower() for b in intent.exclude_brands}
         kept = [p for p in products if not _is_excluded(p, excluded)]
@@ -238,6 +270,9 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
         # Relevance is multiplied in: it is the dominant term, so the scores actually separate good from bad
         # (a 0.6-relevance product tops out at ~60 where a perfect match sits at ~95).
         r.score = round(100 * r.relevance * ((1 - QUALITY_SHARE) + QUALITY_SHARE * quality), 2)
+        if country and r.best_offer and ship_state(r.best_offer, country,
+                                                   providers.get(r.best_offer.get("provider_id"))) is None:
+            r.score = round(r.score * UNKNOWN_SHIP_FACTOR, 2)  # shipping unverified: lower, never hidden
 
     rows = _dedupe(rows)
     # Relevance band first, score second: a weak match can never outrank a strong one. In 'specific' mode the
@@ -322,6 +357,11 @@ def _reason(r: Ranked, providers: dict[str, dict], currency: str | None = None) 
             bits.append(f"-{pct}%")
         if o.get("shipping_cost") in (0, 0.0, "0"):
             bits.append("free delivery")
+        elif o.get("shipping_cost") not in (None, ""):
+            try:
+                bits.append(f"+{user_money(float(o['shipping_cost']), o.get('currency'), currency)} shipping")
+            except (TypeError, ValueError):
+                pass
         if o.get("delivery_eta"):
             bits.append(f"delivery {o['delivery_eta']}")
     if r.product.get("rating") is not None:
