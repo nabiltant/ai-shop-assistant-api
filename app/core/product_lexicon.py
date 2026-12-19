@@ -520,9 +520,22 @@ def _title(phrase: str, kind: str, sig: dict, typed: str = "") -> str:
 
 
 # ------------------------------------------------------------------ extraction
+_SPLIT_BRANDS = ((re.compile(r"\bone\s+plus\b", re.I), "OnePlus"), (re.compile(r"\bi\s+phone\b", re.I), "iPhone"),
+                 (re.compile(r"\bair\s+pods\b", re.I), "AirPods"), (re.compile(r"\bmac\s+book\b", re.I), "MacBook"),
+                 (re.compile(r"\bplay\s+station\b", re.I), "PlayStation"), (re.compile(r"\bgo\s+pro\b", re.I), "GoPro"))
+
+
+def join_split_brands(text: str) -> str:
+    """"one plus 12" -> "OnePlus 12": a brand typed as two words must not lose its first word ("one" is a filler word
+    and was dropped, leaving "plus 12")."""
+    for rx, rep in _SPLIT_BRANDS:
+        text = rx.sub(rep, text)
+    return text
+
+
 def extract_product(message: str, history: list[dict] | None = None, language: str = "en") -> Extraction:
     """The product phrase of a chat message + whether it is a shoppable product. Never raises."""
-    text = message.strip()
+    text = join_split_brands(message.strip())
     if not text:
         return Extraction()
     if intent_mod._budget(text)[0] is not None:

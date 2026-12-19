@@ -361,3 +361,12 @@ def test_canned_queries_follow_the_categories_of_the_notes_with_or_without_a_tag
     assert cats({"notes": "onboarding MA [local]: electronics, home"}).strip() == "electronics, home"
     assert markets.canned_queries("MA", "sports") == ["ballon de football", "tapis de yoga"]
     assert markets.canned_queries("MA", cats({"notes": "x"})) == ["téléphone portable", "écouteurs"]
+
+
+def test_a_brand_typed_as_two_words_keeps_its_first_word():
+    from app.core import product_lexicon as lex
+
+    assert lex.extract_product("Phone case for one plus p10 pro").phrase == "phone case for oneplus p10 pro"
+    assert lex.extract_product("I want one plus 12 case").phrase == "oneplus 12 case"
+    assert lex.extract_product("air pods case").phrase == "airpods case"
+    assert lex.extract_product("buy one pillow").phrase  # "one" alone is still a filler word
