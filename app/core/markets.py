@@ -762,6 +762,34 @@ async def reprobe_via_device(country: str | None, *, limit: int = DEVICE_REPROBE
     return out
 
 
+HEARTBEAT_PROBE_EVERY_S = 10 * 60
+_hb_last: dict[str, float] = {}
+_hb_running: set[str] = set()
+
+
+async def reprobe_on_heartbeat(profile: dict) -> dict | None:
+    """The phone of a user just reported online: re-probe the due local markets of ITS country right now (at most one
+    run per country every HEARTBEAT_PROBE_EVERY_S, one at a time). The 15-minute cron only sees phones that happen to
+    be online at that very minute, so on a quiet system the local stores of a country would never be tried."""
+    import time
+
+    c = cc((profile or {}).get("country"))
+    if not c or c == GLOBAL or c in _hb_running or not available():
+        return None
+    now = time.monotonic()
+    if now - _hb_last.get(c, -1e9) < HEARTBEAT_PROBE_EVERY_S:
+        return None
+    _hb_last[c] = now
+    _hb_running.add(c)
+    try:
+        return await reprobe_via_device(c, profile=profile)
+    except Exception:  # noqa: BLE001 - background bookkeeping
+        log.exception("heartbeat re-probe of %s failed", c)
+        return None
+    finally:
+        _hb_running.discard(c)
+
+
 # --------------------------------------------------------------------------- scheduling
 async def due_markets(limit: int) -> list[dict]:
     """Markets whose next_check_at passed (oldest first); [] when the table is unavailable."""

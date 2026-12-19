@@ -4,6 +4,7 @@ The app only ever READS its own device_fetch_jobs rows (RLS); claiming and posti
 every job is checked against the JWT user. Nothing here works for another user's jobs (404).
 """
 
+import asyncio
 import hashlib
 import logging
 from datetime import UTC, datetime, timedelta
@@ -15,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
 from app.config import get_settings
-from app.core import device_fetch
+from app.core import device_fetch, markets
 from app.db import repo
 from app.db.postgrest import db, eq
 from app.deps import CurrentUser, current_user
@@ -92,6 +93,9 @@ def _expired(job: dict) -> bool:
     return bool(exp and exp <= _now())
 
 
+_bg_tasks: set[asyncio.Task] = set()
+
+
 @router.post("/heartbeat")
 async def heartbeat(body: Heartbeat | None = None, user: CurrentUser = Depends(current_user)) -> dict:
     """The app is open with smart browsing on: mark the device online (device_seen_at = now)."""
@@ -101,6 +105,11 @@ async def heartbeat(body: Heartbeat | None = None, user: CurrentUser = Depends(c
     if active and profile.get("device_fetch_wifi_only", True) and body.network == "cellular":
         active = False  # the user asked for Wi-Fi only: never treat a cellular phone as available
     await db.update("profiles", {"device_seen_at": _now().isoformat() if active else None}, {"id": eq(user.id)})
+    if active and profile.get("country"):  # a phone of this country is online: try its due local stores now
+        task = asyncio.create_task(markets.reprobe_on_heartbeat(
+            {**profile, "device_seen_at": _now().isoformat()}))
+        _bg_tasks.add(task)
+        task.add_done_callback(_bg_tasks.discard)
     s = get_settings()
     return {"ok": True, "active": active, "extractor_version": extractor_version(),
             "max_concurrent": s.device_fetch_max_concurrent, "job_timeout_s": s.device_fetch_job_ttl_s}

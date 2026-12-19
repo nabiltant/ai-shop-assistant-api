@@ -337,3 +337,19 @@ def test_ranking_drops_spam_when_a_clean_listing_exists_else_keeps_it_last():
     assert [r.product["id"] for r in out] == ["ok1"]  # the XL case and the universal listing are gone
     out = ranking.rank(products[:1], offers, providers, intent, "EUR", "DE")
     assert [r.product["id"] for r in out] == ["s"] and out[0].tier == 2  # nothing cleaner: kept, as a close match
+
+
+async def test_heartbeat_reprobes_due_local_markets_once_per_window(fake, monkeypatch):
+    blocked_market(fake)
+    calls = []
+
+    async def state(provider, profile, query):
+        calls.append(provider["id"])
+        return good_items(query), "ok", None
+
+    monkeypatch.setattr(onboard, "device_search_state", state)
+    markets._hb_last.clear()
+    res = await markets.reprobe_on_heartbeat(phone())
+    assert res and res["ok"] == 1 and calls
+    assert await markets.reprobe_on_heartbeat(phone()) is None  # rate limited: one run per country per window
+    assert await markets.reprobe_on_heartbeat(phone("")) is None  # no country: nothing to probe
