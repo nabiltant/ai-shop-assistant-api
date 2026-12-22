@@ -352,12 +352,15 @@ async def test_onboarding_enqueues_once_per_country(fake, hermes_http):
     assert await onboard.request_onboarding("MA", USER) is False  # (and the in-process cache)
     assert [j for j, _ in queued] == ["onboard_country"] and queued[0][1]["_job_id"] == "onboard:MA"
     assert fake.t("country_onboarding")[0]["status"] == "pending"
-    # done and fresh: nothing. Refresh date passed: once again.
+    # done: never again by itself, even with an old refresh date. Failed with a retry date passed: once again.
     row = fake.t("country_onboarding")[0]
     row.update(status="done", next_refresh_at=(datetime.now(UTC) + timedelta(days=10)).isoformat())
     onboard._asked.clear()
     assert await onboard.request_onboarding("MA") is False
     row["next_refresh_at"] = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
+    onboard._asked.clear()
+    assert await onboard.request_onboarding("MA") is False
+    row["status"] = "failed"
     onboard._asked.clear()
     assert await onboard.request_onboarding("MA") is True and len(queued) == 2
     onboard._asked.clear()
@@ -597,6 +600,9 @@ async def test_hermes_empty_seeds_known_stores_and_backs_off(onboarding_env, mon
     await onboard.onboard_country("MA")
     assert "(attempt 2)" in fake.t("country_onboarding")[0]["error"]
     assert len(asked) == 2  # Hermes is asked again (no 'resumes later' shortcut)
+    await onboard.onboard_country("MA")  # third failure: no more automatic tries
+    ob = fake.t("country_onboarding")[0]
+    assert "(attempt 3)" in ob["error"] and ob["next_refresh_at"] is None
 
 
 async def test_hermes_error_does_not_leave_country_pending_without_stores(onboarding_env, monkeypatch):

@@ -1,11 +1,11 @@
 """Country onboarding and market self-healing (background only, never blocks a search).
 
-  request_onboarding(country)  first search from a country (or a due refresh) -> ONE `onboard_country` arq job
+  request_onboarding(country)  first search from a country -> ONE `onboard_country` arq job; never again once done
   onboard_country(country)     Hermes lists the country's local + global stores -> providers + provider_markets
                                (candidate) -> cheap probes (the phone of a user from that country when online,
                                plain server HTTP) -> only stores that return products get Hermes / api-anything
                                learn + test -> markets promoted -> country_onboarding updated
-  markets_tick()               cron: re-check markets whose next_check_at passed, resume / refresh onboardings
+  markets_tick()               cron: re-check markets whose next_check_at passed, resume unfinished onboardings
 
 Hermes spend is capped and metered by app/agent/hermes_budget.py: before EVERY Hermes call (scout, learn, test) an
 estimate is reserved in ONE shared counter (ONBOARD_DAILY_TOKEN_BUDGET per rolling 24 h over ALL countries and runs,
@@ -88,7 +88,9 @@ async def claim_onboarding(country: str, *, requested_by: str | None = None, for
     elif status == "pending":
         claimable = force or (nxt is not None and nxt <= now) or (
             nxt is None and bool(requested and now - requested > PENDING_STALE))
-    else:  # done | failed
+    elif status == "done":
+        claimable = force  # one-time setup: only an admin can run it again
+    else:  # failed: retried while a next_refresh_at is set (see ONBOARD_MAX_ATTEMPTS)
         claimable = force or (nxt is not None and nxt <= now)
     if not claimable:
         return False
@@ -175,6 +177,11 @@ def retry_delay(attempt: int) -> timedelta:
     except ValueError:
         hours = [1, 6, 24]
     return timedelta(hours=min(hours[min(max(attempt, 1), len(hours)) - 1], 24))
+
+
+def next_retry(attempt: int) -> timedelta | None:
+    """Delay before the next try, or None after ONBOARD_MAX_ATTEMPTS failed runs (no more automatic tries)."""
+    return retry_delay(attempt) if attempt < get_settings().onboard_max_attempts else None
 
 
 async def seed_fallback(country: str) -> int:
@@ -546,7 +553,7 @@ async def onboard_country(country: str, ignore_budget: bool = False) -> dict:
     except Exception as e:  # noqa: BLE001 - background job: record, don't raise
         log.exception("onboarding %s failed", country)
         await _set_onboarding(country, status="failed", finished_at=_iso(), error=f"{type(e).__name__}: {e}"[:500],
-                              next_refresh_at=_iso(_now() + retry_delay(2)))
+                              next_refresh_at=None)  # unexpected crash: no automatic repeat
         return {"country": country, "status": "failed", "error": str(e)}
     finally:
         _running.discard(country)
@@ -557,12 +564,13 @@ async def _finish(country: str, status: str, *, error: str | None = None, retry:
     rows = await markets.country_rows(country)
     glob = await db.select("provider_markets", filters={"country": eq("*")}) if rows else []
     active = sum(1 for r in rows + glob if r.get("status") == "active")  # stores that serve this country
-    refresh = retry if retry is not None else timedelta(days=get_settings().onboard_refresh_days)
     prev = await db.select_one("country_onboarding", filters={"country": eq(country)}) or {}
     fin = repo._parse_ts(prev.get("finished_at"))
     carried = int(prev.get("tokens_used") or 0) if fin and _now() - fin < BUDGET_WINDOW else 0  # rolling window
-    values = {"status": status, "finished_at": _iso(), "stores_found": len(rows), "stores_active": active,
-              "tokens_used": max(tokens, 0) + carried, "error": error, "next_refresh_at": _iso(_now() + refresh)}
+    values = {"status": status, "stores_found": len(rows), "stores_active": active, "error": error,
+              "next_refresh_at": _iso(_now() + retry) if retry is not None else None}
+    if tokens > 0 or not carried:  # a run that spent nothing must not keep old spend inside the 24 h window
+        values |= {"finished_at": _iso(), "tokens_used": max(tokens, 0) + carried}
     await _set_onboarding(country, **values)
     try:  # every store of this country gets a fresh agent doc (markets, languages, shipping, quirks)
         await provider_docs.refresh_all(sorted({r["provider_id"] for r in rows + glob}), force=True)
@@ -589,7 +597,7 @@ async def _onboard(country: str, run: hermes_budget.Run, ignore_budget: bool = F
         log.warning("onboarding %s: %s (attempt %d); seeded %d known stores; retry in %s", country, why, attempt,
                     seeded, retry_delay(attempt))
         return await _finish(country, status, error=f"{why} (attempt {attempt})"[:500],
-                             retry=retry_delay(attempt), tokens=run.spent)
+                             retry=next_retry(attempt), tokens=run.spent)
 
     async def stopped(why: str) -> dict:
         """Budget / cap / kill switch: stop right now, leave the rest as candidates, resume later."""
@@ -611,7 +619,7 @@ async def _onboard(country: str, run: hermes_budget.Run, ignore_budget: bool = F
             await seed_fallback(country)
             return await _finish(country, "pending", retry=timedelta(hours=1), error=(
                 f"daily token budget exhausted (used {st['used']} of {budget} in the last 24h, "
-                f"reserved {st['reserved']}); will retry"))
+                f"reserved {st['reserved']}); " + ("resumes later" if resume else "will retry")))
     inst = await agent_setup.latest_install()
     if not inst:
         return await fail("api-anything is not installed yet")
@@ -711,7 +719,7 @@ async def _onboard(country: str, run: hermes_budget.Run, ignore_budget: bool = F
     tokens = run.spent
     if hermes_failed:  # seed stores were probed, but Hermes has to be asked again later (backoff)
         return await _finish(country, "failed", error=f"{hermes_failed} (attempt {attempt})"[:500],
-                             retry=retry_delay(attempt), tokens=tokens)
+                             retry=next_retry(attempt), tokens=tokens)
     if stop_budget:
         why = run.stopped or "token budget reached"
         log.warning("onboarding %s: %s (run spent %d)", country, why, run.spent)

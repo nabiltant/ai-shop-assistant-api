@@ -53,13 +53,17 @@ async def _loop(job: str, every_s: int, first_delay_s: int) -> None:
 
 
 def start_inline_loops() -> list[asyncio.Task]:
-    """Dev mode only: scheduler (1 min), tracker (15 min), repair (1 h), markets (15 min) inside the API process."""
-    return [
+    """Dev mode only: scheduler (1 min), repair (1 week, never right after a restart), markets (15 min) and, when
+    PRICE_TRACKING=true, tracker (15 min) inside the API process."""
+    week = 7 * 24 * 3600
+    loops = [
         asyncio.create_task(_loop("scheduler_tick", 60, 5)),
-        asyncio.create_task(_loop("tracker_tick", 900, 30)),
-        asyncio.create_task(_loop("repair_tick", 3600, 120)),
+        asyncio.create_task(_loop("repair_tick", week, week)),
         asyncio.create_task(_loop("markets_tick", 900, 90)),
     ]
+    if get_settings().price_tracking:
+        loops.append(asyncio.create_task(_loop("tracker_tick", 900, 30)))
+    return loops
 
 
 async def close() -> None:

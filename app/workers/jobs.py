@@ -5,7 +5,6 @@ Every job has the arq signature `async def job(ctx, **kwargs)`.
 
 import asyncio
 import logging
-import time
 from datetime import UTC, datetime, timedelta
 
 from app.agent import hermes_budget, onboard
@@ -715,13 +714,8 @@ async def learn_provider(ctx, *, provider_id: str) -> str:
     return await agent_setup.setup_provider(provider, inst, emit=log.info)
 
 
-_last_repair = 0.0
-
-
 async def repair_tick(ctx) -> int:
-    """Hourly: re-learn stores whose operations broke (site changed). Blocked stores wait for a proxy."""
-    global _last_repair
-    _last_repair = time.monotonic()
+    """Weekly: re-learn stores whose operations broke (site changed). Blocked stores wait for a proxy."""
     if not await agent_setup.latest_install():
         return 0
     broken = await db.select("provider_operations", columns="provider_id", filters={"status": eq("broken")})
@@ -745,15 +739,9 @@ async def onboard_country(ctx, *, country: str, ignore_budget: bool = False) -> 
 
 
 async def markets_tick(ctx) -> dict:
-    """Every 15 min: re-check markets whose next_check_at passed, resume / refresh country onboardings and (about
-    hourly, next to its own cron) re-learn broken api-anything operations."""
-    out = await onboard.markets_tick()
-    if time.monotonic() - _last_repair > 50 * 60:
-        try:
-            out["repaired"] = await repair_tick(ctx)
-        except Exception:  # noqa: BLE001
-            log.exception("repair from markets_tick failed")
-    return out
+    """Every 15 min: re-check markets whose next_check_at passed and resume unfinished country onboardings.
+    Broken operations are only re-learned by the weekly repair_tick."""
+    return await onboard.markets_tick()
 
 
 JOBS = {

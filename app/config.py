@@ -69,6 +69,8 @@ class Settings(BaseSettings):
     # Limits
     free_searches_per_day: int = 20
     free_max_schedules: int = 3
+    # re-price tracked products every 15 min and send price alerts (may use Hermes tokens)
+    price_tracking: bool = False
 
     # Research tuning
     max_providers_per_search: int = 5
@@ -107,13 +109,13 @@ class Settings(BaseSettings):
     per_provider_concurrency: int = 6
     search_cache_hours: int = 6
     # Product photos: after discover, the top N products with < 3 images get their gallery from the offer pages
-    # (cheap direct page fetch first; Hermes images task only when that finds nothing and the product has fewer
-    # than `images_hermes_below` images, max `images_hermes_concurrency` at a time; ~50k tokens each)
+    # (cheap direct page fetch / phone only by default. `images_hermes_below` > 0 also lets Hermes look when a
+    # product has fewer images than that, max `images_hermes_concurrency` at a time; ~50k tokens each)
     images_fill_top: int = 6  # Hermes (agent) images tasks only for the top N; the direct fetch covers every result
     images_direct_concurrency: int = 6
     images_direct_max: int = 40
     images_direct_fetch: bool = True
-    images_hermes_below: int = 1
+    images_hermes_below: int = 0
     images_hermes_concurrency: int = 2
 
     # Smart browsing (docs/smart-browsing.md in the Expo repo): the user's own phone loads store pages for the
@@ -153,7 +155,7 @@ class Settings(BaseSettings):
     onboard_seed_fallback: bool = True  # Hermes failed / returned nothing: add the built-in known stores as candidates
     onboard_retry_hours: str = "1,6,24"  # retry delay after the 1st, 2nd, 3rd+ failed onboarding run
     onboard_concurrency: int = 2  # stores set up in parallel during onboarding (1-2)
-    onboard_refresh_days: int = 30  # discovery is re-run for a country this often
+    onboard_max_attempts: int = 3  # failed onboarding runs of a country before it is left alone
     onboard_max_stores_listed: int = 25  # stores Hermes is asked to list per country
     provider_docs_enabled: bool = True  # per-store docs for agents (app/core/provider_docs.py, table provider_docs)
     markets_tick_batch: int = 6  # due markets re-checked per markets_tick run

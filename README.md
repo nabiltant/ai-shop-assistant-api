@@ -22,7 +22,7 @@ uv run uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
 - `HERMES_MODE=mock` (default) returns realistic fake products, so the whole app flow works end-to-end today.
-- `INLINE_WORKER=true` runs jobs, the scheduler and the price tracker inside the API process.
+- `INLINE_WORKER=true` runs jobs and the scheduler inside the API process (the price tracker only with `PRICE_TRACKING=true`).
 - API docs: http://localhost:8000/docs · health: http://localhost:8000/health?deep=true
 
 In the Expo app set `EXPO_PUBLIC_API_URL` (Android emulator `http://10.0.2.2:8000`, phone `http://<PC LAN IP>:8000`)
@@ -252,7 +252,7 @@ Run `hermes gateway` (serves `http://127.0.0.1:8642/v1`). Then set here `HERMES_
 Set `API_ANYTHING_URL` and `API_ANYTHING_TOKEN` (from `~/.api-anything/serve-token`). Then call
 `POST /v1/admin/bootstrap` once. Hermes learns each store, and the results land in `provider_operations`.
 `provider_operations.operation` is the op name, or `op:argname` when the op's input isn't `query`/`url`.
-After 3 failures in a row an op is marked `broken` and re-learned by the hourly repair job.
+After 3 failures in a row an op is marked `broken` and re-learned by the weekly repair job.
 
 **LLM** (the conversational agent + research answer text; strongly recommended). Any OpenAI-compatible Chat
 Completions API: `POST {LLM_BASE_URL}/chat/completions` with `Authorization: Bearer {LLM_API_KEY}`. Without it,
@@ -399,7 +399,7 @@ every other country amazon.com. `/v1/go` uses the profile country, or the curren
    `window.runParams` / `imageModule` / `"imagePathList"` / `"imageUrl"` are parsed, bot-check / punish pages are
    detected and logged (`page images: <url> -> bot check ...` / `no images (...)` at INFO, so a store that blocks
    the server is visible in the logs). Only for the top `IMAGES_FILL_TOP` (6) products, only when the direct fetch
-   found nothing and the product has fewer than `IMAGES_HERMES_BELOW` (1) images, a Hermes images task runs
+   found nothing and the product has fewer than `IMAGES_HERMES_BELOW` (0 = off by default) images, a Hermes images task runs
    (~50k tokens each, `IMAGES_HERMES_CONCURRENCY` at a time). Direct fetches are recorded as executor `api_anything` tier 1 in `agent_tasks` (the table's check
    constraint has no separate value). `IMAGES_DIRECT_FETCH=false` disables them; `HERMES_MODE=mock` never
    fetches real pages.
@@ -597,8 +597,9 @@ At most 10 products per search (ranking) is unchanged; the store count per searc
    its products are shown only if the market is already `active` AND they pass the relevance gate (so in practice
    never) - the result only updates the health stats. Real stores report their result too.
 5. `markets_tick` (cron, every 15 min) re-checks markets whose `next_check_at` passed with a canned query
-   (api-anything op, else server HTTP, else the phone), resumes / refreshes due onboardings (every
-   `ONBOARD_REFRESH_DAYS`, default 30) and about hourly re-learns broken api-anything operations (`repair_tick`).
+   (api-anything op, else server HTTP, else the phone), resumes unfinished onboardings. A
+   `done` country is never set up again (admin `force` only); a failing one is tried `ONBOARD_MAX_ATTEMPTS` (3) times.
+   Broken api-anything operations are re-learned once a week (`repair_tick`, Monday 03:07).
 
 **Selection** (`app/core/markets.py: select_markets`): rows of the user's country + `*` (global). Local ACTIVE and
 global ACTIVE markets (plus the `.com` Amazon store) are interleaved (local first), so both kinds get a slot; affinity
@@ -634,7 +635,7 @@ API logs one warning and keeps using `regions.py`.
 **Settings**: `MARKETS_ENABLED` (true), `MARKETS_EXPLORE` (true), `ONBOARD_COUNTRIES` (true; also needs
 `HERMES_MODE=http`), `ONBOARD_MAX_STORES_PER_RUN` (12 Hermes learn/test runs per run), `ONBOARD_DAILY_TOKEN_BUDGET`
 (300000 GLOBAL Hermes tokens per rolling 24 h, all countries and runs; an estimate - `ONBOARD_SCOUT_ESTIMATE_TOKENS` 40000 / `ONBOARD_CALL_ESTIMATE_TOKENS` 60000 - is reserved atomically before EVERY Hermes call, real tokens are accounted after; `ONBOARD_MAX_TOKENS_PER_RUN` 150000; one onboarding run at a time; `ONBOARD_COUNTRIES=false` is a kill switch; `GET /v1/admin/markets` shows `budget` used/reserved/remaining/by_country and `why_not_active` per market), `ONBOARD_CONCURRENCY` (2, max 2),
-`ONBOARD_REFRESH_DAYS` (30), `ONBOARD_MAX_STORES_LISTED` (25), `MARKETS_TICK_BATCH` (6 re-checks per tick).
+`ONBOARD_MAX_ATTEMPTS` (3), `ONBOARD_MAX_STORES_LISTED` (25), `MARKETS_TICK_BATCH` (6 re-checks per tick).
 
 **Local stores the server cannot load (HTTP 403 from the data-centre IP).** The user's phone is a real local IP, so
 `markets.reprobe_via_device(country)` re-probes `blocked` / `dead` / unproven markets of a country through the phone of a
@@ -678,8 +679,8 @@ forces a discovery run (202; `queued:false` when one is already pending or runni
 ```powershell
 docker compose up -d --build     # redis + api + 2 workers + api-anything
 ```
-Worker command: `arq app.workers.settings.WorkerSettings` (cron: scheduler every minute, tracker every 15 min,
-repair hourly). Set `INLINE_WORKER=false` and `REDIS_URL`.
+Worker command: `arq app.workers.settings.WorkerSettings` (cron: scheduler every minute, markets every 15 min,
+repair weekly, tracker every 15 min only with `PRICE_TRACKING=true`). Set `INLINE_WORKER=false` and `REDIS_URL`.
 
 ## Development
 

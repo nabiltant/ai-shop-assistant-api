@@ -26,9 +26,10 @@ class WorkerSettings:
     functions = list(jobs.JOBS.values())
     cron_jobs = [
         cron(jobs.scheduler_tick, second=0, run_at_startup=True),  # every minute
-        cron(jobs.tracker_tick, minute={0, 15, 30, 45}),
-        cron(jobs.repair_tick, minute=7),
+        cron(jobs.repair_tick, weekday="mon", hour=3, minute=7),  # once a week: it spends Hermes tokens
         cron(jobs.markets_tick, minute={3, 18, 33, 48}),
+        # price tracking re-prices tracked products (may use Hermes): off unless PRICE_TRACKING=true
+        *([cron(jobs.tracker_tick, minute={0, 15, 30, 45})] if get_settings().price_tracking else []),
     ]
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url or "redis://localhost:6379/0")
     on_startup = startup

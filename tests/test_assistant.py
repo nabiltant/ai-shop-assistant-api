@@ -277,6 +277,9 @@ async def test_fill_images_direct_fetch_merges_gallery(fake, monkeypatch):  # no
 
 
 async def test_fill_images_falls_back_to_agent_only_when_needed(fake, monkeypatch):  # noqa: F811
+    from app.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "images_hermes_below", 1)  # Hermes photo search is off by default
     ids = await _products_without_photos(fake, n=8)
     monkeypatch.setattr(page_images, "enabled", lambda: True)
 

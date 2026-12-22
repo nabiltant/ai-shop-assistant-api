@@ -212,6 +212,9 @@ async def test_fetch_images_tries_canonical_then_mobile_and_skips_bot_pages(monk
 
 
 async def test_fill_images_covers_all_results_but_hermes_only_top_6(fake, monkeypatch):  # noqa: F811
+    from app.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "images_hermes_below", 1)  # Hermes photo search is off by default
     ids = await _products_without_photos(fake, n=9)
     monkeypatch.setattr(page_images, "enabled", lambda: True)
     got = []
