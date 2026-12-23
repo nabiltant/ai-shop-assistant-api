@@ -295,6 +295,8 @@ class DiscoverItem(BaseModel):
     model: str | None = None
     rating: Rating = None
     review_count: Count = None
+    # the shared reading rule that gave the price (page_cards.report_wrong_price); internal, never stored
+    page_rule: str | None = Field(default=None, exclude=True)
 
     @field_validator("images", mode="before")
     @classmethod

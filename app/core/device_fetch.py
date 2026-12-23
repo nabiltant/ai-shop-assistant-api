@@ -1138,9 +1138,12 @@ def validate_result(job: dict, body: dict, *, max_items: int = 60) -> tuple[dict
 # ----------------------------------------------------------------------------------------------- html fallback
 def snapshot_items(raw: list[dict], job: dict, base: str) -> list[dict]:
     """Raw card readings (page_cards.py) through the same validation as every phone item (store host, sane price)."""
-    out = [clean_item(r, base=base, allowed_host=job["allowed_host"], page_currency=None, search_url=job.get("url"))
-           for r in raw]
-    return [i for i in out if i]
+    out = []
+    for r in raw:
+        i = clean_item(r, base=base, allowed_host=job["allowed_host"], page_currency=None, search_url=job.get("url"))
+        if i:
+            out.append({**i, "page_rule": r["page_rule"]} if r.get("page_rule") else i)
+    return out
 
 
 async def read_snapshot(job: dict, body: dict) -> tuple[list[dict], list[dict]]:
@@ -1153,8 +1156,8 @@ async def read_snapshot(job: dict, body: dict) -> tuple[list[dict], list[dict]]:
     base = _str(body.get("final_url"), 2000) or job["url"]
     try:
         cards = await asyncio.to_thread(page_cards.read_cards, body["html"], base, job["allowed_host"], job["url"])
-        raw = page_cards.free_items(cards) or await page_cards.recipe_items(cards, job["allowed_host"],
-                                                                            job.get("user_id"))
+        raw = page_cards.free_items(cards) or await page_cards.rule_items(
+            cards, job["allowed_host"], job.get("country"), job.get("user_id"))
     except Exception:  # noqa: BLE001 - an odd page must not fail the job
         log.exception("reading the page snapshot of %s failed", job["allowed_host"])
         return [], []

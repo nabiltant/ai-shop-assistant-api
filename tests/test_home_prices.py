@@ -397,9 +397,10 @@ async def test_verify_prices_reads_the_pages_of_marketplace_results(fake, monkey
     run = SimpleNamespace(device=True, settings=get_settings(), product_ids=[product["id"]], profile={
         "country": "MA", "currency": "MAD", "locale": "fr"}, user_id="u", search_id="s", country="MA",
         providers_by_id={"aliexpress": ALI, "amazon_com": amz}, selection=None, _verify_planned=set(),
-        _verify_jobs=0, _price_changed=False, ranked_calls=0)
+        _verify_jobs=0, _price_changed=False, ranked_calls=0, _rule_offers={})
     run._market_notes = lambda p: ""
     run._schedule_rank = lambda: None
+    run._check_rule_price = lambda o, i: orchestrator.SearchRun._check_rule_price(run, o, i)
     run._apply_verified = lambda o, i: orchestrator.SearchRun._apply_verified(run, o, i)
     ranked = [ranking.Ranked(product=product, best_offer=offer, score=1.0, rank=1)]
     n = await orchestrator.SearchRun.verify_prices(run, ranked)

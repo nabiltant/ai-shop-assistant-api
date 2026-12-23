@@ -190,6 +190,7 @@ class SearchRun:
         self._device_errors: dict[str, str] = {}  # provider_id -> why the phone brought nothing
         self._settled: set[str] = set()  # stores whose page the phone loaded: no Hermes browsing for them
         self._snapshot_tasks: set[asyncio.Task] = set()
+        self._rule_offers: dict[str, tuple] = {}  # offer id -> (which reading rule, its price, currency)
         self._snapshot_used = False  # one paid page reading per search
         self._snapshot_pending: set[str] = set()  # stores whose page is being read: no verdict on them yet
         self._record_later: dict[str, tuple[TaskSpec, str]] = {}
@@ -576,9 +577,10 @@ class SearchRun:
                     await runner
                 failed = not done or done.get("status") != "done"
                 items, cards = (payload or {}).get("items") or [], (payload or {}).get("cards") or []
-                if not items and cards and s.snapshot_hermes and not self._snapshot_used:
+                if not items and cards and await self._may_read_snapshot(job, cards) and not self._snapshot_used:
                     self._snapshot_used = True
-                    raw, _ = await page_cards.hermes_items(cards, job["allowed_host"], self.user_id)
+                    raw, _ = await page_cards.hermes_items(cards, job["allowed_host"], job["country"],
+                                                            self.user_id)
                     items = device_fetch.snapshot_items(raw, job, job["url"])
                 return items, "device", (
                     (done or {}).get("error") or ("timeout" if failed else None))
@@ -623,6 +625,8 @@ class SearchRun:
             except Exception as e:  # noqa: BLE001
                 log.warning("upsert failed for %s: %s", item.url, e)
                 return
+            if offer and item.page_rule and item.price is not None:
+                self._rule_offers[offer["id"]] = (item.page_rule, item.price, item.currency)
             if product["id"] not in self.product_ids:
                 self.product_ids.append(product["id"])
             if product["id"] not in store_seen:
@@ -697,6 +701,11 @@ class SearchRun:
         except Exception:  # noqa: BLE001 - never blocks a search
             log.exception("store setup request failed")
 
+    async def _may_read_snapshot(self, job: dict, cards: list[dict]) -> bool:
+        """Would a paid page reading really happen? If not (a rule stands, a cap), the one of this search stays free.
+        Check `_snapshot_used` AFTER this await."""
+        return bool(await page_cards.call_slot(cards, job["allowed_host"], job["country"], self.user_id))
+
     async def _snapshot(self, spec: TaskSpec, cards: list[dict]) -> None:
         """`_read_snapshot`, then the store's market result that waited for it."""
         pid = spec.provider["id"]
@@ -716,7 +725,7 @@ class SearchRun:
         job = device_fetch.build_job(spec.provider, self.profile, "search", query=spec.query)
         if not job:
             return
-        raw, tokens = await page_cards.hermes_items(cards, job["allowed_host"], self.user_id)
+        raw, tokens = await page_cards.hermes_items(cards, job["allowed_host"], job["country"], self.user_id)
         items = DiscoverResult.model_validate(
             {"items": device_fetch.snapshot_items(raw, job, job["url"])}).items if raw else []
         if spec.agent_task_id and tokens:
@@ -1006,7 +1015,8 @@ class SearchRun:
             if (row or {}).get("status") == "done" or any(k in str(reason).lower() for k in SETTLED_ERRORS):
                 self._settled.add(pid)
             cards = (payload or {}).get("cards") or []
-            if cards and self.settings.snapshot_hermes and not self._snapshot_used:
+            job = device_fetch.build_job(spec.provider, self.profile, "search", query=spec.query) if cards else None
+            if job and await self._may_read_snapshot(job, cards) and not self._snapshot_used:
                 self._snapshot_used = True
                 self._snapshot_pending.add(pid)
                 self._track(asyncio.create_task(self._snapshot(spec, cards)), self._snapshot_tasks)
@@ -1099,6 +1109,8 @@ class SearchRun:
             verify = bool(prov) and matching.is_price_verify_store(prov, self._market_notes(prov))
             if verify:  # the page price (what the user sees) is checked against the listing price
                 await self._apply_verified(offer, item)
+            else:
+                await self._check_rule_price(offer, item)
             await apply_device_product(item, product_id=product["id"], offer_id=offer["id"], country=self.country,
                                        skip_price=verify)
             self._schedule_rank()
@@ -1118,9 +1130,26 @@ class SearchRun:
         row = self.selection.rows.get(provider["id"]) if self.selection else None
         return str((row or {}).get("notes") or "")
 
+    async def _check_rule_price(self, offer: dict, page: dict) -> None:
+        """The product page shows a clearly other price than the reading rule took from the search page: the rule
+        stops for this user, for everybody when a second user reports it. Never raises."""
+        mark, price, currency = self._rule_offers.get(offer.get("id"), (None, None, None))
+        if not mark or page.get("currency_source") not in matching._CERTAIN_SOURCES:
+            return
+        verdict, diff = matching.judge_price((price, currency), (page.get("price"), page.get("currency")),
+                                             self.settings.price_verify_tolerance)
+        low, high = page.get("price_min"), page.get("price_max")
+        in_range = low is not None and high is not None and page["currency"] == currency and low <= price <= high
+        if verdict == "overwrite" and diff is not None and not in_range:
+            try:
+                await page_cards.report_wrong_price(mark, self.user_id)
+            except Exception:  # noqa: BLE001 - a bonus
+                log.exception("reporting the page rule %s failed", mark)
+
     async def _apply_verified(self, offer: dict, item: dict) -> dict:
         """Judge one page read against its offer (matching.apply_verified_price); remembers the offer as verified."""
         self._verify_planned.add(offer["id"])
+        await self._check_rule_price(offer, item)
         try:
             res = await matching.apply_verified_price(offer, item, country=self.country)
         except Exception:  # noqa: BLE001 - verification is a bonus

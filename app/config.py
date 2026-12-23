@@ -148,12 +148,21 @@ class Settings(BaseSettings):
     onboard_max_tokens_per_run: int = 150_000  # one onboarding run never spends more than this
     onboard_scout_estimate_tokens: int = 40_000  # reserved before a store-discovery (scout) call
     onboard_call_estimate_tokens: int = 60_000  # reserved before every learn / test call
-    # page snapshot fallback (app/core/page_cards.py): the phone loaded a store page nobody can read -> one small Hermes
-    # call over the card texts (~20-30k tokens), at most once per search, per store per week and this often per day.
-    # OFF: the page text is untrusted and the Hermes agent has tools (prompt injection). Turn it on only when Hermes
-    # answers these calls with a model / profile that has NO tools. The free page reading does not need it.
+    # page snapshot fallback (app/core/page_cards.py): the phone loaded a store page nobody can read -> one small AI
+    # call over the card texts, at most once per search, per user per day, per store per week (more to confirm a
+    # rule) and this often per day.
+    # The page text is untrusted (prompt injection), so it goes to its own OpenAI-compatible model WITHOUT tools, never
+    # to the Hermes agent. No SNAPSHOT_LLM_URL / _MODEL, or the Hermes address = no call. The free reading needs none.
     snapshot_hermes: bool = False
+    snapshot_llm_url: str = ""  # base URL with /v1
+    snapshot_llm_api_key: str = ""
+    snapshot_llm_model: str = ""
     snapshot_max_per_day: int = 4
+    # a learned reading rule is shared with a country only after the pages of this many different users gave the same
+    # rule (at least 2). Accounts younger than this many days, or of unknown age, make no paid call and can not confirm
+    # or remove a rule; the free reading and shared rules work for them as for everybody
+    snapshot_rule_users: int = 3
+    snapshot_rule_min_account_days: int = 7
     snapshot_estimate_tokens: int = 30_000
     onboard_probe_min_ok: int = 3  # relevant results (over canned queries) before a probed store is promoted
     onboard_dead_after_errors: int = 3  # ConnectError / DNS failures in a row before a store is `dead`

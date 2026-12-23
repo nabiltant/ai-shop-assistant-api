@@ -2,8 +2,11 @@
 
 import logging
 import time
+import uuid
 from datetime import UTC, date, datetime, timedelta
 
+from app.config import get_settings
+from app.core.http import client
 from app.db.postgrest import db, eq, in_
 
 log = logging.getLogger(__name__)
@@ -42,6 +45,20 @@ async def insert_pair(first: dict, second: dict) -> tuple[dict, dict]:
 async def get_profile(user_id: str) -> dict:
     p = await db.select_one("profiles", filters={"id": eq(user_id)})
     return p or {"id": user_id, "currency": "EUR", "country": None, "timezone": "UTC", "plan": "free"}
+
+
+async def account_created(user_id: str) -> datetime | None:
+    """When the login account was made, from Supabase Auth itself: users may write their own `profiles` row, so its
+    created_at proves nothing. None = unknown. Never raises."""
+    s = get_settings()
+    try:
+        r = await client("gotrue").get(
+            f"{s.supabase_url.rstrip('/')}/auth/v1/admin/users/{uuid.UUID(user_id)}", timeout=10,
+            headers={"apikey": s.supabase_service_role_key, "Authorization": f"Bearer {s.supabase_service_role_key}"})
+        return _parse_ts(r.json().get("created_at")) if r.status_code == 200 else None
+    except Exception as e:  # noqa: BLE001
+        log.info("account age unknown: %s", type(e).__name__)
+        return None
 
 
 async def providers(enabled_only: bool = True) -> list[dict]:

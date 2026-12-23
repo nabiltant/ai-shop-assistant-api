@@ -674,9 +674,21 @@ for shoes), local stores that fit come first, then Amazon and the other global s
 language (`app/core/local_query.py`, French). A local store without a verdict gets ONE Hermes / api-anything setup in
 the background (`onboard.setup_local_store`, only when `API_ANYTHING_URL` is set); afterwards its API answers first
 (0 tokens). Stores that refuse the server are loaded by the user's phone. When the phone's page has no readable product,
-`app/core/page_cards.py` reads the page HTML itself (free). An optional last step, one small Hermes call over the card texts, is off by default
-(`SNAPSHOT_HERMES=false`): page text is untrusted and Hermes has tools, so enable it only with a tool-free model or
-profile (then: once per search, once per store and week, `SNAPSHOT_MAX_PER_DAY`).
+`app/core/page_cards.py` reads the page HTML itself (free). An optional last step, one small AI call over the card
+texts, is off by default (`SNAPSHOT_HERMES=false`). Page text is untrusted, so the call goes only to a separate model
+without tools (`SNAPSHOT_LLM_URL`, `SNAPSHOT_LLM_API_KEY`, `SNAPSHOT_LLM_MODEL`; not set, or the address or key of
+Hermes = no call). Limits: once per search, once per user and day, `SNAPSHOT_MAX_PER_DAY`, and per country and store once
+a week plus one call for each other user a rule needs; a call that taught no rule locks the store for one hour only.
+What a call teaches is one small reading rule (Redis `snapshot:rule:<CC>:<host>`, 30 days; no text, price or link of the
+page). It is a candidate (`...:candidates`), used for its own user only, until the pages of `SNAPSHOT_RULE_USERS` (3)
+different users gave the same rule. Then every user in that country reads that store without AI. Only accounts of at
+least `SNAPSHOT_RULE_MIN_ACCOUNT_DAYS` (7) days make AI calls and confirm or remove rules (age from Supabase Auth;
+unknown = no); new users still get the free reading and the shared rules. Test servers can set it to 0.
+When a product page the phone opened in the same search shows a price that differs by more than
+`PRICE_VERIFY_TOLERANCE`, the rule stops for that user. It is removed for everybody after such reports from 2 different
+users, or when it cannot read the pages of 2 different users without a success in between; the weekly locks of that
+store and country go too, so it can be learned again at once (the daily limits stay). Not stopped: 3 old accounts
+sharing a wrong rule, 2 removing a good one; a wrong price whose product page nobody opens.
 
 **Admin** (`X-Admin-Key`): `GET /v1/admin/markets?country=MA` lists the markets that serve that country (its own +
 global) with status / via / counters, and the onboarding rows; `POST /v1/admin/markets/onboard {"country": "MA"}`
