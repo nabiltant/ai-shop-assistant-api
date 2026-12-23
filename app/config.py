@@ -148,15 +148,11 @@ class Settings(BaseSettings):
     onboard_max_tokens_per_run: int = 150_000  # one onboarding run never spends more than this
     onboard_scout_estimate_tokens: int = 40_000  # reserved before a store-discovery (scout) call
     onboard_call_estimate_tokens: int = 60_000  # reserved before every learn / test call
-    # page snapshot fallback (app/core/page_cards.py): the phone loaded a store page nobody can read -> one small AI
-    # call over the card texts, at most once per search, per user per day, per store per week (more to confirm a
-    # rule) and this often per day.
-    # The page text is untrusted (prompt injection), so it goes to its own OpenAI-compatible model WITHOUT tools, never
-    # to the Hermes agent. No SNAPSHOT_LLM_URL / _MODEL, or the Hermes address = no call. The free reading needs none.
+    # page snapshot fallback (app/core/page_cards.py): the phone loaded a store page nobody can read -> one small Hermes
+    # call, at most once per search, per user per day, per store per week (more to confirm a rule) and this often per
+    # day. Only for the shops of app/agent/known_stores.py. Hermes has tools and the page is untrusted, so no word of
+    # the page is sent: only placeholders, text lengths and prices. The free reading needs no call.
     snapshot_hermes: bool = False
-    snapshot_llm_url: str = ""  # base URL with /v1
-    snapshot_llm_api_key: str = ""
-    snapshot_llm_model: str = ""
     snapshot_max_per_day: int = 4
     # a learned reading rule is shared with a country only after the pages of this many different users gave the same
     # rule (at least 2). Accounts younger than this many days, or of unknown age, make no paid call and can not confirm

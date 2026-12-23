@@ -674,10 +674,13 @@ for shoes), local stores that fit come first, then Amazon and the other global s
 language (`app/core/local_query.py`, French). A local store without a verdict gets ONE Hermes / api-anything setup in
 the background (`onboard.setup_local_store`, only when `API_ANYTHING_URL` is set); afterwards its API answers first
 (0 tokens). Stores that refuse the server are loaded by the user's phone. When the phone's page has no readable product,
-`app/core/page_cards.py` reads the page HTML itself (free). An optional last step, one small AI call over the card
-texts, is off by default (`SNAPSHOT_HERMES=false`). Page text is untrusted, so the call goes only to a separate model
-without tools (`SNAPSHOT_LLM_URL`, `SNAPSHOT_LLM_API_KEY`, `SNAPSHOT_LLM_MODEL`; not set, or the address or key of
-Hermes = no call). Limits: once per search, once per user and day, `SNAPSHOT_MAX_PER_DAY`, and per country and store once
+`app/core/page_cards.py` reads the page HTML itself (free). An optional last step, one small Hermes call
+(`SNAPSHOT_HERMES=false` by default, needs `HERMES_MODE=http`), is only made for the shops in
+`app/agent/known_stores.py` of the user's country, not for stores found by an agent or a user. The page is untrusted and
+Hermes has tools, so no word, class or link of the page is sent: each text is a placeholder (`TEXT_3`) with its length,
+plus the amounts that look like prices, written again by the API (`149.00 MAD`). Hermes answers placeholder + price; the
+title comes from the card. Limits: once per search, once per user and day, `SNAPSHOT_MAX_PER_DAY`, the Hermes token
+budget (`ONBOARD_DAILY_TOKEN_BUDGET`, `ONBOARD_COUNTRIES=false` stops it too), and per country and store once
 a week plus one call for each other user a rule needs; a call that taught no rule locks the store for one hour only.
 What a call teaches is one small reading rule (Redis `snapshot:rule:<CC>:<host>`, 30 days; no text, price or link of the
 page). It is a candidate (`...:candidates`), used for its own user only, until the pages of `SNAPSHOT_RULE_USERS` (3)
