@@ -152,7 +152,7 @@ async def test_research_prompt_includes_fast_path(env):
     provider = f.t("providers")[0]
     spec = TaskSpec(task_type="discover", provider=provider, query="sony xm5")
     fp = await hermes.fast_path(spec)
-    assert f'{INSTALL["cli_command"]} call amazon search query="sony xm5" --max-tier 1' in fp
+    assert f"{INSTALL['cli_command']} call amazon search 'query=sony xm5' --max-tier 1" in fp
 
     other = TaskSpec(task_type="discover", provider=f.t("providers")[1], query="x")
     assert "none learned" in await hermes.fast_path(other)

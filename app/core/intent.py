@@ -713,6 +713,8 @@ async def parse(message: str, *, history: list[dict] | None = None, currency: st
     from app.core import followup
 
     s = get_settings()
+    if s.llm_is_hermes and (context.has_shop_text if context else history):
+        use_llm = False  # Hermes has tools: it never gets shop page text (titles in earlier answers)
     if s.llm_enabled and use_llm:
         try:
             msgs = [{"role": "system", "content": SYSTEM_PROMPT}]

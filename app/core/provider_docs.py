@@ -21,6 +21,7 @@ import time
 from collections import Counter
 from datetime import UTC, datetime
 
+from app.agent.safe_text import one_line, safe_url
 from app.config import get_settings
 from app.core import device_fetch
 from app.core.regions import AFFINITY, cc
@@ -45,6 +46,9 @@ FAMILY_QUIRKS = {
     "steam": "Games only: not a physical-product store.", "generic": "Read through JSON-LD / embedded state / "
     "heuristic cards by the generic extractor: the search URL template must work in a normal browser.",
 }
+
+
+SERVER_REFUSED = "The server is refused by this store: use the user's phone (device path) or skip it."
 
 
 def _iso() -> str:
@@ -130,7 +134,7 @@ def build(c: dict) -> tuple[str, dict]:
     if p.get("setup_error"):
         quirks.append(f"Setup error: {str(p['setup_error'])[:300]}")
     if p.get("setup_status") in ("blocked", "failed"):
-        quirks.append("The server is refused by this store: use the user's phone (device path) or skip it.")
+        quirks.append(SERVER_REFUSED)
     for m in markets:
         if m["last_error"] and m["status"] in ("degraded", "blocked", "dead"):
             quirks.append(f"{m['country']}: last error '{str(m['last_error'])[:160]}' ({m['status']})")
@@ -271,20 +275,29 @@ async def index() -> list[dict]:
     return sorted(out, key=lambda x: x["id"])
 
 
+def _template(url: str) -> str | None:
+    """A search URL pattern that is safe in a prompt (`{q}` kept), or None."""
+    clean = safe_url(url.replace("{q}", "QUERYWORDS"))
+    return clean.replace("QUERYWORDS", "{q}") if clean else None
+
+
 def short(d: dict) -> str:
-    """3-6 lines about one store for an agent prompt."""
+    """3-6 lines about one store for a Hermes prompt. Hermes has tools: the error texts (setup error, last error) can
+    hold words of a shop page or of a phone, so they stay in the admin document and only our own quirks are given."""
     active = [m["country"] for m in d.get("markets", []) if m.get("status") == "active"]
     bad = [f"{m['country']}:{m['status']}" for m in d.get("markets", [])
            if m.get("status") in ("degraded", "blocked", "dead")]
-    bits = [f"- {d.get('name') or d['id']} ({d.get('domain')}): setup {d.get('setup_status')}; "
+    bits = [f"- {one_line(d.get('name') or d['id'], 80)} ({one_line(d.get('domain'), 200)}): "
+            f"setup {d.get('setup_status')}; "
             f"active in {', '.join(active) or 'no country yet'}" + (f"; problems {', '.join(bad)}" if bad else "")]
     loads = d.get("loads") or {}
     bits.append("  loads: " + ("phone" if loads.get("phone") else "") + (" server" if loads.get("server") else ""))
     for m in d.get("markets", []):
-        if m.get("search_url_template"):
-            bits.append(f"  search URL {m['country']}: {m['search_url_template']}")
+        tpl = _template(m.get("search_url_template") or "")
+        if tpl:
+            bits.append(f"  search URL {m['country']}: {tpl}")
             break
-    for q in (d.get("quirks") or [])[:2]:
+    for q in [q for q in d.get("quirks") or [] if q in (*FAMILY_QUIRKS.values(), SERVER_REFUSED)][:2]:
         bits.append(f"  quirk: {q[:200]}")
     return "\n".join(bits)
 

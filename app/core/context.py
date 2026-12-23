@@ -102,6 +102,7 @@ class ConversationContext:
     offer_intent: Intent | None = None
     last_compare: dict | None = None  # metadata.compare of the latest assistant answer (when it was a comparison)
     last_answer: str | None = None  # text of the latest completed assistant message
+    loaded: bool = True  # False = loading failed half-way: what the history holds is not known
 
     @property
     def base_intent(self) -> Intent | None:
@@ -111,6 +112,13 @@ class ConversationContext:
     @property
     def has_results(self) -> bool:
         return bool(self.results)
+
+    @property
+    def has_shop_text(self) -> bool:
+        """Text of shop pages (titles, brands, specs ...) may be in this conversation: a search was run in it, so its
+        results, comparisons and every later answer can hold some. Never sent to Hermes (Settings.llm_is_hermes)."""
+        return bool(not self.loaded or self.search or self.results or self.last_compare
+                    or any(h.get("type") == "search_answer" or h.get("search_id") for h in self.history))
 
     def prices(self) -> list[float]:
         """Result prices in the user's currency (budgets are in it too)."""
@@ -226,7 +234,7 @@ async def load(conversation_id: str, *, current: str | None = None, history_limi
                currency: str | None = None) -> ConversationContext:
     """Everything a follow-up can refer to. `current` is the user message being answered (left out of the
     history). Never raises: a broken context just means no memory."""
-    ctx = ConversationContext()
+    ctx = ConversationContext(loaded=False)
     try:
         msgs = await db.select("messages", columns="id,role,content,metadata,status,created_at,search_id",
                                filters={"conversation_id": eq(conversation_id)}, order="created_at.desc",
@@ -269,6 +277,7 @@ async def load(conversation_id: str, *, current: str | None = None, history_limi
                 ctx.offer = {"message_id": offer_msg["id"], "state": meta.get("state", "pending"), **offer}
                 ctx.offer_intent = _intent(offer.get("intent") or {k: offer.get(k) for k in (
                     "query", "budget_max", "currency", "category", "must_have", "brands") if offer.get(k) is not None})
+        ctx.loaded = True
     except Exception:  # noqa: BLE001 - memory is best effort
         log.exception("loading conversation context failed")
     return ctx

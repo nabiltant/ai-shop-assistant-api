@@ -1,8 +1,14 @@
 """Prompts sent to the Hermes agent: one-time install, per-store learning, per-store test, and research."""
 
 import json
+import shlex
 
 from app.agent.hermes_client import REPLY_RULE
+from app.agent.safe_text import call_command, one_line
+
+# the agent itself puts a link it read from a shop page into a command
+_URL_RULE = ("Put the url in single quotes in the command. Skip a url that has a quote, backtick, $, backslash, space "
+             "or line break.")
 
 SETUP_SYSTEM = f"""You are the setup engineer for the "AI Shop Assistant" product-research service.
 You run on the project's own server with terminal access. Work step by step, verify every step, and fix
@@ -83,15 +89,17 @@ def _notes_block(notes: str) -> str:
 
 def learn_prompt(provider: dict, install: dict, examples: list[str], notes: str = "") -> str:
     cli = install.get("cli_command") or "api-anything"
+    name, domain = one_line(provider["name"], 80), one_line(provider["domain"], 200)
+    country = one_line(provider.get("country") or "global", 10)
     return f"""Create fast api-anything read operations for this store, using the api-anything copy in
 `{install.get('repo_path')}` (CLI: `{cli}`).
 
-Store: {provider['name']}  domain: {provider['domain']}  country: {provider.get('country') or 'global'}
-api-anything site name hint: {provider.get('api_anything_site') or 'none'}
+Store: {name}  domain: {domain}  country: {country}
+api-anything site name hint: {one_line(provider.get('api_anything_site') or 'none', 100)}
 Example searches (use the store's language): {json.dumps(examples, ensure_ascii=False)}
 {_notes_block(notes)}
 Steps:
-1. Check if the catalog already knows this site (`{cli} find {provider['domain']}`, then list its operations).
+1. Check if the catalog already knows this site (`{cli} find {shlex.quote(domain)}`, then list its operations).
    Reuse existing operations when they return what we need.
 2. Otherwise learn them, as documented in the repo (docs/REFERENCE.md, `learn`):
    a. SEARCH operation - input: search text. Output: list of products with title, url, price, currency, image
@@ -99,7 +107,7 @@ Steps:
    b. PRODUCT operation - input: product page URL. Output: price, original price, currency, in stock,
       delivery time, seller, image URLs, specs, rating, review count.
 3. Test both with one real call each: search "{examples[0]}", then call the product operation on the first
-   result's url. Use the lowest tier that works.
+   result's url. Use the lowest tier that works. {_URL_RULE}
 4. Learning needs a Chromium browser. One exists on this server (look under /opt/data/tools/, e.g.
    chromium-*/chrome-linux64/chrome); point api-anything at it as its docs describe (env var or flag) if it
    cannot find a browser by itself.
@@ -152,13 +160,15 @@ Result JSON (include blocked ones too, with works=false):
 def test_prompt(provider: dict, install: dict, site: str, discover: dict, product: dict | None, query: str,
                 notes: str = "") -> str:
     cli = install.get("cli_command") or "api-anything"
-    d_arg = discover.get("arg") or "query"
-    d_tier = discover.get("max_tier", 2)
-    steps = [f'1. `{cli} call {site} {discover["operation"]} {d_arg}="{query}" --max-tier {d_tier}`']
+    search = call_command(cli, site, discover["operation"], discover.get("arg") or "query", one_line(query),
+                          discover.get("max_tier"))
+    steps = [f"1. `{search}`"]
     if product:
-        steps.append(f'2. Take the first result\'s url and run `{cli} call {site} {product["operation"]} '
-                     f'{product.get("arg") or "url"}=<that url> --max-tier {product.get("max_tier", 2)}`')
-    return f"""Verify the learned api-anything operations for {provider['name']} ({provider['domain']}).
+        call = call_command(cli, site, product["operation"], product.get("arg") or "url", "<that url>",
+                            product.get("max_tier"))
+        steps.append(f"2. Take the first result's url and run `{call}`. {_URL_RULE}")
+    return f"""Verify the learned api-anything operations for {one_line(provider['name'], 80)} \
+({one_line(provider['domain'], 200)}).
 Use ONLY the api-anything CLI (`{cli}`). Do not use the browser tool or web search for this test.
 {_notes_block(notes)}
 {chr(10).join(steps)}
@@ -195,7 +205,8 @@ def research_prompt(task_type: str, provider: dict, target: str, schema: dict, f
     else:
         extra = "Return only the fields of the schema below, nothing else."
     return (
-        f"site: {provider['domain']} (country {country or 'any'}, currency {currency})\n"
+        f"site: {one_line(provider['domain'], 200)} (country {one_line(country or 'any', 10)}, "
+        f"currency {one_line(currency, 10)})\n"
         f"task: {task_type}\n{target}\n{extra}\n\n"
         f"{fast_path}\n\n"
         f"Result JSON schema:\n{json.dumps(schema, separators=(',', ':'))}"

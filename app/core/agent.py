@@ -20,6 +20,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 
+from app.config import get_settings
 from app.core import convo, dialogue, llm, smalltalk
 from app.core import lang as lang_mod
 from app.core.context import ConversationContext
@@ -339,6 +340,13 @@ def parse_turn(data: dict, ctx: ConversationContext, currency: str, message: str
         intent.query = intent.query or (sched.title if sched else message)
         turn.intent = intent
     return turn
+
+
+def available(ctx: ConversationContext) -> bool:
+    """May the model answer this turn? Hermes has tools, so it never gets shop page text: once a search was run in the
+    conversation, the rules answer. Any other model answers every turn."""
+    s = get_settings()
+    return s.llm_enabled and not (s.llm_is_hermes and ctx.has_shop_text)
 
 
 async def run_turn(message: str, ctx: ConversationContext, *, currency: str, country: str | None,

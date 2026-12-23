@@ -20,6 +20,7 @@ from pydantic import ValidationError
 
 from app.agent import hermes_client as hc
 from app.agent import prompts
+from app.agent.safe_text import call_command, one_line, safe_url
 from app.config import get_settings
 from app.core import llm
 from app.core.executors.api_anything import arg_value, normalize
@@ -70,6 +71,14 @@ async def _ops(provider_id: str) -> list[dict]:
     return await _cached(f"ops:{provider_id}", load) or []
 
 
+def _url(spec: TaskSpec) -> str:
+    """The product link, checked here too: links saved before the intake check existed are in the database."""
+    url = safe_url(spec.url)
+    if not url:
+        raise Unavailable("unsafe product link")
+    return url
+
+
 async def fast_path(spec: TaskSpec) -> str:
     """Tell Hermes exactly which api-anything call answers this task (learned during setup)."""
     inst = await _install()
@@ -78,9 +87,12 @@ async def fast_path(spec: TaskSpec) -> str:
     if not inst or not site or not op:
         return "Fast path: none learned for this store yet. Browse the site."
     name, _, arg = op["operation"].partition(":")
-    value = spec.query if spec.task_type == "discover" else arg_value(arg or None, spec.url or "")
+    value = one_line(spec.query, 120) if spec.task_type == "discover" else arg_value(arg or None, _url(spec))
     arg = arg or ("query" if spec.task_type == "discover" else "url")
-    cmd = f'{inst.get("cli_command")} call {site} {name} {arg}="{value}" --max-tier {op.get("max_tier") or 2}'
+    try:
+        cmd = call_command(inst.get("cli_command"), site, name, arg, value, op.get("max_tier"))
+    except ValueError:
+        return "Fast path: none usable for this store. Browse the site."
     return (f"Fast path (use this first, no browsing needed): run\n  {cmd}\n"
             "and map its JSON output to the result schema. Browse only if it returns ok=false.")
 
@@ -128,10 +140,18 @@ class LineStreamer:
 
 def _target(spec: TaskSpec) -> str:
     if spec.task_type != "discover":
-        return f"product url: {spec.url}"
+        return f"product url: {_url(spec)}"
     page = int(spec.context.get("page") or 1)
     # widening wave: the NEXT result page of the same search (page 1 was already read)
-    return f"search query: {spec.query!r}" + (f" (result page {page}, not page 1)" if page > 1 else "")
+    return f"search query: {one_line(spec.query, 120)!r}" + (f" (result page {page}, not page 1)" if page > 1 else "")
+
+
+def _why_invalid(e: Exception, model) -> str:
+    """What was wrong, without the values: they are shop page text and must not come back as our instruction."""
+    if not isinstance(e, ValidationError):
+        return "it was not valid JSON"
+    fields = [str(x["loc"][0]) if x["loc"] and x["loc"][0] in model.model_fields else "result" for x in e.errors()]
+    return "wrong or missing: " + ", ".join(dict.fromkeys(fields))
 
 
 async def run(spec: TaskSpec, *, timeout: float | None = None) -> ExecResult:
@@ -185,7 +205,7 @@ async def run(spec: TaskSpec, *, timeout: float | None = None) -> ExecResult:
                     raise Unavailable(f"hermes returned invalid JSON: {e}") from e
                 messages += [
                     {"role": "assistant", "content": content[-4000:]},
-                    {"role": "user", "content": f"Your result JSON was invalid: {str(e)[:500]}. "
+                    {"role": "user", "content": f"Your result JSON was invalid ({_why_invalid(e, model)}). "
                                                 "Send the corrected result JSON only, between the markers."},
                 ]
     raise Unavailable("unreachable")

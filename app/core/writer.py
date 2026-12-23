@@ -214,7 +214,8 @@ async def stream_answer(message_id: str, query: str, ranked: list[Ranked], provi
     s = get_settings()
     has_close = any(getattr(r, "tier", 1) == 2 for r in ranked)
     # close matches are worded by the template: the "exact model not found" statement must never be skipped
-    if s.llm_enabled and ranked and not has_close:
+    # Hermes has tools: titles from shop pages are never sent to it, the template answers
+    if s.llm_enabled and not s.llm_is_hermes and ranked and not has_close:
         try:
             offers, stores = _coverage(ranked)
             data = json.dumps(ranked_payload(ranked, currency=currency), ensure_ascii=False)
@@ -457,6 +458,8 @@ async def reply_chat(message_id: str, message: str, history: list[dict], *, topi
     fallback template when the conversation already has a product."""
     s = get_settings()
     meta = {"metadata": {"type": "chat", "quick_replies": quick} if quick else chat_metadata(currency)}
+    if s.llm_is_hermes and (context_block or any(h.get("role") == "assistant" for h in history)):
+        use_llm = False  # Hermes has tools: it never gets shop page text (titles in the results / earlier answers)
     if s.llm_enabled and use_llm:
         try:
             system = CHAT_SYSTEM

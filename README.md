@@ -256,7 +256,9 @@ After 3 failures in a row an op is marked `broken` and re-learned by the weekly 
 
 **LLM** (the conversational agent + research answer text; strongly recommended). Any OpenAI-compatible Chat
 Completions API: `POST {LLM_BASE_URL}/chat/completions` with `Authorization: Bearer {LLM_API_KEY}`. Without it,
-the rule-based path (above) is used. Hermes is never used for chat replies or intent: it only does store research.
+Hermes itself is the chat model when `HERMES_MODE=http` (`LLM_VIA_HERMES=false` turns that off -> rules only).
+Hermes has tools, so it never gets text of shop pages: with Hermes as the model, research answers are always the
+template text, and the rules answer every chat message after the first search of a conversation.
 
 | Provider | `LLM_BASE_URL` | `LLM_MODEL` (example) | `LLM_API_KEY` |
 |---|---|---|---|

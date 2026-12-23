@@ -37,7 +37,7 @@ async def process_chat_turn(
     """One chat message -> one assistant reply. Never starts a research by itself:
     chat -> normal reply · product -> research OFFER (accepted via POST /v1/messages/{id}/research)
     · recurring request -> schedule confirmation (POST /v1/messages/{id}/schedule).
-    LLM configured -> one conversational agent call (app/core/agent.py); on any error -> rule-based path."""
+    LLM configured -> one conversational agent call (app/core/agent.py, see `available`); on any error -> rules."""
     try:
         await fx.ensure_fresh()
         profile = await repo.get_profile(user_id)
@@ -77,7 +77,7 @@ async def process_chat_turn(
                                        assistant_message_id)
             return
 
-        if get_settings().llm_enabled:
+        if agent.available(ctx):
             try:
                 turn = await agent.run_turn(message, ctx, currency=currency, country=country, memory=known)
                 if turn.memory:
@@ -538,8 +538,10 @@ async def run_schedule(ctx, *, schedule_id: str, manual: bool = False) -> None:
     try:
         profile = await repo.get_profile(schedule["user_id"])
         conv_id = await _conversation_for_schedule(schedule)
+        # a schedule made from a product can hold its shop title: that text never goes to Hermes, which has tools
+        use_llm = not (get_settings().llm_is_hermes and schedule.get("product_id"))
         intent = await intent_mod.parse(schedule["prompt"], currency=profile.get("currency") or "EUR",
-                                        country=profile.get("country"))
+                                        country=profile.get("country"), use_llm=use_llm)
         intent.kind = "research"
         if schedule.get("product_id") and not intent.query:
             p = await db.select_one("products", columns="title", filters={"id": eq(schedule["product_id"])})

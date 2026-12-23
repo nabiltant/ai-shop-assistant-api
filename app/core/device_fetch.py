@@ -55,6 +55,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import parse_qs, quote, quote_plus, urljoin, urlparse
 
+from app.agent.safe_text import safe_url
 from app.config import get_settings
 from app.core import fx, relevance
 from app.core.executors.page_images import _meta_images, ld_json_blocks, meta_values, normalize
@@ -846,6 +847,7 @@ def _abs(url: Any, base: str) -> str | None:
         return None
     if u.startswith("http://"):
         u = "https://" + u[len("http://"):]
+    u = safe_url(u) or ""  # shell characters are percent-encoded: this link may end in a Hermes command
     return u if u.startswith("https://") and len(u) <= 2000 and _plain_host(u) else None
 
 

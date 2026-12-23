@@ -2,9 +2,22 @@ import json
 import os
 from functools import lru_cache
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+
+def _address(url: str) -> tuple[str, int] | None:
+    """(host, port) of a service URL, one spelling for every name of this machine. None = not readable."""
+    try:
+        u = urlsplit(url.strip())
+        host, port = (u.hostname or "").rstrip("."), u.port or {"http": 80, "https": 443}[u.scheme]
+    except (ValueError, KeyError):
+        return None
+    if host in ("localhost", "0.0.0.0", "::1", "::") or host.startswith(("127.", "::ffff:127.")):
+        host = "localhost"
+    return (host, port) if host else None
 
 
 class Settings(BaseSettings):
@@ -203,6 +216,16 @@ class Settings(BaseSettings):
     @property
     def llm_enabled(self) -> bool:
         return bool(self.llm_base_url and self.llm_model)
+
+    @property
+    def llm_is_hermes(self) -> bool:
+        """The chat model is the Hermes agent (it has tools), set by the default above or by hand in LLM_BASE_URL.
+        Text from shop pages or phones (titles, brands, specs, reviews ...) must then never be sent to it."""
+        if not self.llm_enabled:
+            return False
+        return (_address(self.llm_base_url) in (None, _address(self.hermes_url))
+                or bool(self.hermes_api_key and self.llm_api_key == self.hermes_api_key)
+                or self.llm_model == self.hermes_model)
 
     @property
     def api_anything_enabled(self) -> bool:
