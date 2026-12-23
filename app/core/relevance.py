@@ -473,6 +473,18 @@ def effective_brands(query: str, brands: list[str] | None, followup: bool = Fals
     return list(brands or []) if followup else typed_brands(query, brands)
 
 
+# soft words a shop's search still understands and that change the product ("waterproof boots", "foldable chair")
+_USEFUL_SOFT = {"waterproof", "foldable", "folding", "adjustable", "handheld", "ergonomic", "unisex", "adults", "adult"}
+
+
+def _is_opinion(extra: str) -> bool:
+    """"comfortable", "beginner-friendly", "stylish": shops match words, such a word turns a full result page into an
+    empty (or an absurd) one. It still counts in the ranking."""
+    words = [w for w in re.split(r"[\s\-]+", normalize(extra)) if w not in ("for", "and", "friendly", "very")]
+    return all((w in SOFT_WORDS or _SOFT_SUFFIX.match(w)) and w not in _USEFUL_SOFT and w not in CATEGORY_WORDS
+               and w not in MODIFIER_WORD_GROUP for w in words)
+
+
 def store_query(query: str, brands: list[str] | None = None, must_have: list[str] | None = None,
                 country: str | None = None, *, followup: bool = False) -> str:
     """The exact text sent to the stores: the cleaned query, and nothing the user did not say.
@@ -493,7 +505,8 @@ def store_query(query: str, brands: list[str] | None = None, must_have: list[str
     extras: list[str] = []
     if refine:
         extras = [m for m in (must_have or [])[:3]
-                  if (" " + normalize(m) + " ") not in low and not m.lower().startswith("without ")]
+                  if (" " + normalize(m) + " ") not in low and not m.lower().startswith("without ")
+                  and not _is_opinion(m)]
     return " ".join([*bs, q, *extras]).strip()
 
 
@@ -1280,6 +1293,7 @@ class RelevanceVerdict:
     media: str | None = None
     variant: str | None = None  # same product, other colour / capacity / layout ("different capacity (128gb, ...)")
     compat: str | None = None  # accessory-for-a-device queries: "fit" | "spam" | "misfit" (see compat_check)
+    wrong_noun: bool = False  # the title names another kind of product (see _missing_noun)
 
     @property
     def close(self) -> bool:
@@ -1315,6 +1329,23 @@ def judge(title: str, query: str, *, mode: str | None = None, brands: list[str] 
     if kind == "spam":
         return replace(v, score=min(v.score, 0.58), reason=why, tier=TIER_CLOSE, compat="spam")
     return replace(v, compat=kind) if kind else v
+
+
+def judge_local(title: str, query: str, *, mode: str | None = None, **kw) -> RelevanceVerdict:
+    """`judge`, plus a second look with the French words of the query when a broad query only failed because its words
+    are missing: a local store lists "Poele antiadhesive 28 cm" for a "frying pan". Media / junk / accessories /
+    other models are never given that second look."""
+    v = judge(title, query, mode=mode, **kw)
+    if (v.ok or v.mode == "specific" or v.media or v.junk or v.accessory or v.wrong_category or v.compat
+            or v.brand_mismatch):
+        return v
+    from app.core.local_query import localize  # local import: local_query uses this module
+
+    french = localize(query, "fr")
+    if normalize(french) == normalize(query):
+        return v
+    again = judge(title, french, mode="broad", **kw)
+    return again if again.ok else v
 
 
 def _judge_base(title: str, query: str, *, mode: str | None = None, brands: list[str] | None = None,
@@ -1371,6 +1402,12 @@ def _judge_base(title: str, query: str, *, mode: str | None = None, brands: list
             return RelevanceVerdict(min(score, 0.3), f"missing core term(s): {', '.join(core_missing)}", mode,
                                     missing=missing, matched=matched)
 
+    if mode != "specific":
+        noun = _missing_noun(terms, matched, title_toks, title_groups)
+        if noun:
+            return RelevanceVerdict(min(score, 0.3), f"another kind of product (no '{noun}' in the title)", mode,
+                                    missing=missing, matched=matched, wrong_noun=True)
+
     if mode == "specific":
         return _judge_specific(title, query, terms, title_toks, matched, missing, gaps, soft_brand_missing, score,
                                mode, brands, product_brand)
@@ -1381,6 +1418,34 @@ def _judge_base(title: str, query: str, *, mode: str | None = None, brands: list
 
     reason = "matches every query term" if not missing else f"matches {', '.join(matched) or 'nothing'}"
     return RelevanceVerdict(round(score, 3), reason, mode, missing=missing, matched=matched, tier=TIER_EXACT)
+
+
+# product lines whose titles often leave the noun out ("Asics Gel-Nimbus 26 running homme")
+_NOUN_HINTS: dict[str, set[str]] = {
+    "shoes": {"pegasus", "ultraboost", "nimbus", "kayano", "duramo", "clifton", "novablast", "vomero", "speedcross",
+              "gel", "footwear", "spikes", "crampons"},
+}
+_NOT_NOUN_GROUPS = {"gaming", "hair", "skin", "face", "oil", "argan"}  # they describe a product, they do not name it
+_SAME_PRODUCT = ({"shoes", "boots", "sandals"}, {"laptop", "computer"}, {"tv", "monitor"}, {"bag", "backpack"})
+
+
+def _missing_noun(terms: list[tuple[str, float]], matched: list[str], title_toks: list[str],
+                  title_groups: set[str]) -> str | None:
+    """The product noun of a broad query when the title does not name that kind of product (production bug: "BigLinux
+    OS | RUN Android | USB" shown for "running shoes": "run" alone covered 55 % of the query). A title with the typed
+    brand / model but no noun is kept unless it names ANOTHER product."""
+    nouns = [t for t, _ in terms if t in WORD_GROUP and WORD_GROUP[t] not in _NOT_NOUN_GROUPS]
+    if not nouns or any(t in matched for t in nouns):
+        return None
+    wanted = {WORD_GROUP[t] for t in nouns}
+    if any(_NOUN_HINTS.get(g, set()) & set(title_toks) for g in wanted):
+        return None
+    family = wanted.union(*(s for s in _SAME_PRODUCT if s & wanted))
+    others = {g for g in title_groups if g in SYNONYM_GROUPS and g not in _NOT_NOUN_GROUPS and g not in family}
+    named = [t for t, w in terms if t in matched and (w >= W_RARE) and not group_of(t)]
+    if (named and not others) or title_groups & family:
+        return None
+    return nouns[-1]
 
 
 def _judge_specific(title: str, query: str, terms: list[tuple[str, float]], title_toks: list[str],

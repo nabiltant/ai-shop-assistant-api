@@ -25,11 +25,12 @@ def _static_fx(monkeypatch):
 def _fresh_markets():
     """Market caches / 'table missing' flags / onboarding dedupe are process state: every test starts clean."""
     from app.agent import hermes_budget, onboard
-    from app.core import markets
+    from app.core import markets, page_cards
 
     markets.reset()
     onboard.reset()
     hermes_budget.reset()
+    page_cards.reset()
     yield
     markets.reset()
     onboard.reset()

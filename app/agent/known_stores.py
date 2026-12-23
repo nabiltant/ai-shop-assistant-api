@@ -21,6 +21,8 @@ KNOWN: dict[str, list[_S]] = {
         ("Kitea", "kitea.com", "https://www.kitea.com/catalogsearch/result/?q={q}", "furniture, home"),
         ("Hmall", "hmall.ma", "https://www.hmall.ma/catalogsearch/result/?q={q}", "electronics, home"),
         ("Bricoma", "bricoma.ma", "https://www.bricoma.ma/catalogsearch/result/?q={q}", "diy, home"),
+        ("Decathlon", "decathlon.ma", "https://www.decathlon.ma/search/?query={q}", "sports, fashion"),
+        ("Zara", "zara.com", "https://www.zara.com/ma/fr/search?searchTerm={q}", "fashion"),
     ],
     "US": [
         ("Best Buy", "bestbuy.com", "https://www.bestbuy.com/site/searchpage.jsp?st={q}", "electronics"),

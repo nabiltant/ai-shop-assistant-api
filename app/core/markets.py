@@ -20,6 +20,7 @@ A failed check waits BACKOFF_BASE_S * 2^(fails-1) (max BACKOFF_MAX_S = 7 days) b
 import asyncio
 import logging
 import random
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -29,7 +30,7 @@ from urllib.parse import quote_plus, urlparse
 import httpx
 
 from app.config import get_settings
-from app.core import device_fetch, relevance
+from app.core import categories, device_fetch, relevance
 from app.core.executors import page_images
 from app.core.http import client
 from app.core.proxy import proxy_url
@@ -37,6 +38,7 @@ from app.core.regions import (
     BIG_LOCAL,
     GLOBAL,
     affinity,
+    amazon_host,
     cc,
     classify,
     is_local_only,
@@ -174,12 +176,15 @@ def _viable(row: dict, p: dict, device: bool) -> str | None:
     return None  # candidate / testing: exploration only
 
 
-def store_wait_budget(market: dict | None) -> float:
-    """Seconds one store may hold a search: the normal window (STORE_WAIT_ACTIVE_S) for proven markets (and
+def store_wait_budget(market: dict | None, device: bool = False) -> float:
+    """`device`: the user's phone is loading this store now. Real pages of slow local shops take 8-15 s there, so the
+    phone always gets the normal window (6 s cut Jumia / Decathlon off just before their products arrived).
+
+    Seconds one store may hold a search: the normal window (STORE_WAIT_ACTIVE_S) for proven markets (and
     regions-table stores without a market row), STORE_WAIT_UNPROVEN_S (6 s) for degraded / unproven ones, so a failing
     store can never keep the progress at 50% "Comparing offers...". Call it per store task in the orchestrator."""
     s = get_settings()
-    if not market:
+    if not market or device:
         return s.store_wait_active_s
     status, via = market.get("status"), market.get("via") or "none"
     if status == ACTIVE and via != "none":
@@ -276,8 +281,97 @@ async def audit_foreign_locals(fix: bool = True) -> list[dict]:
     return out
 
 
+# --- which failures say something about the store, and for how long. A search that found nothing relevant once (wrong
+# words, wrong URL, a slow page) must not exclude a good store forever; a domain that does not exist may.
+_DNS_ERROR = re.compile(r"name_not_resolved|connecterror|getaddrinfo|dns", re.IGNORECASE)
+_REFUSED_ERROR = re.compile(r"blocked|bot check|http[_ ]40[13]", re.IGNORECASE)
+RETRY_DNS_S = 30 * 24 * 3600
+RETRY_REFUSED_S = 3 * 24 * 3600
+RETRY_SOFT_S = 12 * 3600
+DNS_CONFIRMATIONS = 3  # one phone without internet reports a DNS error too: pause long only after this many in a row
+SOFT_FAILS = 4  # this many soft failures in a row: at most one retry every RETRY_SOFT_S
+RETRY_SLOTS = 2  # unproven local stores of the right category that one search may give another chance
+
+
+def is_dns_error(error: str | None) -> bool:
+    return bool(_DNS_ERROR.search(error or ""))
+
+
+def _cooling_down(row: dict, now: datetime) -> bool:
+    """True while the last failure of this market still counts for the user's PHONE."""
+    failed = repo._parse_ts(row.get("last_fail_at") or row.get("last_checked_at"))
+    if not failed or not row.get("last_error"):
+        return False
+    age, error = (now - failed).total_seconds(), str(row["last_error"])
+    if is_dns_error(error):
+        confirmed = int(row.get("consecutive_fails") or 0) >= DNS_CONFIRMATIONS
+        return age < (RETRY_DNS_S if confirmed else RETRY_SOFT_S)
+    if device_untried(row) and (row.get("via") or "none") in ("none", "server"):
+        return False  # only the server was refused; the phone is another visitor
+    if _REFUSED_ERROR.search(error):
+        return age < RETRY_REFUSED_S
+    return int(row.get("consecutive_fails") or 0) >= SOFT_FAILS and age < RETRY_SOFT_S
+
+
+def _worth_retry(row: dict, p: dict, accepts: tuple[str, ...], now: datetime) -> bool:
+    """A local store that sells exactly this kind of product but is not proven: the user's phone tries it."""
+    return bool(row.get("ships_to_country") is not False and p.get("is_enabled", True)
+                and categories.store_fit(p, row, accepts) >= categories.MATCH
+                and device_fetch.supported(p) and not _cooling_down(row, now))
+
+
+def _pick_amazon(providers: list[dict], rows: dict[str, dict], country: str, language: str | None,
+                 device: bool, now: datetime) -> dict | None:
+    """The Amazon store that can work for this user: the country's own site / amazon.com before a regional one."""
+    def usable(p: dict) -> bool:
+        row = rows.get(p["id"]) or {}
+        if not p.get("is_enabled", True) or row.get("ships_to_country") is False:
+            return False
+        if device:
+            return not _cooling_down(row, now)
+        return not device_fetch.server_blocked(p) and row.get("status") not in (BLOCKED, DEAD)
+
+    pool = [p for p in providers if device_fetch.family_of(p) == "amazon" and usable(p)]
+    glob = amazon_host(country, None, language)
+    return min(pool, key=lambda p: (amazon_host(country, p.get("country"), language) != glob,
+                                    p["id"] != "amazon_com", p.get("priority") or 100, p["id"]), default=None)
+
+
+def _compose(primary: list[tuple], aff: list[tuple], last: list[tuple], retry: list[tuple], amazon: dict | None,
+             rows: dict[str, dict], region: str, language: str | None, limit: int) -> list[tuple]:
+    """Category-aware order of one search: local stores that sell the product, then the global ones (Amazon always
+    among them, two slots are kept for them), then affinity stores and whatever is left."""
+    local = [c for c in primary if c[2] == "local"]
+    glob = [c for c in primary if c[2] == "global"]
+
+    def is_amazon(c: tuple) -> bool:
+        return device_fetch.family_of(c[0]) == "amazon"
+
+    have = {c[0]["id"] for c in local}
+    local += [c for c in retry if c[0]["id"] not in have]
+    if not any(is_amazon(c) for c in local):
+        if amazon and not any(is_amazon(c) for c in glob):
+            glob.insert(0, (amazon, rows.get(amazon["id"]), "global"))
+        glob.sort(key=lambda c: not is_amazon(c))  # stable
+    if region in device_fetch.GOOGLE_FOREIGN_CURRENCY:  # its prices are not in the user's currency there
+        glob.sort(key=lambda c: device_fetch.family_of(c[0]) == "google")
+    keep = min(2, len(glob))
+    first = local[:max(limit - keep, 1)]
+    ordered = first + glob[:2] + aff[:1] + glob[2:] + local[len(first):] + aff[1:] + last
+    out: list[tuple] = []
+    seen: set[str] = set()
+    for c in ordered:
+        # two Amazon stores that load the same site for this user (amazon_fr -> amazon.com) are one store
+        key = f"amazon:{amazon_host(region, c[0].get('country'), language)}" if is_amazon(c) else c[0]["id"]
+        if key not in seen:
+            seen.add(key)
+            out.append(c)
+    return out[:limit]
+
+
 def pick_explore(providers_by_id: dict[str, dict], rows: list[dict], chosen: set[str], region: str,
-                 device: bool, now: datetime, rng: random.Random) -> tuple[dict, dict] | None:
+                 device: bool, now: datetime, rng: random.Random,
+                 accepts: tuple[str, ...] | None = None) -> tuple[dict, dict] | None:
     """The one candidate / testing market to probe on this search: due for a check, loadable somehow, and the
     least recently checked first (ties random), so every candidate of the country gets its turn."""
     pool = []
@@ -289,6 +383,8 @@ def pick_explore(providers_by_id: dict[str, dict], rows: list[dict], chosen: set
             continue
         if r.get("ships_to_country") is False:
             continue
+        if accepts and categories.store_fit(p, r, accepts) == categories.MISMATCH:
+            continue  # a car site says nothing useful about a shoe search (and takes a phone slot)
         due = repo._parse_ts(r.get("next_check_at"))
         if due and due > now:
             continue
@@ -304,7 +400,8 @@ def pick_explore(providers_by_id: dict[str, dict], rows: list[dict], chosen: set
 
 def select_markets(providers: list[dict], rows: list[dict] | None, country: str | None, currency: str | None,
                    device_available: bool, limit: int, *, now: datetime | None = None,
-                   rng: random.Random | None = None, language: str | None = None) -> Selection:
+                   rng: random.Random | None = None, language: str | None = None,
+                   accepts: tuple[str, ...] | None = None) -> Selection:
     """The stores of one search, from the market rows of the user's country (see the README "Store tiers"):
 
     1. LOCAL: ACTIVE markets of the user's own country; GLOBAL: ACTIVE '*' markets (+ the `.com` Amazon store for
@@ -315,8 +412,13 @@ def select_markets(providers: list[dict], rows: list[dict] | None, country: str 
     3. markets known NOT to ship to the user's country are skipped; degraded stores only fill up to MIN_SELECTED;
     4. at most one candidate / testing market is returned in `.explore` for the exploration slot.
     The result is ordered local -> global -> affinity -> filler.
+    `accepts` (categories.product_accepts of the query; () = not known) turns the category rules on: stores that
+    cannot sell the product are dropped (unless nothing would be left), local stores come first by how well they fit,
+    up to RETRY_SLOTS unproven local specialists get another chance on the user's phone, and one Amazon store that can
+    work is always included.
     Nothing usable in the table -> the legacy regions.pick_providers list (source == "regions")."""
-    legacy = pick_providers(providers, country, currency, limit, language=language)
+    now = now or _now()
+    legacy = pick_providers(categories.keep_fitting(providers, accepts), country, currency, limit, language=language)
     if not rows:
         return Selection(legacy)
     region = shopping_region(country, currency) or ""
@@ -338,10 +440,15 @@ def select_markets(providers: list[dict], rows: list[dict] | None, country: str 
     for pid in list(global_rows):
         if pid in local_rows or pid in aff_rows:  # a store listed for the country AND globally counts as local
             del global_rows[pid]
+    all_rows = {**global_rows, **aff_rows, **local_rows}
+
+    def fits(p: dict, r: dict | None) -> bool:
+        return categories.store_fit(p, r, accepts) != categories.MISMATCH
 
     def grade(rs: dict[str, dict], want: str) -> list[tuple[dict, dict]]:
-        out = [(by_id[pid], r) for pid, r in rs.items() if _viable(r, by_id[pid], device_available) == want]
-        return sorted(out, key=lambda x: _order(x[1], x[0]))
+        out = [(by_id[pid], r) for pid, r in rs.items()
+               if _viable(r, by_id[pid], device_available) == want and fits(by_id[pid], r)]
+        return sorted(out, key=lambda x: (categories.fit_rank(x[0], x[1], accepts), _order(x[1], x[0])))
 
     local_main, global_main, aff_main = grade(local_rows, "main"), grade(global_rows, "main"), grade(aff_rows, "main")
     filler = grade(local_rows, "filler") + grade(global_rows, "filler") + grade(aff_rows, "filler")
@@ -353,6 +460,8 @@ def select_markets(providers: list[dict], rows: list[dict] | None, country: str 
     extra_global, near_all = [], []
     for p in wide:
         if p["id"] in used or p["id"] in local_rows or p["id"] in global_rows or p["id"] in aff_rows:
+            continue
+        if not fits(p, None):
             continue
         kind = classify(p, country, currency, language, pool=providers)
         if kind == "global" and cc(p.get("country")):
@@ -378,8 +487,19 @@ def select_markets(providers: list[dict], rows: list[dict] | None, country: str 
     if region in BIG_LOCAL:
         reserve = min(reserve, 1)
     take = max(limit - reserve, 0)
-    chosen = primary[:take] + aff + primary[take:] + last  # confirmed affinity fills the reserved slots
-    chosen = chosen[:limit]
+    if accepts is None:
+        chosen = primary[:take] + aff + primary[take:] + last  # confirmed affinity fills the reserved slots
+        chosen = chosen[:limit]
+    else:
+        retry = []
+        if accepts and device_available:
+            tried = {c[0]["id"] for c in primary}
+            again = [(by_id[pid], r) for pid, r in local_rows.items()
+                     if pid not in tried and _worth_retry(r, by_id[pid], accepts, now)]
+            again.sort(key=lambda x: (categories.fit_rank(x[0], x[1], accepts), _order(x[1], x[0])))
+            retry = [(p, r, "local") for p, r in again[:RETRY_SLOTS]]
+        amazon = _pick_amazon(providers, all_rows, region, language, device_available, now)
+        chosen = _compose(primary, aff, last, retry, amazon, all_rows, region, language, limit)
     for p, r in filler:
         if len(chosen) >= min(limit, MIN_SELECTED):
             break
@@ -392,7 +512,7 @@ def select_markets(providers: list[dict], rows: list[dict] | None, country: str 
     sel = Selection([c[0] for c in chosen], rows={c[0]["id"]: c[1] for c in chosen if c[1]}, source="markets")
     if get_settings().markets_explore:
         picked = pick_explore(by_id, mine, {p["id"] for p in sel.providers}, region, device_available,
-                              now or _now(), rng or random.Random())
+                              now, rng or random.Random(), accepts)
         if picked:
             sel.explore, sel.explore_row = picked
     return sel
@@ -454,7 +574,8 @@ def apply_result(row: dict, outcome: str, *, items: int = 0, relevance_score: fl
         return u
     if outcome == "neutral":
         # products came back but none matched this particular query: no verdict on the store, only the sample
-        u |= {"avg_items": _ema(row.get("avg_items"), float(items)),
+        # (items == 0: the store itself said "no results" for this query)
+        u |= {"avg_items": _ema(row.get("avg_items"), float(items) if items else None),
               "avg_relevance": _ema(row.get("avg_relevance"), relevance_score),
               "next_check_at": _iso(now + timedelta(seconds=RECHECK_PROBATION_S)), "updated_at": _iso(now)}
         return u
@@ -628,8 +749,21 @@ class Probe:
         return [str(i.get("title") or "") for i in self.items]
 
 
+# Search URLs that look right but are not: Decathlon answers `/search?Ntt=` with its HOME page (nothing relevant).
+_BAD_TEMPLATES = ((re.compile(r"^(https?://(?:www\.)?decathlon\.ma)/search/?\?Ntt=\{q\}$", re.IGNORECASE),
+                   r"\1/search/?query={q}"),)
+
+
+def fix_template(template: str | None) -> str | None:
+    """A stored search URL with the known mistakes corrected (no database change needed)."""
+    for rx, good in _BAD_TEMPLATES:
+        template = rx.sub(good, template) if template else template
+    return template
+
+
 def search_url(template: str | None, query: str) -> str | None:
     """The template with {q} filled in; only https/http URLs with a host."""
+    template = fix_template(template)
     if not template or "{q}" not in template:
         return None
     url = template.replace("{q}", quote_plus(query.strip()[:120]))
@@ -661,7 +795,7 @@ async def probe_server(provider: dict, query: str, country: str | None, timeout_
         return Probe(state="error", error=f"HTTP {r.status_code}")
     host = (urlparse(final).hostname or "").lower()
     items = []
-    for raw in device_fetch.parse_html(page, final, search_url=url):
+    for raw in await asyncio.to_thread(device_fetch.parse_html, page, final, url):  # CPU-bound: off the loop
         it = device_fetch.clean_item(raw, base=final, allowed_host=host, page_currency=None,
                                      page_currency_source=None, search_url=url)
         if it:
@@ -693,6 +827,8 @@ def _device_due(row: dict, now: datetime) -> bool:
     the data-centre IP) says nothing about the phone: until the phone itself failed DEVICE_FAILS_BACKOFF times in a
     row-ish, it may try again every DEVICE_RETRY_S. Production bug: Jumia / Avito / Zara / Decathlon loaded on the
     phone but the first (generic-extractor) verdict pushed the next try to the next day, so Morocco stayed eBay-only."""
+    if is_dns_error(row.get("last_error")) and _cooling_down(row, now):
+        return False  # the domain does not exist: no phone can load it
     if device_counts(row)[1] < DEVICE_FAILS_BACKOFF:
         last = repo._parse_ts(row.get("last_checked_at"))
         return not last or (now - last).total_seconds() >= DEVICE_RETRY_S
@@ -702,7 +838,8 @@ def _device_due(row: dict, now: datetime) -> bool:
 
 def device_reprobe_targets(rows: list[dict], providers: dict[str, dict], country: str, now: datetime, *,
                            only_untried: bool = False, exclude: set[str] | frozenset[str] = frozenset(),
-                           limit: int = DEVICE_REPROBE_BATCH) -> list[tuple[dict, dict]]:
+                           limit: int = DEVICE_REPROBE_BATCH,
+                           accepts: tuple[str, ...] | None = None) -> list[tuple[dict, dict]]:
     """(provider, market row) pairs of the user's own country the SERVER cannot judge (blocked / dead / not yet
     proven) and that are due: they are worth a try through a phone of that country. A market already proven on a
     phone (`via` device / both, active / degraded) is left to the normal health machine, a store the phone has no
@@ -721,6 +858,8 @@ def device_reprobe_targets(rows: list[dict], providers: dict[str, dict], country
         if not p.get("is_enabled", True) or proven_on_phone:
             continue
         if only_untried and not device_untried(r):
+            continue
+        if accepts and categories.store_fit(p, r, accepts) == categories.MISMATCH:
             continue
         if not _device_due(r, now):
             continue

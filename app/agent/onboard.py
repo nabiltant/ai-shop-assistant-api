@@ -26,7 +26,7 @@ from urllib.parse import urlparse
 from app.agent import hermes_budget, known_stores, prompts
 from app.agent import setup as agent_setup
 from app.config import get_settings
-from app.core import device_fetch, markets, provider_docs, regions
+from app.core import categories, device_fetch, markets, provider_docs, regions
 from app.core.executors import api_anything
 from app.core.executors.base import TaskSpec
 from app.core.lang import country_name
@@ -60,6 +60,7 @@ def _iso(dt: datetime | None = None) -> str:
 
 def reset() -> None:
     _asked.clear()
+    _setup_asked.clear()
     _running.clear()
 
 
@@ -429,7 +430,7 @@ async def probe(provider: dict, country: str | None, profile: dict | None, query
         if v.server_state == "blocked" or dev_state == "blocked":
             v.kind = "blocked"
             v.error = v.error if v.server_state == "blocked" else f"phone: {dev_error or 'blocked'}"
-        elif v.error == "ConnectError":
+        elif v.error == "ConnectError" or (dev_error and markets.is_dns_error(dev_error)):
             v.kind = "dead"  # the host does not resolve / refuses connections
         elif not use_server and dev_state in ("timeout", "nojob"):
             v.kind = "skipped"
@@ -729,6 +730,103 @@ async def _onboard(country: str, run: hermes_budget.Run, ignore_budget: bool = F
         return await _finish(country, "pending", error="more stores to set up; resumes later",
                              retry=timedelta(minutes=10), tokens=tokens)
     return await _finish(country, "done", tokens=tokens)
+
+
+# ---- one-time setup of a local store, asked by the first search that uses it
+SETUP_ASK_TTL_S = 6 * 3600
+_setup_asked: dict[str, float] = {}
+
+
+async def request_store_setup(provider: dict, country: str) -> bool:
+    """Queue `setup_local_store` ONCE for a local store without a verdict (`setup_status` pending). Needs the direct
+    api-anything URL: without it a learned store would still cost an agent turn per search, so nothing is spent."""
+    s = get_settings()
+    pid = provider["id"]
+    if not (s.api_anything_enabled and s.hermes_mode == "http" and markets.available()
+            and not hermes_budget.kill_switch_on()) or provider.get("setup_status") not in (None, "pending"):
+        return False
+    if time.monotonic() - _setup_asked.get(pid, -1e9) < SETUP_ASK_TTL_S:
+        return False
+    _setup_asked[pid] = time.monotonic()
+    from app.workers.queue import enqueue
+
+    await enqueue("setup_local_store", _job_id=f"setup:{pid}", _defer_by=10, provider_id=pid, country=cc(country))
+    return True
+
+
+SETUP_TRIES = 3
+_TRY = re.compile(r"^try (\d+)/")
+_TRANSIENT = re.compile(r"time[d ]*\s?out|did not finish|connect|network|readerror|protocolerror|"
+                        r"unavailable|temporar|name_not_resolved|getaddrinfo|\bdns\b|\b50[234]\b", re.IGNORECASE)
+
+
+async def _setup_later(provider: dict, error: str) -> str:
+    """No verdict on the store (timeout, connection error, job stopped): it stays `pending` and a later search asks
+    again, SETUP_TRIES times in total. The count is in `setup_error` ("try 1/3: ...")."""
+    m = _TRY.match(provider.get("setup_error") or "")
+    n = int(m.group(1)) + 1 if m else 1
+    status = "pending" if n < SETUP_TRIES else "failed"
+    await db.update("providers", {"setup_status": status, "last_setup_at": _iso(),
+                                  "setup_error": f"try {n}/{SETUP_TRIES}: {error}"[:1000]}, {"id": eq(provider["id"])})
+    log.info("setup of %s: no verdict (%s), %s", provider["id"], error[:200], status)
+    return status
+
+
+async def setup_local_store(provider_id: str, country: str) -> str:
+    """`_setup_store`, but a job that is stopped (timeout, worker restart) never leaves the store in `learning`, and
+    a connection problem is not a verdict."""
+    provider = await db.select_one("providers", filters={"id": eq(provider_id)})
+    if not provider or provider.get("setup_status") not in (None, "pending"):
+        return "skipped"
+    try:
+        status = await _setup_store(provider, country)
+    except asyncio.CancelledError:
+        await _setup_later(provider, "the setup job was stopped")
+        raise
+    except Exception as e:  # noqa: BLE001 - the direct API test raises when the API does not answer
+        status, error = "failed", f"{type(e).__name__}: {e}"
+    else:
+        if status != "failed":
+            return status
+        error = str((await db.select_one("providers", filters={"id": eq(provider_id)}) or {}).get("setup_error") or "")
+    return await _setup_later(provider, error) if _TRANSIENT.search(error) else status
+
+
+async def _setup_store(provider: dict, country: str) -> str:
+    """The one-time setup: learned already (only its test was missing) -> test it through the API (0 tokens); a store
+    that refuses the server -> phone only, no Hermes; else Hermes learns search + product operations (inside the global
+    token budget). Any verdict ends it: active / partial / blocked / failed stores are not set up again here."""
+    provider_id = provider["id"]
+    inst = await agent_setup.latest_install()
+    if not inst:
+        return "skipped"
+    row = await db.select_one("provider_markets", filters={"provider_id": eq(provider_id), "country": eq(country)})
+    categories_ = markets.market_categories(row) or categories.known_categories(provider.get("domain"))
+    query = markets.canned_queries(country, categories_)[0]
+    ops = await db.select("provider_operations", filters={"provider_id": eq(provider_id), "status": eq("active"),
+                                                           "task_type": eq("discover")})
+    if ops and provider.get("api_anything_site"):
+        status = str((await agent_setup.test(provider, inst, query=query)).get("status"))
+    else:
+        template = (row or {}).get("search_url_template") or provider.get("search_url_template")
+        probe = await markets.probe_server({**provider, "search_url_template": template}, query, country)
+        if probe.state == "blocked":
+            await db.update("providers", {"setup_status": "blocked", "last_setup_at": _iso(), "setup_error":
+                            f"server check: {probe.error}; the user's phone loads this store"}, {"id": eq(provider_id)})
+            return "blocked"
+        if probe.state != "ok" and _TRANSIENT.search(probe.error or ""):
+            return await _setup_later(provider, f"server check: {probe.error}")
+        with hermes_budget.run(country):
+            try:
+                await hermes_budget.check("learn")
+            except hermes_budget.BudgetExhausted as e:
+                log.info("setup of %s deferred: %s", provider_id, e)
+                return "deferred"
+            status = await agent_setup.setup_provider(provider, inst, query=query, emit=log.info)
+    if row and status in ("active", "partial"):
+        via = "both" if row.get("via") in ("device", "both") else "server"
+        await _promote(provider, row, "active" if status == "active" else "testing", via)
+    return status
 
 
 async def _promote(provider: dict, row: dict, status: str, via: str) -> None:

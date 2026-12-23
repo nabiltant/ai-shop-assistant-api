@@ -4,6 +4,7 @@ import logging
 
 from arq import cron
 from arq.connections import RedisSettings
+from arq.worker import func
 
 from app.config import get_settings
 from app.core import fx
@@ -22,8 +23,14 @@ async def shutdown(ctx) -> None:
     await close_all()
 
 
+def functions() -> list:
+    """Every job; the one-time store setup (learn + test, one Hermes turn at a time) gets more than `job_timeout`."""
+    slow = {"setup_local_store": get_settings().setup_timeout_s + 900}
+    return [func(f, name=name, timeout=slow[name]) if name in slow else f for name, f in jobs.JOBS.items()]
+
+
 class WorkerSettings:
-    functions = list(jobs.JOBS.values())
+    functions = functions()
     cron_jobs = [
         cron(jobs.scheduler_tick, second=0, run_at_startup=True),  # every minute
         cron(jobs.repair_tick, weekday="mon", hour=3, minute=7),  # once a week: it spends Hermes tokens

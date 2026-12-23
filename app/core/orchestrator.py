@@ -8,18 +8,19 @@ import asyncio
 import logging
 import time
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 from pydantic import ValidationError
 
 from app.config import get_settings
-from app.core import device_fetch, fx, matching, ranking, relevance, store_names, writer
+from app.core import categories, device_fetch, fx, matching, page_cards, ranking, relevance, store_names, writer
 from app.core import intent as intent_mod
 from app.core import markets as markets_mod
 from app.core.executors import api_anything, cache, hermes, page_images
 from app.core.executors.base import Blocked, TaskSpec, Unavailable
 from app.core.lang import country_name
+from app.core.local_query import localize
 from app.core.regions import (
     CURRENCY_REGION,
     EUROZONE,
@@ -38,6 +39,10 @@ log = logging.getLogger(__name__)
 UNPRICED_READ_MAX = 6  # listings without a price that get a phone product job (first answer stays fast)
 UNPRICED_MIN_ITEMS = 3  # relevant items without a single price -> the market counts a failure
 LOCAL_DEVICE_PROBES = 2  # never-tried local stores probed on the user's phone at the start of a search
+
+# What the phone says when it DID load the store and there is simply nothing to read / nothing found: a full Hermes
+# browse of the same page (55-80k tokens, cut off after 20 s anyway) would not find more.
+SETTLED_ERRORS = ("no_results", "search_redirected_home", "name_not_resolved")
 
 # Store choice per user lives in app/core/regions.py (re-exported here for older imports).
 __all__ = ["CURRENCY_REGION", "EUROZONE", "pick_providers", "shopping_region"]
@@ -180,6 +185,15 @@ class SearchRun:
         self._used_ids: set[str] = set()  # stores of the first wave
         self._fetched: set[tuple[str, int]] = set()  # (store, page) already asked by the widening wave
         self._widen_tasks: set[asyncio.Task] = set()
+        # what the store must sell to be asked (app/core/categories.py); () = not known, every store may be asked
+        self.accepts = categories.product_accepts(self.intent.query, self.intent.category)
+        self._device_errors: dict[str, str] = {}  # provider_id -> why the phone brought nothing
+        self._settled: set[str] = set()  # stores whose page the phone loaded: no Hermes browsing for them
+        self._snapshot_tasks: set[asyncio.Task] = set()
+        self._snapshot_used = False  # one paid page reading per search
+        self._snapshot_pending: set[str] = set()  # stores whose page is being read: no verdict on them yet
+        self._record_later: dict[str, tuple[TaskSpec, str]] = {}
+        self._setup_asked = False
         self._widened = False
         self._widen_info: dict = {}
         self._answered_ids: set[str] | None = None
@@ -249,9 +263,10 @@ class SearchRun:
         if self.location:
             country = self.location["country"]  # the place the user asked for, not the profile country
         if not self.market_rows:
-            return pick_providers(providers, country, currency, limit, language=lang)
+            return pick_providers(categories.keep_fitting(providers, self.accepts), country, currency, limit,
+                                  language=lang)
         sel = markets_mod.select_markets(providers, self.market_rows, country, currency, self.device, limit,
-                                         language=lang)
+                                         language=lang, accepts=self.accepts)
         self.selection = sel
         return sel.providers
 
@@ -381,8 +396,9 @@ class SearchRun:
     def _verdict(self, title: str | None, brand: str | None = None,
                  url: str | None = None) -> relevance.RelevanceVerdict:
         i = self.intent
-        return relevance.judge(title or "", i.query, mode=ranking.intent_mode(i), brands=ranking.judge_brands(i),
-                               must_have=i.must_have, product_brand=brand, urls=[url] if url else None)
+        return relevance.judge_local(title or "", i.query, mode=ranking.intent_mode(i),
+                                     brands=ranking.judge_brands(i), must_have=i.must_have, product_brand=brand,
+                                     urls=[url] if url else None)
 
     def _relevant(self, title: str | None, brand: str | None = None, url: str | None = None) -> bool:
         """The same gate the ranking applies (typed brands only, URL included), so what is stored is what shows."""
@@ -477,9 +493,22 @@ class SearchRun:
         row = self.selection.rows.get(spec.provider["id"]) if self.selection else None
         if not row:
             return
+        if spec.provider["id"] in self._snapshot_pending:  # its page is still being read: judged when that ends
+            self._record_later[spec.provider["id"]] = (spec, via)
+            return
         st = self._store_stats.get(spec.provider["id"]) or {"items": 0, "ok": 0}
         n, ok = st["items"], st["ok"]
         outcome = "ok" if ok else ("fail" if not n else "neutral")  # irrelevant products: no verdict on the store
+        error = "no products" if not n else None
+        hint = None
+        if not n and spec.provider["id"] in self._device_errors:  # the phone knows better than "no products"
+            error = self._device_errors[spec.provider["id"]]
+            if error == "timeout":
+                return  # the phone never answered: nothing is learned about the store
+            if error == "no_results":
+                outcome = "neutral"  # the shop works, it just does not have this product
+            via = "device"
+            hint = "dead" if markets_mod.is_dns_error(error) else "blocked" if error == "blocked" else None
         products = len(st.get("urls") or ())  # distinct priced product urls (search pages never get this far)
         if ok >= UNPRICED_MIN_ITEMS and not st.get("priced"):
             # relevant products but not one price (Google Shopping in a country where its cards carry none):
@@ -487,7 +516,7 @@ class SearchRun:
             outcome = "fail"
         await markets_mod.record_market_result(
             spec.provider["id"], row["country"], outcome, items=n, relevance=(ok / n if n else None),
-            error=("no priced products" if outcome == "fail" and n else None if n else "no products"), via=via,
+            error=("no priced products" if outcome == "fail" and n else error), via=via, hint=hint,
             products=products if outcome == "ok" else None)
 
     async def _explore(self, provider: dict, row: dict, query: str) -> None:
@@ -509,11 +538,12 @@ class SearchRun:
                 await on_item(it)
         if via == "device" and not clean and error == "timeout":
             return  # the phone never answered: nothing is learned about the store
-        outcome = "ok" if good else ("neutral" if clean else "fail")
+        outcome = "ok" if good else ("neutral" if clean or error == "no_results" else "fail")
         await markets_mod.record_market_result(
             provider["id"], row["country"], outcome, items=len(clean),
             relevance=(len(good) / len(clean) if clean else None), error=error or "no products", via=via,
-            hint="blocked" if outcome == "fail" and error == "blocked" else None,
+            hint=("blocked" if error == "blocked" else "dead" if markets_mod.is_dns_error(error) else None)
+            if outcome == "fail" else None,
             products=len({i.url for i in good if i.price is not None and i.url}) if good else None)
 
     def _local_probe_targets(self) -> list[tuple[dict, dict]]:
@@ -528,7 +558,7 @@ class SearchRun:
             skip.add(self.selection.explore["id"])
         return markets_mod.device_reprobe_targets(self.market_rows, self.providers_by_id, self.country,
                                                   datetime.now(UTC), only_untried=True, exclude=skip,
-                                                  limit=LOCAL_DEVICE_PROBES)
+                                                  limit=LOCAL_DEVICE_PROBES, accepts=self.accepts)
 
     async def _explore_fetch(self, provider: dict, query: str) -> tuple[list[dict], str | None, str | None]:
         s = self.settings
@@ -545,7 +575,12 @@ class SearchRun:
                 finally:
                     await runner
                 failed = not done or done.get("status") != "done"
-                return (payload or {}).get("items") or [], "device", (
+                items, cards = (payload or {}).get("items") or [], (payload or {}).get("cards") or []
+                if not items and cards and s.snapshot_hermes and not self._snapshot_used:
+                    self._snapshot_used = True
+                    raw, _ = await page_cards.hermes_items(cards, job["allowed_host"], self.user_id)
+                    items = device_fetch.snapshot_items(raw, job, job["url"])
+                return items, "device", (
                     (done or {}).get("error") or ("timeout" if failed else None))
         if s.api_anything_enabled and provider.get("setup_status") in ("active", "partial"):
             data = await api_anything.run(self._spec("discover", provider, query=query), timeout=s.discover_timeout_s)
@@ -599,6 +634,108 @@ class SearchRun:
 
         return on_item
 
+    def _api_ready(self, provider: dict) -> bool:
+        """A store of the user's own country that Hermes set up in api-anything: its API answers in ~1 s, for free and
+        without the phone. (Foreign / global stores show the server another country's prices: the phone loads those.)"""
+        return bool(self.settings.api_anything_enabled and provider.get("api_anything_site")
+                    and provider.get("setup_status") in ("active", "partial")
+                    and cc(provider.get("country")) and cc(provider.get("country")) == cc(self.country))
+
+    async def _api_discover(self, spec: TaskSpec, on_item) -> bool:
+        """True when the store's own API operation delivered products."""
+        t0 = time.monotonic()
+        try:
+            res = await api_anything.run(spec, timeout=self.settings.discover_timeout_s)
+            items = DiscoverResult.model_validate(res.data).items
+        except (Unavailable, Blocked, ValidationError) as e:
+            log.info("api-anything %s: %s", spec.provider["id"], e)
+            return False
+        if not items:
+            return False
+        if spec.agent_task_id:
+            await db.update("agent_tasks", {
+                "status": "completed", "executor": "api_anything", "tier": res.tier, "used_proxy": res.used_proxy,
+                "tokens_used": 0, "duration_ms": int((time.monotonic() - t0) * 1000), "finished_at": repo.now_iso(),
+                "result": {"items": [i.model_dump(mode="json") for i in items]}}, {"id": eq(spec.agent_task_id)})
+        for item in items:
+            await on_item(item)
+        return True
+
+    def _local_spec(self, spec: TaskSpec) -> TaskSpec:
+        """The spec with its query in the store's language (the phone jobs do the same in device_fetch)."""
+        fam = device_fetch.family_of(spec.provider)
+        lang = device_fetch.site_language(spec.provider, fam, self.country, device_fetch.user_language(self.profile))
+        return replace(spec, query=localize(spec.query or "", lang))
+
+    async def _phone_now(self, spec: TaskSpec, terms: str, on_item) -> bool:
+        """The API operation of a local store gave nothing: load its page on the phone after all."""
+        s = self.settings
+        job = device_fetch.build_job(spec.provider, self.profile, "search", query=terms) if self.device else None
+        if not job:
+            return False
+        rows = await device_fetch.create_jobs(self.user_id, self.search_id, [job], s.device_fetch_job_ttl_s)
+        waiter = device_fetch.JobWaiter([rows[0]["id"]], s.device_fetch_wait_s, s.device_fetch_poll_s)
+        runner = asyncio.create_task(waiter.run())
+        try:
+            return await self._device_discover(spec, rows[0]["id"], waiter, on_item)
+        finally:
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+
+    async def _request_setup(self, provs: list[dict]) -> None:
+        """Ask for the ONE-TIME Hermes / api-anything setup of a local store this search uses (one per search, in the
+        background; app/agent/onboard.py decides whether it is possible and affordable)."""
+        if self._setup_asked:
+            return
+        self._setup_asked = True
+        try:
+            from app.agent import onboard
+
+            for p in provs:
+                if cc(p.get("country")) == cc(self.country) and await onboard.request_store_setup(p, self.country):
+                    return
+        except Exception:  # noqa: BLE001 - never blocks a search
+            log.exception("store setup request failed")
+
+    async def _snapshot(self, spec: TaskSpec, cards: list[dict]) -> None:
+        """`_read_snapshot`, then the store's market result that waited for it."""
+        pid = spec.provider["id"]
+        try:
+            await self._read_snapshot(spec, cards)
+        except Exception:  # noqa: BLE001 - a bonus: never breaks the search
+            log.exception("page snapshot of %s failed", pid)
+        finally:
+            self._snapshot_pending.discard(pid)
+        later = self._record_later.pop(pid, None)
+        if later:
+            await self._record_market(*later)
+
+    async def _read_snapshot(self, spec: TaskSpec, cards: list[dict]) -> None:
+        """Hermes reads the page the phone already loaded (card texts only, one small call): see page_cards.py."""
+        t0 = time.monotonic()
+        job = device_fetch.build_job(spec.provider, self.profile, "search", query=spec.query)
+        if not job:
+            return
+        raw, tokens = await page_cards.hermes_items(cards, job["allowed_host"], self.user_id)
+        items = DiscoverResult.model_validate(
+            {"items": device_fetch.snapshot_items(raw, job, job["url"])}).items if raw else []
+        if spec.agent_task_id and tokens:
+            await db.update("agent_tasks", {
+                "status": "completed" if items else "failed", "executor": "hermes", "tokens_used": tokens,
+                "error": None if items else "page snapshot: nothing readable",
+                "result": {"items": [i.model_dump(mode="json") for i in items], "device": True, "snapshot": True},
+                "duration_ms": int((time.monotonic() - t0) * 1000), "finished_at": repo.now_iso(),
+            }, {"id": eq(spec.agent_task_id)})
+        on_item = self._on_item(spec)
+        for item in items:
+            await on_item(item)
+
+    def _no_browse(self, provider: dict) -> bool:
+        """After the phone tried this store: is a full Hermes browse pointless? Yes when the phone loaded the page, when
+        the server is refused, or when the store has no learned operation yet (`pending`)."""
+        return (provider["id"] in self._settled or device_fetch.server_blocked(provider)
+                or provider.get("setup_status") == "pending")
+
     async def discover(self) -> None:
         terms = self.store_terms()  # the user's words only: no filler, no country, no inferred brand
         self._terms = terms
@@ -612,6 +749,11 @@ class SearchRun:
             provs = self.pick_providers()
         await self._set_search(providers=[p["id"] for p in provs])
         self._used_ids = {p["id"] for p in provs}
+        if not self.named_stores:
+            await self._request_setup(provs)
+        for p in provs:
+            if self._api_ready(p):
+                device_plan.pop(p["id"], None)  # its own API first; the phone only when that gives nothing
         specs = [self._spec("discover", p, query=terms) for p in provs]
         await self._create_task_rows(specs)
         self._d_planned = len(specs)
@@ -644,20 +786,28 @@ class SearchRun:
             t_store = time.monotonic()
             try:
                 # unproven / degraded stores get a short budget so they never hold the progress bar
-                async with asyncio.timeout(markets_mod.store_wait_budget(row)):
+                ready = self._api_ready(spec.provider)
+                async with asyncio.timeout(markets_mod.store_wait_budget(
+                        row, device=self.device and (ready or spec.provider["id"] in jobs))):
+                    if ready:
+                        if await self._api_discover(self._local_spec(spec), on_item):
+                            return
+                        if await self._phone_now(spec, terms, on_item):
+                            via = "device"
+                        return
                     job_id = jobs.get(spec.provider["id"])
                     if job_id and waiter and await self._device_discover(spec, job_id, waiter, on_item):
                         via = "device"
                         return
-                    if job_id and device_fetch.server_blocked(spec.provider):
-                        return  # the server can't reach this store; the phone didn't deliver
+                    if job_id and self._no_browse(spec.provider):
+                        return  # the server can't do better than the phone did
                     data = await execute(spec)
                     if data:  # non-streaming executors (or anything not streamed) arrive here
                         for item in DiscoverResult.model_validate(data).items:
                             await on_item(item)
             except TimeoutError:
                 timed_out = True
-                if row:
+                if row and spec.provider["id"] not in jobs:  # a phone that never answered says nothing about the store
                     await markets_mod.record_timeout(spec.provider["id"], row["country"],
                                                      time.monotonic() - t_store, via=via)
             except Exception:
@@ -701,9 +851,11 @@ class SearchRun:
         if self.market_rows:
             cand = markets_mod.select_markets(self.providers, self.market_rows, self._store_country(),
                                               self.currency, self.device, limit,
-                                              language=device_fetch.user_language(self.profile)).providers
+                                              language=device_fetch.user_language(self.profile),
+                                              accepts=self.accepts).providers
         else:
-            cand = pick_providers(self.providers, self._store_country(), self.currency, limit,
+            cand = pick_providers(categories.keep_fitting(self.providers, self.accepts), self._store_country(),
+                                  self.currency, limit,
                                   language=device_fetch.user_language(self.profile))
         out = [p for p in cand if p["id"] not in self._used_ids]
         if self.device:  # server-blocked stores only when the phone can load them
@@ -824,7 +976,7 @@ class SearchRun:
         try:
             if job_id and waiter and await self._device_discover(spec, job_id, waiter, on_item):
                 return
-            if job_id and device_fetch.server_blocked(w.provider):
+            if job_id and self._no_browse(w.provider):
                 return
             data = await execute(spec)
             if data:
@@ -849,7 +1001,16 @@ class SearchRun:
             if not row or row.get("status") == "done":
                 reason = "no items" if row else "timeout"
             log.info("device fetch %s for %s: %s", job_id, spec.provider["id"], reason)
-            if spec.agent_task_id and device_fetch.server_blocked(spec.provider):
+            pid = spec.provider["id"]
+            self._device_errors[pid] = "timeout" if reason in ("queued", "claimed", "expired") else str(reason)
+            if (row or {}).get("status") == "done" or any(k in str(reason).lower() for k in SETTLED_ERRORS):
+                self._settled.add(pid)
+            cards = (payload or {}).get("cards") or []
+            if cards and self.settings.snapshot_hermes and not self._snapshot_used:
+                self._snapshot_used = True
+                self._snapshot_pending.add(pid)
+                self._track(asyncio.create_task(self._snapshot(spec, cards)), self._snapshot_tasks)
+            if spec.agent_task_id and self._no_browse(spec.provider):
                 await db.update("agent_tasks", {
                     "status": "failed", "error": f"device: {reason}"[:1000], "used_proxy": False,
                     "duration_ms": int((time.monotonic() - t0) * 1000), "finished_at": repo.now_iso(),
@@ -1187,7 +1348,7 @@ class SearchRun:
         # fewer than 10 relevant products: a background wave (next pages, more stores, a query variant) keeps
         # writing into this same search for up to `widen_budget_s`
         widen_task = self._start_widen(len(ranked))
-        waiting = {t for t in (widen_task, recover_task) if t}
+        waiting = {t for t in (widen_task, recover_task, *self._snapshot_tasks) if t}
         if waiting and not ranked:
             # nothing relevant yet: never announce "nothing matched" before the wider search had its chance
             if self.message_id:
@@ -1201,7 +1362,8 @@ class SearchRun:
         if self.device and self.settings.price_verify and ranked:  # never before the first answer
             self._track(asyncio.create_task(self.verify_prices(ranked)), self._enrich_tasks)
 
-        pending = {t for t in (*self._enrich_tasks, *self._discover_tasks, *self._widen_tasks) if not t.done()}
+        pending = {t for t in (*self._enrich_tasks, *self._discover_tasks, *self._widen_tasks,
+                              *self._snapshot_tasks) if not t.done()}
         if pending:
             await self._set_search(status="partial")
             await asyncio.wait(pending, timeout=self.settings.hermes_timeout_s + 10)

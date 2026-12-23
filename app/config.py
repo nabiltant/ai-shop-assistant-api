@@ -148,6 +148,13 @@ class Settings(BaseSettings):
     onboard_max_tokens_per_run: int = 150_000  # one onboarding run never spends more than this
     onboard_scout_estimate_tokens: int = 40_000  # reserved before a store-discovery (scout) call
     onboard_call_estimate_tokens: int = 60_000  # reserved before every learn / test call
+    # page snapshot fallback (app/core/page_cards.py): the phone loaded a store page nobody can read -> one small Hermes
+    # call over the card texts (~20-30k tokens), at most once per search, per store per week and this often per day.
+    # OFF: the page text is untrusted and the Hermes agent has tools (prompt injection). Turn it on only when Hermes
+    # answers these calls with a model / profile that has NO tools. The free page reading does not need it.
+    snapshot_hermes: bool = False
+    snapshot_max_per_day: int = 4
+    snapshot_estimate_tokens: int = 30_000
     onboard_probe_min_ok: int = 3  # relevant results (over canned queries) before a probed store is promoted
     onboard_dead_after_errors: int = 3  # ConnectError / DNS failures in a row before a store is `dead`
     store_wait_active_s: float = 20.0  # search: max wait for an active store (see markets.store_wait_budget)

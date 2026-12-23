@@ -27,6 +27,7 @@
 
   var MAX_ITEMS = 60;
   var WAIT_MS = 8000;
+  var SEARCH_BUDGET_MS = 9500;  // total waiting for one search page of a local shop
   var MAX_HTML = 1500000;
 
   // ------------------------------------------------------------------ small helpers
@@ -76,8 +77,13 @@
     var u = largestFromSrcset(attr(img, ['srcset', 'data-srcset'])) ||
       attr(img, ['data-old-hires', 'data-src', 'data-lazy-src', 'data-original', 'data-defer-load', 'src']);
     u = abs(u);
+    if (u && PLACEHOLDER_IMG.test(u)) {  // Zara: a transparent png until the card scrolls into view
+      u = abs(attr(img, ['data-src', 'data-lazy-src', 'src']));
+      if (u && PLACEHOLDER_IMG.test(u)) return null;
+    }
     return u && !/^data:/.test(u) ? u : null;
   }
+  var PLACEHOLDER_IMG = /transparent-background|\/(?:blank|placeholder|spacer)\.(?:gif|png|svg)/i;
   function aliFull(u) { return u ? u.replace(/(\.(?:jpe?g|png|webp))_[^/?#]*$/i, '$1') : u; }
   function uniq(arr) {
     var seen = {}, out = [];
@@ -538,6 +544,7 @@
     var t = clean(s);
     if (!t) return '';
     t = t.replace(AD_PREFIX, '').replace(AD_WORD, '');
+    t = t.replace(/\s+-\s+image \d{1,2}$/i, '');  // Jumia: alt of the 2nd, 3rd ... photo of the card
     t = t.replace(/\s*(?:sponsored|sponsoris[e\u00e9]e?|gesponsert)\s*$/i, '').trim();
     if (t.length < 2 || !/[a-z\u00c0-\u024f\u0600-\u06ff]{2}/i.test(t)) return '';
     if (JUNK_TITLE.test(t) && t.length < 60) return '';
@@ -1122,17 +1129,17 @@
   function S(sel, attrs) { return attrs ? { sel: sel, attrs: attrs, text: false } : { sel: sel }; }
   var FAMILY_SPECS = {
     jumia: {  // jumia.ma / .com.eg / .dz / .com.ng / .co.ke / .sn / .ci ...: article.prd > a.core
-      card: 'article.prd, article[class~="prd"]', link: ['a.core', 'a[href]'],
+      card: 'article.prd, article.c-prd', link: ['a.core', 'a[href]'],
       title: [S('h3.name'), S('.name'), S('a.core', ['data-gtm-name', 'data-name']), S('img', ['alt'])],
       price: ['div.prc', '.prc', '[class~="prc"]'], old: ['div.old', '.old'], img: ['img.img', 'img'],
       priceAttr: ['data-gtm-price', 'data-price'], brandAttr: ['data-gtm-brand', 'data-brand']
     },
     magento: {  // electroplanet.ma, kitea.com, bricoma.ma, marjane.ma, hmall.ma ...
-      card: 'li.product-item, .products-grid .product-item, .product-item', link: ['a.product-item-link', '.product-item-photo', 'a[href]'],
-      title: [S('.product-item-link'), S('.product-item-name'), S('img.product-image-photo', ['alt']), S('img', ['alt'])],
-      price: ['[data-price-type="finalPrice"] .price', '.special-price .price', '.price-box .price', 'span.price', '.price',
+      card: 'li.product-item, .products-grid .product-item, .product-item, .pcard', link: ['.pcard-name a', 'a.product-item-link', '.product-item-photo', 'a[href]'],
+      title: [S('.pcard-name'), S('.product-item-link'), S('.product-item-name'), S('img.product-image-photo', ['alt']), S('img', ['alt'])],
+      price: ['.pcard-price', '[data-price-type="finalPrice"] .price', '.special-price .price', '.price-box .price', 'span.price', '.price',
         '[data-price-type="finalPrice"]'],
-      old: ['.old-price .price', '[data-price-type="oldPrice"] .price', '.old-price'],
+      old: ['.old-price .price', '[data-price-type="oldPrice"] .price', '.old-price', '.line-through'],
       img: ['img.product-image-photo', 'img'], priceAttr: ['data-price-amount']
     },
     prestashop: {
@@ -1158,7 +1165,7 @@
       card: '[data-testid="product-card"], .product-card, [class*="ProductCard"], article[class*="product" i], .dpb-models article',
       link: ['a[href*="/p/"]', 'a[href*="-p-"]', 'a[href]'],
       title: [S('[data-testid="product-title"]'), S('.product-title'), S('h2'), S('h3'), S('[class*="title" i]'), S('img', ['alt'])],
-      price: ['[data-testid="price"]', '[data-testid="product-price"]', '.price', '[class*="price" i]'], old: ['[class*="strike" i]', 's', 'del'],
+      price: ['[data-testid="current-price"]', '[data-testid="price"]', '[data-testid="product-price"]', '.price', '[class*="price" i]'], old: ['[class*="strike" i]', 's', 'del'],
       img: ['img']
     },
     sephora: {
@@ -1263,11 +1270,68 @@
     return out;
   }
 
+  // ------------------------------------------------------------------ "no results" and lost searches
+  // The store itself says it found nothing: stop at once (waiting 8 + 6 s for cards that never come made the phone hit
+  // its job timeout) and say so, instead of sending the page to the server as "unreadable".
+  var NO_RESULT_RX = /aucun (?:r[e\u00e9]sultat|produit)|pas de r[e\u00e9]sultats?|no (?:search )?(?:results|products|items|matches)(?: were)?(?: found)?\b|(?:did not|didn['\u2019]t) match any|0 (?:r[e\u00e9]sultats?|results?)\b|keine (?:ergebnisse|treffer|produkte)|sin resultados|no se (?:han )?encontr|nessun risultato|geen resultaten|nenhum resultado|\u0644\u0627 \u062a\u0648\u062c\u062f \u0646\u062a\u0627\u0626\u062c/i;
+  var NOT_SEARCH_RX = /panier|cart|basket|wish|favori|compar|warenkorb|carrito|avis|review/i;
+  function visible(el) {  // a hidden template with the same words does not count (fake DOMs have no layout)
+    return typeof el.offsetParent === 'undefined' || el.offsetParent !== null;
+  }
+  function saysNoResults() {
+    var t = clean(document.title);
+    if (NO_RESULT_RX.test(t) && !NOT_SEARCH_RX.test(t)) return true;
+    return qa('h1, h2, h3, .message, [class*="no-result" i], [class*="noresult" i], [class*="empty-result" i], [class*="empty-search" i]')
+      .slice(0, 120).some(function (el) {
+        var x = txt(el).slice(0, 200);  // the message comes first (Bricoma has a whole script in the same box)
+        var m = NO_RESULT_RX.exec(x);  // "aucun produit dans le panier" is about the cart: look right around the words
+        return !!m && !NOT_SEARCH_RX.test(x.slice(0, m.index + m[0].length + 18)) && visible(el);
+      });
+  }
+  // true once the text stayed for a moment (some shops render it for a blink before the products arrive)
+  function noResultsWatcher() {
+    var since = 0;
+    return function (cards) {
+      if (cards || !saysNoResults()) { since = 0; return false; }
+      if (!since) since = Date.now();
+      return Date.now() - since >= 1200;
+    };
+  }
+  // the search URL ended on the home page (wrong URL / store moved): its cards have nothing to do with the query
+  function wentHome(job) {
+    try {
+      var from = job && job.url ? parseUrl(job.url) : null;
+      if (!from || !(isSearchUrl(job.url) || SEARCH_QUERY_RX.test(from.search))) return false;
+      return /^\/(?:[a-z]{2}(?:[-_][a-z]{2})?\/?)?$/i.test(location.pathname) && !location.search && !location.hash &&
+        !samePage(job.url, location.href);
+    } catch (e) { return false; }
+  }
+  function timeLeft(max) {  // all the waits of one page share SEARCH_BUDGET_MS
+    var used = Date.now() - (root.__SA_T0 || Date.now());
+    return Math.max(300, Math.min(max, SEARCH_BUDGET_MS - used));
+  }
+  // cards of a layout we do not know: looked at every ~1.5 s only (it reads the whole page)
+  function unknownCardsWatcher() {
+    var start = Date.now(), last = 0;
+    return function () {
+      if (Date.now() - start < 2500 || Date.now() - last < 1500) return false;
+      last = Date.now();
+      return heuristicCards(null).length >= 4;
+    };
+  }
+
   function familySearch(key) {
     return async function (job) {
       job = job || root.__SA_JOB || {};
       var spec = FAMILY_SPECS[key];
-      await waitFor(function () { return qa(spec.card).length > 0 || stateItems().length > 1; }, 8000);
+      if (wentHome(job)) return { error: 'search_redirected_home' };
+      var none = noResultsWatcher(), unknown = unknownCardsWatcher(), empty = false;
+      await waitFor(function () {
+        var cards = qa(spec.card).length > 0 || stateItems().length > 1;
+        empty = none(cards);
+        return cards || empty || unknown();
+      }, timeLeft(8000));
+      if (empty) return { error: 'no_results' };
       await nudgeLazy();
       var searchLike = isSearchPage(job);
       var items = listing(finalize(familyCards(spec)), searchLike);
@@ -1279,7 +1343,13 @@
   }
   async function avitoSearch(job) {
     job = job || root.__SA_JOB || {};
-    await waitFor(function () { return avitoItems().length > 0 || stateItems().length > 1; }, 8000);
+    var none = noResultsWatcher(), empty = false;
+    await waitFor(function () {
+      var cards = avitoItems().length > 0 || stateItems().length > 1;
+      empty = none(cards);
+      return cards || empty;
+    }, timeLeft(8000));
+    if (empty) return { error: 'no_results' };
     await nudgeLazy();
     var searchLike = isSearchPage(job);
     var items = listing(finalize(avitoItems()), searchLike);
@@ -1293,10 +1363,15 @@
     job = job || root.__SA_JOB || {};
     // wait for the product cards themselves: a page with JSON-LD / images but no cards yet is still rendering (the old
     // wait returned on the first JSON-LD block and read an empty skeleton: item_count 1 on Magento stores)
+    if (wentHome(job)) return { error: 'search_redirected_home' };
+    var none = noResultsWatcher(), empty = false;
     await waitFor(function () {
-      return platformCardCount() >= 2 || finalize(fromLD()).filter(function (it) { return it.price != null; }).length >= 2 ||
+      var cards = platformCardCount() >= 2;
+      empty = none(cards);
+      return cards || empty || finalize(fromLD()).filter(function (it) { return it.price != null; }).length >= 2 ||
         stateItems().length >= 2 || qa('img').length > 12;
-    }, 6000);
+    }, timeLeft(6000));
+    if (empty) return { error: 'no_results' };
     await nudgeLazy();
     var searchLike = isSearchPage(job);
     var items = listing(finalize(platformItems()), searchLike);
@@ -1353,8 +1428,23 @@
     return best;
   }
 
+  var FAMILY_IDS = { jumia_search: 1, magento_search: 1, prestashop_search: 1, shopify_search: 1, woocommerce_search: 1,
+    decathlon_search: 1, sephora_search: 1, zara_search: 1, avito_search: 1, generic: 1 };
+
+  // nothing readable: the app sends the page's HTML to the API (page_cards.py looks for products in it). Scripts,
+  // styles and drawings are 80 % of the bytes and hold no product cards: dropped first (the page is thrown away after)
+  function prune() {
+    qa('style, noscript, iframe, svg, link, script').forEach(function (n) {
+      try {
+        if (/json/i.test(attr(n, ['type']) || '') || !n.parentNode || !n.parentNode.removeChild) return;
+        n.parentNode.removeChild(n);
+      } catch (e) { /* ignore */ }
+    });
+  }
+
   async function extract(extractorId, job) {
     var t0 = Date.now();
+    root.__SA_T0 = t0;
     var res = { ok: false, final_url: location.href, blocked: false, items: [], page_language: null, page_currency: null,
       page_currency_source: null, requested_currency: (job && job.currency) || null,
       duration_ms: 0, bytes: 0, error: null, html: null };
@@ -1370,9 +1460,16 @@
         } else {
           var items = finalize(out || []);
           if (!items.length && fn !== generic && fn !== genericProduct) {  // layout changed: the generic sources
-            items = finalize(await (/_product$/.test(extractorId || '') ? genericProduct() : generic()));
+            var more = await (/_product$/.test(extractorId || '') ? genericProduct() : generic());
+            if (more && !Array.isArray(more)) {
+              // only the store families say "no results": eBay / Amazon / Google pages have their own wording
+              if (FAMILY_IDS[extractorId]) res.error = more.error;
+              more = [];
+            }
+            items = finalize(more);
           }
           res.blocked = !items.length && isBlocked();
+          if (!items.length && !res.blocked && !res.error && FAMILY_IDS[extractorId] && saysNoResults()) res.error = 'no_results';
           // the page's own currency first; only then the currency the items agree on
           var sig = pageCurrency();
           var pc = sig ? sig.currency : null;
@@ -1390,8 +1487,9 @@
           res.items = items;
           res.page_currency = pc;
           res.page_currency_source = pc ? (pcSrc || 'unknown') : null;
-          res.ok = !res.blocked;
+          res.ok = !res.blocked && !res.error;
           if (res.ok && !items.length) {
+            prune();
             var html = document.documentElement ? document.documentElement.outerHTML : '';
             res.html = html && html.length <= MAX_HTML ? html : null;
           }

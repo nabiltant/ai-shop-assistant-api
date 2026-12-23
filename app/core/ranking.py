@@ -167,10 +167,10 @@ def judge_products(products: list[dict], intent: Intent,
     (a `/gp/video/` page is a movie whatever its title says)."""
     mode = intent_mode(intent)
     brands = judge_brands(intent)
-    return {p["id"]: relevance.judge(p.get("title") or "", intent.query, mode=mode, brands=brands,
-                                     must_have=intent.must_have, product_brand=p.get("brand"),
-                                     urls=[o.get("url") for o in (offers_by_product or {}).get(p["id"], [])
-                                           if o.get("url")])
+    return {p["id"]: relevance.judge_local(p.get("title") or "", intent.query, mode=mode, brands=brands,
+                                           must_have=intent.must_have, product_brand=p.get("brand"),
+                                           urls=[o.get("url") for o in (offers_by_product or {}).get(p["id"], [])
+                                                 if o.get("url")])
             for p in products}
 
 
@@ -202,6 +202,7 @@ UNPRICED_FACTOR = 0.6  # score multiplier for a listing whose price is not known
 UNKNOWN_SHIP_FACTOR = 0.92  # score multiplier for an offer nobody confirmed ships to the user (never hidden)
 # Location constraint ("in Morocco", Intent.location): stores OF that country come first, offers verified to ship
 # there next, unknown ones last (never hidden). Without a location none of this applies.
+HOME_STORE_BOOST = 1.1  # no location asked: a store of the user's own country still wins between equal products
 LOC_LOCAL_BOOST, LOC_VERIFIED_BOOST, LOC_UNKNOWN_FACTOR = 1.15, 1.08, 0.85
 
 
@@ -319,6 +320,9 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
         if country and r.best_offer and ship_state(r.best_offer, country,
                                                    providers.get(r.best_offer.get("provider_id"))) is None:
             r.score = round(r.score * UNKNOWN_SHIP_FACTOR, 2)  # shipping unverified: lower, never hidden
+        if not loc and r.best_offer and loc_rank(r.best_offer, country,
+                                                 providers.get(r.best_offer.get("provider_id"))) == 2:
+            r.score = round(r.score * HOME_STORE_BOOST, 2)
         if loc and r.best_offer:
             lr = loc_rank(r.best_offer, country, providers.get(r.best_offer.get("provider_id")))
             r.loc = lr

@@ -15,10 +15,12 @@ post-discover photo fill (orchestrator.SearchRun.fill_images). Never bypasses bo
 simply yields no images.
 """
 
+import asyncio
 import html as html_mod
 import json
 import logging
 import re
+from collections.abc import Iterator
 from typing import Any
 from urllib.parse import urljoin
 
@@ -44,11 +46,11 @@ HEADERS = {
     "Cache-Control": "no-cache",
 }
 
-_META = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
-_ATTR = re.compile(r"""([a-zA-Z:_-]+)\s*=\s*("([^"]*)"|'([^']*)')""")
-_LINK_IMG = re.compile(r"""<link\b[^>]*rel\s*=\s*["']image_src["'][^>]*>""", re.IGNORECASE)
-_LD_JSON = re.compile(r"""<script\b[^>]*type\s*=\s*["']application/ld\+json["'][^>]*>(.*?)</script>""",
-                      re.IGNORECASE | re.DOTALL)
+_ATTR = re.compile(r"""(?<![a-zA-Z:_-])([a-zA-Z:_-]+)\s*=\s*("([^"]*)"|'([^']*)')""")
+_OPEN = {t: re.compile(rf"<{t}\b", re.IGNORECASE) for t in ("meta", "link", "script")}
+_SCRIPT_END = re.compile(r"</script", re.IGNORECASE)
+MAX_TAG = 4000  # characters of one tag; a longer one is not a real meta / link tag
+MAX_TAGS = 2000
 _ARRAYS = re.compile(r""""(?:imagePathList|images|imageList|imageUrls|galleryImages|gallery|summImagePathList)"\s*:"""
                      r"""\s*\[([^\]]{0,30000})\]""")
 _KV = re.compile(r""""(?:imageUrl|imgUrl|image_url|imageURL|mainImageUrl|bigImageUrl|originalImageUrl)"\s*:"""
@@ -104,19 +106,48 @@ def _ld_images(node: Any, out: list) -> None:
             _ld_images(x, out)
 
 
+def iter_tags(page: str, name: str) -> Iterator[tuple[dict[str, str], int]]:
+    """(attributes, end position) of every `<name ...>`. Linear time: the search goes on AFTER each tag and stops at
+    the first tag that is never closed (a regex would try again from every `<meta` of a hostile page)."""
+    pos = 0
+    for _ in range(MAX_TAGS):
+        m = _OPEN[name].search(page, pos)
+        end = page.find(">", m.end()) if m else -1
+        if end < 0:
+            return
+        pos = end + 1
+        if end - m.end() <= MAX_TAG:
+            yield {a.group(1).lower(): (a.group(3) if a.group(3) is not None else a.group(4))
+                   for a in _ATTR.finditer(page, m.end(), end)}, pos
+
+
+def ld_json_blocks(page: str) -> Iterator[str]:
+    """The text of every `<script type="application/ld+json">`. Linear time, like `iter_tags`."""
+    done = 0
+    for attrs, start in iter_tags(page, "script"):
+        if start < done or (attrs.get("type") or "").strip().lower() != "application/ld+json":
+            continue
+        end = _SCRIPT_END.search(page, start)
+        if not end:
+            return
+        done = end.end()
+        yield page[start:end.start()]
+
+
+def meta_values(page: str) -> list[tuple[str, str]]:
+    """(property / name / itemprop, content) of every meta tag, in page order."""
+    return [((a.get("property") or a.get("name") or a.get("itemprop") or "").lower(), a["content"])
+            for a, _ in iter_tags(page, "meta") if a.get("content")]
+
+
 def _meta_images(page: str) -> list[str]:
     out = []
-    for tag in _META.findall(page):
-        attrs = {m.group(1).lower(): (m.group(3) if m.group(3) is not None else m.group(4))
-                 for m in _ATTR.finditer(tag)}
-        key = (attrs.get("property") or attrs.get("name") or attrs.get("itemprop") or "").lower()
+    for key, content in meta_values(page):
         if key in ("og:image", "og:image:secure_url", "og:image:url", "twitter:image", "twitter:image:src",
-                   "image") and attrs.get("content"):
-            out.append(attrs["content"])
-    for tag in _LINK_IMG.findall(page):
-        m = re.search(r"""href\s*=\s*["']([^"']+)["']""", tag, re.IGNORECASE)
-        if m:
-            out.append(m.group(1))
+                   "image"):
+            out.append(content)
+    out += [a["href"] for a, _ in iter_tags(page, "link") if (a.get("rel") or "").lower() == "image_src"
+            and a.get("href")]
     return out
 
 
@@ -134,10 +165,10 @@ def extract_images(page: str, base_url: str = "", limit: int = LIMIT) -> list[st
         u = m.group(1)
         if _IMG_EXT.search(u) or "alicdn" in u:
             raw.append(u)
-    for block in _LD_JSON.findall(page):
+    for block in ld_json_blocks(page):
         try:
             _ld_images(json.loads(block.strip()), raw)
-        except (json.JSONDecodeError, ValueError):
+        except (ValueError, RecursionError):
             continue
     meta = _meta_images(page)
     # the declared main image first, then the gallery
@@ -208,7 +239,7 @@ async def fetch_images(url: str, *, country: str | None = None, session_key: str
         if reason in _BOT_MARKERS[:3]:  # redirected to a punish / captcha wall: its og:image is a logo
             log.info("page images: %s -> bot check (%s), final %s", u[:120], reason, final[:100])
             continue
-        images = extract_images(page, final)
+        images = await asyncio.to_thread(extract_images, page, final)  # CPU-bound: off the event loop
         if images:
             return images
         log.info("page images: %s -> no images (%s, %d bytes, final %s)", u[:120],

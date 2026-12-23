@@ -213,6 +213,25 @@ async def test_result_blocked_and_html_fallback(client, fake):
     assert item["url"] == "https://www.amazon.de/dp/B0LDLD0001" and item["price"] == 29.9 and item["currency"] == "EUR"
 
 
+async def test_result_is_taken_once_and_bounded(client, fake, monkeypatch):
+    from app.api import device as api
+
+    job = await _job(fake)
+    url = f"/v1/device/jobs/{job['id']}/result"
+    client.post(f"/v1/device/jobs/{job['id']}/claim", headers=_auth())
+    limit = api.MAX_BODY
+    monkeypatch.setattr(api, "MAX_BODY", 200)
+    assert client.post(url, json={"ok": True, "html": "x" * 300}, headers=_auth()).status_code == 413
+    monkeypatch.setattr(api, "MAX_BODY", limit)
+    assert client.post(url, json={"ok": True, "items": [1] * 501}, headers=_auth()).status_code == 422
+    assert client.post(url, json={"ok": True}).status_code == 401
+    fake.t("device_fetch_jobs")[0]["finished_at"] = "2026-01-01T00:00:00+00:00"  # another post is being parsed
+    r = client.post(url, json={"ok": True, "items": []}, headers=_auth())
+    assert r.status_code == 409 and fake.t("device_fetch_jobs")[0]["status"] == "claimed"
+    big = api.DeviceResult(items=[{"title": "x" * 70_000}, {"title": "ok"}])
+    assert [i["title"] for i in big.items] == ["ok"]
+
+
 def test_test_endpoint_creates_jobs_per_store(client, fake):
     r = client.post("/v1/device/test", json={}, headers=_auth())
     assert r.status_code == 200, r.text
@@ -282,13 +301,13 @@ def test_build_job_morocco():
     # no eBay site of its own: the GLOBAL ebay.com (the French site is affinity: a regional `ebay_fr` store)
     assert ebay["url"] == "https://www.ebay.com/sch/i.html?_nkw=earbuds" and ebay["currency"] == "USD"
     ebay_fr = df.build_job({"id": "ebay_fr", "domain": "ebay.fr", "country": "FR"}, p, query="earbuds")
-    assert ebay_fr["url"] == "https://www.ebay.fr/sch/i.html?_nkw=earbuds" and ebay_fr["currency"] == "EUR"
+    assert ebay_fr["url"] == "https://www.ebay.fr/sch/i.html?_nkw=%C3%A9couteurs" and ebay_fr["currency"] == "EUR"
     amz_global = df.build_job(BY_ID["amazon_com"], p, query="earbuds")
     assert amz_global["url"] == "https://www.amazon.com/s?k=earbuds&language=en_US" and amz_global["currency"] == "USD"
     assert {"name": "sp-cdn", "value": '"L5Z9:MA"', "domain": ".amazon.com", "path": "/"} in amz_global["cookies"]
     g = df.build_job(BY_ID["google_shopping"], p, query="earbuds")
     # Google Shopping prices Morocco in EUR whatever we ask: the job says so instead of promising MAD
-    assert g["url"] == "https://www.google.com/search?tbm=shop&q=earbuds&hl=fr&gl=ma&cr=countryMA"
+    assert g["url"] == "https://www.google.com/search?tbm=shop&q=%C3%A9couteurs&hl=fr&gl=ma&cr=countryMA"
     assert g["currency"] == "EUR"
     for pid in ("walmart", "bestbuy", "mediamarkt_de", "otto_de"):
         assert df.build_job(BY_ID[pid], p, query="earbuds") is None

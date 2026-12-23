@@ -669,6 +669,15 @@ place it is not in); ranking prefers offers from stores of that country (x1.15),
 Pixel 9 Pro XL != Pixel 9, "9/9 Pro" lists both); other variants of the number are dropped, a title listing >= 5 models
 or >= 3 phone brands is universal spam: a close (tier 2) match only, and dropped when a clean exact-fit listing exists.
 
+**Which stores a search asks** (`app/core/categories.py`): stores that cannot sell the product are skipped (no DIY shop
+for shoes), local stores that fit come first, then Amazon and the other global stores. The query is sent in the store's
+language (`app/core/local_query.py`, French). A local store without a verdict gets ONE Hermes / api-anything setup in
+the background (`onboard.setup_local_store`, only when `API_ANYTHING_URL` is set); afterwards its API answers first
+(0 tokens). Stores that refuse the server are loaded by the user's phone. When the phone's page has no readable product,
+`app/core/page_cards.py` reads the page HTML itself (free). An optional last step, one small Hermes call over the card texts, is off by default
+(`SNAPSHOT_HERMES=false`): page text is untrusted and Hermes has tools, so enable it only with a tool-free model or
+profile (then: once per search, once per store and week, `SNAPSHOT_MAX_PER_DAY`).
+
 **Admin** (`X-Admin-Key`): `GET /v1/admin/markets?country=MA` lists the markets that serve that country (its own +
 global) with status / via / counters, and the onboarding rows; `POST /v1/admin/markets/onboard {"country": "MA"}`
 forces a discovery run (202; `queued:false` when one is already pending or running). Store docs:

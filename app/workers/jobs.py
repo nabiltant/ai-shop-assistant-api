@@ -738,6 +738,11 @@ async def onboard_country(ctx, *, country: str, ignore_budget: bool = False) -> 
     return await onboard.onboard_country(country, ignore_budget=ignore_budget)
 
 
+async def setup_local_store(ctx, *, provider_id: str, country: str) -> str:
+    """One-time Hermes / api-anything setup of a local store (asked by the first search that uses it)."""
+    return await onboard.setup_local_store(provider_id, country)
+
+
 async def markets_tick(ctx) -> dict:
     """Every 15 min: re-check markets whose next_check_at passed and resume unfinished country onboardings.
     Broken operations are only re-learned by the weekly repair_tick."""
@@ -756,5 +761,6 @@ JOBS = {
     "learn_provider": learn_provider,
     "repair_tick": repair_tick,
     "onboard_country": onboard_country,
+    "setup_local_store": setup_local_store,
     "markets_tick": markets_tick,
 }

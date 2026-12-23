@@ -192,6 +192,8 @@ def run(country: str, *, ignore_budget: bool = False, max_tokens: int | None = N
 
 def estimate(kind: str) -> int:
     s = get_settings()
+    if kind == "snapshot":
+        return s.snapshot_estimate_tokens
     return s.onboard_scout_estimate_tokens if kind == "scout" else s.onboard_call_estimate_tokens
 
 
@@ -249,7 +251,8 @@ async def call(kind: str):
             ok = True
         finally:
             _in_call.reset(tok)
-            actual = int(holder.tokens) if holder.tokens is not None else (est if ok else est // 2)
+            # 0 = the usage was not reported, never a free call
+            actual = int(holder.tokens or 0) or (est if ok else est // 2)
             r.spent += actual
             r.calls += 1
             await _settle(reserved, actual, r.country)

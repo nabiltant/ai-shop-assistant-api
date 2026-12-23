@@ -57,8 +57,9 @@ from urllib.parse import parse_qs, quote, quote_plus, urljoin, urlparse
 
 from app.config import get_settings
 from app.core import fx, relevance
-from app.core.executors.page_images import _LD_JSON, _meta_images, normalize
+from app.core.executors.page_images import _meta_images, ld_json_blocks, meta_values, normalize
 from app.core.links import _ALI_ID, _ASIN
+from app.core.local_query import localize
 from app.core.regions import (
     EUROZONE,
     STORE_CURRENCY,
@@ -69,6 +70,7 @@ from app.core.regions import (
     pick_providers,
     shopping_region,
     store_currency,
+    store_home,
 )
 from app.core.schemas import clean_images, parse_count, parse_currency, parse_price, parse_rating
 from app.db import repo
@@ -428,6 +430,21 @@ def paged_url(fam: str | None, url: str, page: int) -> str:
     return f"{url}{'&' if '?' in url else '?'}{param}={page}"
 
 
+def site_language(provider: dict, fam: str | None, country: str | None, lang: str) -> str:
+    """The language the store's own search engine understands: local shops the language of their country, Amazon /
+    eBay the one of the site that is loaded. AliExpress keeps English (its search translates by itself)."""
+    if fam == "amazon":
+        return _amazon_lang(amazon_host(country, provider.get("country"), lang), lang)[:2]
+    if fam == "ebay":
+        return EBAY_LOCALE.get(ebay_host(country, provider.get("country"), lang), ("en", "USD"))[0]
+    if fam in ("google", "nike"):
+        return lang
+    if fam == "generic":
+        home = store_home(provider.get("domain"), provider.get("country")) or cc(country)
+        return COUNTRY_LANG.get(home, "en")
+    return "en"
+
+
 def supports_paging(provider: dict | None) -> bool:
     fam = family_of(provider)
     return bool(fam and (fam == "google" or fam in _PAGE_PARAM))
@@ -462,6 +479,7 @@ def _build_job(provider: dict, profile: dict, kind: str = "search", *, query: st
     lang = user_language(profile)
     kind = "test" if kind == "test" else "search"
     ext = SEARCH_EXTRACTOR[fam]
+    q = localize(q, site_language(provider, fam, country, lang))  # "running shoes" finds nothing on a French shop
 
     if fam == "amazon":
         host = amazon_host(country, provider.get("country"), lang)
@@ -801,10 +819,25 @@ def _host(url: str | None) -> str:
         return ""
 
 
+# a backslash or control character makes a browser and urlparse see two different hosts
+_BAD_URL = re.compile(r"[\\\x00-\x1f\x7f]")
+
+
+def _plain_host(url: str) -> bool:
+    """https://host/...: no `user:password@`, no unusual port."""
+    try:
+        p = urlparse(url)
+        return bool(p.hostname) and "@" not in p.netloc and p.port in (None, 80, 443)
+    except ValueError:
+        return False
+
+
 def _abs(url: Any, base: str) -> str | None:
     if not isinstance(url, str) or not url.strip():
         return None
     u = url.strip()
+    if len(u) > 2000 or _BAD_URL.search(u):
+        return None
     if u.startswith("//"):
         u = "https:" + u
     try:
@@ -813,7 +846,7 @@ def _abs(url: Any, base: str) -> str | None:
         return None
     if u.startswith("http://"):
         u = "https://" + u[len("http://"):]
-    return u if u.startswith("https://") and len(u) <= 2000 else None
+    return u if u.startswith("https://") and len(u) <= 2000 and _plain_host(u) else None
 
 
 def _https_images(*vals: Any) -> list[str]:
@@ -1103,6 +1136,32 @@ def validate_result(job: dict, body: dict, *, max_items: int = 60) -> tuple[dict
 
 
 # ----------------------------------------------------------------------------------------------- html fallback
+def snapshot_items(raw: list[dict], job: dict, base: str) -> list[dict]:
+    """Raw card readings (page_cards.py) through the same validation as every phone item (store host, sane price)."""
+    out = [clean_item(r, base=base, allowed_host=job["allowed_host"], page_currency=None, search_url=job.get("url"))
+           for r in raw]
+    return [i for i in out if i]
+
+
+async def read_snapshot(job: dict, body: dict) -> tuple[list[dict], list[dict]]:
+    """(items read for free, cards left for the Hermes fallback) from the page HTML the app sent. Only for local shops
+    (`generic` jobs and the store families); eBay / Amazon / Google have their own extractors."""
+    from app.core import page_cards  # local import: page_cards imports this module
+
+    if family_of_host(job["allowed_host"]):
+        return [], []
+    base = _str(body.get("final_url"), 2000) or job["url"]
+    try:
+        cards = await asyncio.to_thread(page_cards.read_cards, body["html"], base, job["allowed_host"], job["url"])
+        raw = page_cards.free_items(cards) or await page_cards.recipe_items(cards, job["allowed_host"],
+                                                                            job.get("user_id"))
+    except Exception:  # noqa: BLE001 - an odd page must not fail the job
+        log.exception("reading the page snapshot of %s failed", job["allowed_host"])
+        return [], []
+    items = snapshot_items(raw, job, base)
+    return items, [] if items else cards
+
+
 def _types(node: dict) -> set[str]:
     t = node.get("@type")
     return {str(x) for x in (t if isinstance(t, list) else [t]) if x}
@@ -1155,13 +1214,8 @@ def _walk(node: Any, base: str, out: list[dict]) -> None:
             _walk(v, base, out)
 
 
-_META_PRICE = re.compile(r"""<meta\b[^>]*(?:property|name|itemprop)\s*=\s*["']"""
-                         r"""(?:product:price:amount|og:price:amount|price)["'][^>]*content\s*=\s*["']([^"']+)["']""",
-                         re.IGNORECASE)
-_META_CUR = re.compile(r"""<meta\b[^>]*(?:property|name|itemprop)\s*=\s*["'](?:product:price:currency|"""
-                       r"""og:price:currency|priceCurrency)["'][^>]*content\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
-_META_TITLE = re.compile(r"""<meta\b[^>]*property\s*=\s*["']og:title["'][^>]*content\s*=\s*["']([^"']+)["']""",
-                         re.IGNORECASE)
+_PRICE_KEYS = ("product:price:amount", "og:price:amount", "price")
+_CUR_KEYS = ("product:price:currency", "og:price:currency", "pricecurrency")
 
 
 def parse_html(html: str, base_url: str, search_url: str | None = None) -> list[dict]:
@@ -1169,24 +1223,24 @@ def parse_html(html: str, base_url: str, search_url: str | None = None) -> list[
     meta for a single product page. `search_url` (the page a search job loaded): the og fallback is skipped for a
     search / listing page (its og:title is "Résultats de recherche pour ...", not a product)."""
     out: list[dict] = []
-    for block in _LD_JSON.findall(html):
+    for block in ld_json_blocks(html):
         try:
             _walk(json.loads(block.strip()), base_url, out)
-        except (json.JSONDecodeError, ValueError):
+        except (ValueError, RecursionError):
             continue
     if out:
         return out
-    m = _META_TITLE.search(html)
-    if not m:
+    metas = meta_values(html)
+    title = next((v for k, v in metas if k == "og:title"), None)
+    if not title:
         return []
     import html as html_mod
 
     if search_url is not None and (same_page(base_url, search_url) or is_search_url(base_url)
-                                   or looks_like_search_title(html_mod.unescape(m.group(1)))):
+                                   or looks_like_search_title(html_mod.unescape(title))):
         return []  # a search page, not a product
 
     images = [n for x in _meta_images(html) if (n := normalize(x, base_url))]
-    price = _META_PRICE.search(html)
-    cur = _META_CUR.search(html)
-    return [{"title": html_mod.unescape(m.group(1)), "url": base_url, "images": images,
-             "price": price.group(1) if price else None, "currency": cur.group(1) if cur else None}]
+    return [{"title": html_mod.unescape(title), "url": base_url, "images": images,
+             "price": next((v for k, v in metas if k in _PRICE_KEYS), None),
+             "currency": next((v for k, v in metas if k in _CUR_KEYS), None)}]

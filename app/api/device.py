@@ -8,17 +8,18 @@ import asyncio
 import hashlib
 import logging
 from datetime import UTC, datetime, timedelta
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from pydantic import BaseModel, Field
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from app.config import get_settings
 from app.core import device_fetch, markets
 from app.db import repo
-from app.db.postgrest import db, eq
+from app.db.postgrest import db, eq, is_
 from app.deps import CurrentUser, current_user
 
 log = logging.getLogger(__name__)
@@ -27,6 +28,8 @@ router = APIRouter(prefix="/v1/device", tags=["smart browsing"])
 EXTRACTOR_PATH = Path(__file__).resolve().parent.parent / "device" / "extractor.js"
 CLAIM_GRACE_S = 30  # a claimed job stays valid at least this long (the phone's own timeout is 20 s)
 TEST_QUERY = "wireless earbuds"
+MAX_BODY = 8_000_000  # bytes of one posted result: MAX_HTML characters as UTF-8 JSON, plus the items
+MAX_ITEM_CHARS = 60_000
 
 
 @lru_cache(maxsize=4)
@@ -58,14 +61,37 @@ class DeviceResult(BaseModel):
     final_url: str | None = Field(default=None, max_length=4000)
     blocked: bool = False
     items: list[Any] = Field(default_factory=list, max_length=500)
-    page_language: str | None = None
-    page_currency: str | None = None
+    page_language: str | None = Field(default=None, max_length=200)
+    page_currency: str | None = Field(default=None, max_length=200)
     # 'page' | 'meta' | 'symbol' | 'unknown': where the extractor read the page currency (never the requested one)
     page_currency_source: str | None = Field(default=None, max_length=16)
     duration_ms: float | None = None
     bytes: float | None = None
-    error: str | None = None
+    error: str | None = Field(default=None, max_length=20_000)
     html: str | None = None
+
+    @field_validator("items")
+    @classmethod
+    def _small_items(cls, items: list[Any]) -> list[Any]:
+        """An item far bigger than any product card / page is dropped, the others still count."""
+        return [i for i in items if len(str(i)) <= MAX_ITEM_CHARS]
+
+
+async def result_body(request: Request, user: CurrentUser = Depends(current_user)) -> DeviceResult:
+    """The posted result, read at most MAX_BODY bytes (413 above): the page HTML makes it big, not endless."""
+    too_big = HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, "result is too large")
+    length = request.headers.get("content-length") or ""
+    if length.isdigit() and int(length) > MAX_BODY:
+        raise too_big
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw += chunk
+        if len(raw) > MAX_BODY:
+            raise too_big
+    try:
+        return await asyncio.to_thread(DeviceResult.model_validate_json, bytes(raw))
+    except ValidationError as e:
+        raise RequestValidationError(e.errors(include_context=False, include_input=False)) from e
 
 
 class TestRequest(BaseModel):
@@ -126,8 +152,8 @@ async def claim(job_id: str, user: CurrentUser = Depends(current_user)) -> dict:
     now = _now()
     exp = max(repo._parse_ts(job.get("expires_at")) or now, now + timedelta(seconds=CLAIM_GRACE_S))
     rows = await db.update("device_fetch_jobs", {
-        "status": "claimed", "claimed_at": now.isoformat(), "attempts": int(job.get("attempts") or 0) + 1,
-        "expires_at": exp.isoformat(),
+        "status": "claimed", "claimed_at": now.isoformat(), "finished_at": None,
+        "attempts": int(job.get("attempts") or 0) + 1, "expires_at": exp.isoformat(),
     }, {"id": eq(job_id), "user_id": eq(user.id), "status": eq("queued")}, returning=True)
     if not rows:  # someone (another app instance) claimed it in between
         raise HTTPException(status.HTTP_409_CONFLICT, "job already claimed")
@@ -136,24 +162,35 @@ async def claim(job_id: str, user: CurrentUser = Depends(current_user)) -> dict:
 
 
 @router.post("/jobs/{job_id}/result")
-async def result(job_id: str, body: DeviceResult, user: CurrentUser = Depends(current_user)) -> dict:
+async def result(job_id: str, body: DeviceResult = Depends(result_body),
+                 user: CurrentUser = Depends(current_user)) -> dict:
     job = await _own_job(job_id, user)
     if job.get("status") != "claimed":
         raise HTTPException(status.HTTP_409_CONFLICT, f"job is {job.get('status')}")
     if _expired(job):
         await device_fetch.expire([job_id])
         raise HTTPException(status.HTTP_409_CONFLICT, "job expired")
+    # one post per claim: `finished_at` is taken (atomically) BEFORE the page is parsed, so the same job can not be
+    # posted many times in parallel. The status turns `done` only when the result can be read (the search waits for it)
+    if not await db.update("device_fetch_jobs", {"finished_at": repo.now_iso()},
+                           {"id": eq(job_id), "status": eq("claimed"), "finished_at": is_("null")}, returning=True):
+        raise HTTPException(status.HTTP_409_CONFLICT, "result already received")
     s = get_settings()
     data = body.model_dump()
     if data.get("html") and len(data["html"]) > device_fetch.MAX_HTML:
         data["html"] = None
     try:
-        values, items = device_fetch.validate_result(job, data, max_items=s.device_fetch_max_items)
+        check = partial(device_fetch.validate_result, job, data, max_items=s.device_fetch_max_items)
+        values, items = await asyncio.to_thread(check) if data.get("html") else check()  # a page: CPU-bound
     except device_fetch.ResultError as e:
         await db.update("device_fetch_jobs", {"status": "failed", "error": e.detail,
                                               "finished_at": repo.now_iso()},
                         {"id": eq(job_id), "status": eq("claimed")})
         raise HTTPException(e.status, e.detail) from e
+    cards: list[dict] = []
+    if values["status"] == "done" and not items and data.get("html") and job.get("kind") == "search":
+        items, cards = await device_fetch.read_snapshot(job, data)  # nothing extracted: look for product cards
+        values["item_count"] = len(items)
     # the app was backgrounded / the WebView died mid-load: give the same phone another go instead of failing
     retry = device_fetch.retry_values(job, values, s.device_fetch_job_ttl_s, s.device_fetch_max_attempts)
     if job.get("kind") != "test" and values["status"] == "done":
@@ -161,7 +198,7 @@ async def result(job_id: str, body: DeviceResult, user: CurrentUser = Depends(cu
         await device_fetch.put_result(job_id, {"items": items, "page_language": values["page_language"],
                                                "page_currency": values["page_currency"],
                                                "page_currency_source": values.get("page_currency_source"),
-                                               "final_url": data.get("final_url")})
+                                               "final_url": data.get("final_url"), "cards": cards})
     rows = await device_fetch.update_job(job_id, retry or values, {"id": eq(job_id), "status": eq("claimed")})
     if not rows:
         raise HTTPException(status.HTTP_409_CONFLICT, "job is no longer claimed")
