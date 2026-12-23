@@ -65,6 +65,9 @@ _AMZ_SIZE = re.compile(r"\._[A-Za-z0-9,_-]+_\.(jpe?g|png|webp)", re.IGNORECASE)
 _ALI_SIZE = re.compile(r"(\.(?:jpe?g|png|webp))_[^/?#]*$", re.IGNORECASE)
 
 
+_AMZ_PAGE_HOST = re.compile(r"https://(?:www\.)?amazon\.[a-z.]+/")
+
+
 def _image_url(v: Any) -> str | None:
     """One image entry (string or {"url"/"src"/"large"/...} object) -> absolute https URL, or None."""
     if isinstance(v, dict):
@@ -83,6 +86,9 @@ def _image_url(v: Any) -> str | None:
     if not u.startswith("https://") or " " in u or len(u) > 2000:
         return None
     path = u.split("?", 1)[0].split("#", 1)[0]
+    # a srcset URL cut at its commas resolves to "https://www.amazon.com/789_FMwebp_QL65_.jpg": never a photo
+    if _AMZ_PAGE_HOST.match(u) and "/images/" not in path:
+        return None
     if _IMG_SKIP.search("/" + path[len("https://"):].partition("/")[2]):
         return None
     if "media-amazon.com" in u or "images-amazon.com" in u or "ssl-images-amazon" in u:

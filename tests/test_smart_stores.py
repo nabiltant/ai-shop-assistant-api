@@ -444,3 +444,16 @@ async def test_exploration_reads_the_cards_too(monkeypatch, hermes):
     monkeypatch.setattr(device_fetch, "JobWaiter", Waiter)
     items, via, error = await r._explore_fetch(PROVS[2], "running shoes")
     assert len(items) == 5 and via == "device" and error is None and r._snapshot_used
+
+
+def test_wish_words_do_not_stop_the_french_query():
+    from app.core.local_query import localize
+
+    assert localize("running shoes cushioned", "fr") == "chaussures running"
+
+
+def test_broken_amazon_photo_address_is_dropped():
+    from app.core.schemas import clean_images
+
+    good = "https://m.media-amazon.com/images/I/31d4mFpL1WL.jpg"
+    assert clean_images(["https://www.amazon.com/789_FMwebp_QL65_.jpg", good]) == [good]

@@ -64,8 +64,9 @@
   function largestFromSrcset(ss) {
     if (!ss) return null;
     var best = null, bestW = -1;
-    ss.split(',').forEach(function (part) {
-      var bits = part.trim().split(/\s+/);
+    // image URLs may contain commas (Amazon "_CR0,0,789_"): a URL ends at white space, not at a comma
+    (ss.match(/[^\s]+(\s+[\d.]+[wx])?/g) || []).forEach(function (part) {
+      var bits = part.replace(/^,+|,+$/g, '').split(/\s+/);
       if (!bits[0]) return;
       var w = parseFloat(bits[1] || '1') || 1;
       if (w > bestW) { bestW = w; best = bits[0]; }

@@ -64,6 +64,9 @@ _MODS_FR = {
     "large": "grand", "small": "petit",
 }
 _GLUE = {"for", "with", "and", "the", "a", "an", "of", "in", "to", "my", "new", "best", "good", "cheap", "friendly"}
+# wishes, not product words: a shop search finds nothing with them, so they are left out of the translation
+_WISHES = {"cushioned", "comfortable", "beginner", "beginner-friendly", "lightweight", "breathable", "durable",
+           "supportive", "soft", "affordable", "quality"}
 _LONG_BRAND = 3  # words of the longest brand name we look for ("the north face")
 _LONGEST = max(len(k.split()) for k in (*_NOUNS_FR, *_MODS_FR))
 # words that prove the query is French already
@@ -93,6 +96,8 @@ def localize(query: str, language: str | None) -> str:
     low = [w.lower().replace("’", "'").strip(",.;:!?\"") for w in words]
     if any(w in _FRENCH for w in low):
         return text
+    kept = [(w, x) for w, x in zip(words, low, strict=True) if x not in _WISHES]
+    words, low = [w for w, _ in kept], [x for _, x in kept]
     nouns: list[str] = []
     rest: list[str] = []
     i = 0
