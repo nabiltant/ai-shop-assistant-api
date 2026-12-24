@@ -613,7 +613,8 @@ def plan_search(providers: list[dict], profile: dict, currency: str, limit: int,
     pick = picker or (lambda pl, c, cur, n: pick_providers(pl, c, cur, n, language=lang))  # markets selection
     chosen = [by_id[p["id"]] for p in pick(pool, profile.get("country"), currency, limit)]
     # stores that can't serve this country's currency go last (Google Shopping answers a Moroccan shopper in EUR)
-    low = {"google_shopping"} if cc(profile.get("country")) in GOOGLE_FOREIGN_CURRENCY else set()
+    # (a `picker` has put the stores in order itself)
+    low = {"google_shopping"} if not picker and cc(profile.get("country")) in GOOGLE_FOREIGN_CURRENCY else set()
     chosen.sort(key=lambda p: p["id"] in low)
     jobs: dict[str, dict] = {}
     seen: set[str] = set()

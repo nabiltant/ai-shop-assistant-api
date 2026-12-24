@@ -14,10 +14,21 @@ from datetime import UTC, datetime, timedelta
 from pydantic import ValidationError
 
 from app.config import get_settings
-from app.core import categories, device_fetch, fx, matching, page_cards, ranking, relevance, store_names, writer
+from app.core import (
+    categories,
+    device_fetch,
+    fx,
+    matching,
+    page_cards,
+    ranking,
+    relevance,
+    store_names,
+    world_core,
+    writer,
+)
 from app.core import intent as intent_mod
 from app.core import markets as markets_mod
-from app.core.executors import api_anything, cache, hermes, page_images
+from app.core.executors import api_anything, cache, hermes, page_images, shopify_catalog
 from app.core.executors.base import Blocked, TaskSpec, Unavailable
 from app.core.lang import country_name
 from app.core.local_query import localize
@@ -25,6 +36,7 @@ from app.core.regions import (
     CURRENCY_REGION,
     EUROZONE,
     cc,
+    home_countries,
     intent_location,
     pick_providers,
     shopping_region,
@@ -38,6 +50,7 @@ log = logging.getLogger(__name__)
 
 UNPRICED_READ_MAX = 6  # listings without a price that get a phone product job (first answer stays fast)
 UNPRICED_MIN_ITEMS = 3  # relevant items without a single price -> the market counts a failure
+BONUS_EXTRA_WAIT_S = 10  # the phone loads the bonus shops after the core ones: they may answer this much later
 LOCAL_DEVICE_PROBES = 2  # never-tried local stores probed on the user's phone at the start of a search
 
 # What the phone says when it DID load the store and there is simply nothing to read / nothing found: a full Hermes
@@ -62,6 +75,8 @@ def _gsem() -> asyncio.Semaphore:
 # --------------------------------------------------------------------------- single task
 async def execute(spec: TaskSpec) -> dict | None:
     """Run one task through the executor ladder (cache -> api-anything -> Hermes). Returns validated data."""
+    if spec.provider["id"] == shopify_catalog.PROVIDER_ID:
+        return None  # unknown shops, untrusted links: no Hermes, no page loads from our server
     s = get_settings()
     timeout = s.discover_timeout_s if spec.task_type == "discover" else s.enrich_timeout_s
     t0 = time.monotonic()
@@ -76,6 +91,8 @@ async def execute(spec: TaskSpec) -> dict | None:
         ("api_anything", lambda: api_anything.run(spec, timeout=timeout), timeout + 1),
         ("hermes", lambda: hermes.run(spec), s.hermes_timeout_s + 2),
     ]
+    if spec.task_type == "discover" and spec.context.get("shop_text"):
+        ladder.pop()  # the search words hold a shop's title: Hermes has tools and must not read them
     errors: list[str] = []
     blocked = False
     async with _gsem(), _provider_sems[spec.provider["id"]]:
@@ -138,8 +155,8 @@ class SearchRun:
         self.search_id: str = search["id"]
         self.user_id: str = search["user_id"]
         self.profile = profile
-        self.providers = providers
-        self.providers_by_id = {p["id"]: p for p in providers}
+        self.providers = world_core.with_search_url(providers)
+        self.providers_by_id = {p["id"]: p for p in self.providers}
         self.message_id = assistant_message_id
         self.intent = Intent.model_validate({**(search.get("intent") or {}), "query": search["query"]})
         # a store named in the request ("hybrid book from amazon"): only that store is searched, its words leave the
@@ -183,6 +200,9 @@ class SearchRun:
         self._raw_total = 0
         self._terms: str | None = None  # the exact keywords the stores were asked (relevance.store_query)
         self._used_ids: set[str] = set()  # stores of the first wave
+        self._store_hit = False  # a store page (not the Shopify catalog) brought a product
+        self._shop_text = bool((search.get("intent") or {}).get("shop_text"))  # set by jobs.run_schedule
+        self._bonus_ids: set[str] = set()  # shops outside the world core: they never hold up the answer
         self._fetched: set[tuple[str, int]] = set()  # (store, page) already asked by the widening wave
         self._widen_tasks: set[asyncio.Task] = set()
         # what the store must sell to be asked (app/core/categories.py); () = not known, every store may be asked
@@ -217,7 +237,8 @@ class SearchRun:
     def _set_markets(self, rows: list[dict] | None) -> None:
         self.market_rows = rows or None
         if self.market_rows:
-            self.providers = markets_mod.overlay(self.providers, self.market_rows, self.country)
+            self.providers = world_core.with_search_url(
+                markets_mod.overlay(self.providers, self.market_rows, self.country))
             self.providers_by_id = {p["id"]: p for p in self.providers}
 
     async def _load_markets(self) -> None:
@@ -242,7 +263,7 @@ class SearchRun:
         return TaskSpec(task_type=task_type, provider=provider, country=self.country,
                         currency=store_currency(provider) or self.currency,
                         session_key=f"{self.search_id}:{provider['id']}",
-                        context={"budget_max": self.intent.budget_max}, **kw)
+                        context={"budget_max": self.intent.budget_max, "shop_text": self._shop_text}, **kw)
 
     async def _create_task_rows(self, specs: list[TaskSpec]) -> None:
         if not specs:
@@ -255,7 +276,8 @@ class SearchRun:
             sp.agent_task_id = row["id"]
 
     def _pick(self, providers: list[dict], country: str | None, currency: str, limit: int) -> list[dict]:
-        """Stores for this search: the market rows of the user's country when there are any, else regions.py."""
+        """Stores for this search: the world core (app/core/world_core.py) first, then a few other shops as a bonus,
+        from the market rows of the user's country when there are any, else from regions.py."""
         lang = device_fetch.user_language(self.profile)  # CH / BE: the language picks the affinity order
         if self.named_stores:  # the user chose the store(s)
             named = [self.providers_by_id[i] for i in self.named_stores if i in self.providers_by_id]
@@ -263,13 +285,37 @@ class SearchRun:
                 return named[:limit]
         if self.location:
             country = self.location["country"]  # the place the user asked for, not the profile country
-        if not self.market_rows:
-            return pick_providers(categories.keep_fitting(providers, self.accepts), country, currency, limit,
-                                  language=lang)
-        sel = markets_mod.select_markets(providers, self.market_rows, country, currency, self.device, limit,
-                                         language=lang, accepts=self.accepts)
-        self.selection = sel
-        return sel.providers
+        core = world_core.pick(providers, self.market_rows, country, currency, self.device, lang)
+        places = max(limit - len(core), world_core.BONUS_MIN)
+        room = limit + len(core)  # the list below holds core shops too: ask for enough to fill the other places
+        if self.market_rows:
+            sel = markets_mod.select_markets(providers, self.market_rows, country, currency, self.device, room,
+                                             language=lang, accepts=self.accepts)
+        else:
+            sel = markets_mod.Selection(pick_providers(categories.keep_fitting(providers, self.accepts), country,
+                                                       currency, room, language=lang))
+        bonus = [p for p in sel.providers if not world_core.family(p)
+                 and not (self.device and world_core.poor_on_phone(sel.rows.get(p["id"])))]
+        homes = home_countries(country)
+        local = [p for p in bonus if cc(p.get("country")) in homes
+                 or (sel.rows.get(p["id"]) or {}).get("kind") == "local"]
+        bonus = (local + [p for p in bonus if p not in local])[:places]
+        chosen = [p for p, _ in core] + bonus
+        self._bonus_ids = {p["id"] for p in bonus} if core else set()
+        if self.location:  # "... in Morocco": the shops of that place lead and are waited for, then the world shops
+            local = local[:limit]
+            chosen = local + [p for p, _ in core] + [p for p in bonus if p not in local]
+            self._bonus_ids -= {p["id"] for p in local}
+        if not chosen:
+            chosen = sel.providers
+        if self.market_rows:
+            rows = {**sel.rows, **{p["id"]: r for p, r in core if r}}
+            sel.providers = chosen
+            sel.rows = {p["id"]: rows[p["id"]] for p in chosen if p["id"] in rows}
+            if sel.explore and sel.explore["id"] in {p["id"] for p in chosen}:
+                sel.explore = sel.explore_row = None
+            self.selection = sel
+        return chosen
 
     def _store_country(self) -> str | None:
         """The country whose stores this search uses: the asked location, else the profile country."""
@@ -343,7 +389,7 @@ class SearchRun:
     def _start_enrich(self, product: dict, offer: dict, provider: dict) -> None:
         """One small task per field (price / images / specs / reviews), all in parallel. Fields that are already
         fresh (e.g. price + rating straight from the search result) are answered by the cache in ~10 ms."""
-        if product["id"] in self._enriching:
+        if product["id"] in self._enriching or provider["id"] == shopify_catalog.PROVIDER_ID:
             return
         self._enriching.add(product["id"])
         if self.settings.enrich_mode == "combined" and not self.settings.api_anything_enabled:
@@ -627,6 +673,7 @@ class SearchRun:
                 return
             if offer and item.page_rule and item.price is not None:
                 self._rule_offers[offer["id"]] = (item.page_rule, item.price, item.currency)
+            self._store_hit = self._store_hit or pid != shopify_catalog.PROVIDER_ID
             if product["id"] not in self.product_ids:
                 self.product_ids.append(product["id"])
             if product["id"] not in store_seen:
@@ -745,6 +792,38 @@ class SearchRun:
         return (provider["id"] in self._settled or device_fetch.server_blocked(provider)
                 or provider.get("setup_status") == "pending")
 
+    async def _shopify(self, terms: str) -> None:
+        """Products of Shopify shops that ship to this user, beside the store pages. A bonus: never raises."""
+        try:
+            items = await shopify_catalog.search(terms, cc(self.country) or None, self.currency,
+                                                 device_fetch.user_language(self.profile))
+            if not items:
+                return
+            prov = await shopify_catalog.provider()
+            self.providers_by_id[prov["id"]] = prov
+            on_item = self._on_item(self._spec("discover", prov, query=terms))
+            for item in DiscoverResult.model_validate({"items": items}).items:
+                await on_item(item)
+        except Exception:  # noqa: BLE001
+            log.exception("shopify catalog failed")
+
+    async def _create_jobs(self, plans: list[dict], wait_s: float) -> tuple[dict, "device_fetch.JobWaiter | None"]:
+        """Phone jobs for these pages -> ({provider_id: job id}, who waits for them)."""
+        if not plans:
+            return {}, None
+        try:
+            rows = await device_fetch.create_jobs(self.user_id, self.search_id, plans,
+                                                  self.settings.device_fetch_job_ttl_s)
+        except Exception:  # noqa: BLE001 - no device jobs: every store goes through the server
+            log.exception("creating device jobs failed")
+            return {}, None
+        jobs = {r["provider_id"]: r["id"] for r in rows}
+        if not jobs:
+            return {}, None
+        waiter = device_fetch.JobWaiter(list(jobs.values()), wait_s, self.settings.device_fetch_poll_s)
+        self._track(asyncio.create_task(waiter.run()), self._discover_tasks)
+        return jobs, waiter
+
     async def discover(self) -> None:
         terms = self.store_terms()  # the user's words only: no filler, no country, no inferred brand
         self._terms = terms
@@ -772,23 +851,19 @@ class SearchRun:
             await writer.set_message(self.message_id, status="streaming",
                                      content=f"Scanning {n} trusted store{'s' if n != 1 else ''}{where}…")
 
-        jobs: dict[str, str] = {}  # provider_id -> device job id
-        waiter: device_fetch.JobWaiter | None = None
-        if device_plan:
-            try:
-                rows = await device_fetch.create_jobs(self.user_id, self.search_id, list(device_plan.values()),
-                                                      self.settings.device_fetch_job_ttl_s)
-                jobs = {r["provider_id"]: r["id"] for r in rows}
-            except Exception:  # noqa: BLE001 - no device jobs: every store goes through the server
-                log.exception("creating device jobs failed")
-            if jobs:
-                waiter = device_fetch.JobWaiter(list(jobs.values()), self.settings.device_fetch_wait_s,
-                                                self.settings.device_fetch_poll_s)
-                self._track(asyncio.create_task(waiter.run()), self._discover_tasks)
+        # The phone takes jobs oldest first, a few at a time: the core is saved first, the bonus shops get more time
+        phone_s = self.settings.device_fetch_wait_s
+        jobs, core_waiter = await self._create_jobs(
+            [j for pid, j in device_plan.items() if pid not in self._bonus_ids], phone_s)
+        bonus_jobs, bonus_waiter = await self._create_jobs(
+            [j for pid, j in device_plan.items() if pid in self._bonus_ids], phone_s + BONUS_EXTRA_WAIT_S)
+        jobs |= bonus_jobs
 
         async def one(spec: TaskSpec) -> None:
             on_item = self._on_item(spec)
             spec.context["on_item"] = on_item  # streaming executors call it per product
+            waiter = bonus_waiter if spec.provider["id"] in bonus_jobs else core_waiter
+            extra_s = BONUS_EXTRA_WAIT_S if spec.provider["id"] in bonus_jobs else 0
             via = "server"
             timed_out = False
             row = self.selection.rows.get(spec.provider["id"]) if self.selection else None
@@ -797,7 +872,7 @@ class SearchRun:
                 # unproven / degraded stores get a short budget so they never hold the progress bar
                 ready = self._api_ready(spec.provider)
                 async with asyncio.timeout(markets_mod.store_wait_budget(
-                        row, device=self.device and (ready or spec.provider["id"] in jobs))):
+                        row, device=self.device and (ready or spec.provider["id"] in jobs)) + extra_s):
                     if ready:
                         if await self._api_discover(self._local_spec(spec), on_item):
                             return
@@ -843,13 +918,22 @@ class SearchRun:
             # delays the answer; shown only when the market is active and the products pass the gate)
             self._track(asyncio.create_task(self._explore(self.providers_by_id.get(prov["id"], prov), mrow, terms)),
                         self._bg)
-        # Quorum: wait for the first store (up to wait_s), then give the others a short grace period.
-        # Stragglers keep running and keep streaming products into the app; they just don't hold up the answer.
-        t0 = time.monotonic()
-        done, pending = await asyncio.wait(tasks, timeout=wait_s, return_when=asyncio.FIRST_COMPLETED)
-        if pending and done:
-            grace = min(self.settings.discover_grace_s, max(0.0, wait_s - (time.monotonic() - t0)))
-            await asyncio.wait(pending, timeout=grace)
+        core_tasks = {t for t, sp in zip(tasks, specs, strict=True) if sp.provider["id"] not in self._bonus_ids}
+        shopify = None
+        if shopify_catalog.enabled() and not self.named_stores:
+            shopify = self._track(asyncio.create_task(self._shopify(terms)), self._discover_tasks)
+        # Quorum: wait (up to wait_s) for the first store that brought a product - a store that failed fast does not
+        # count - then give the other CORE stores a short grace period. Everybody else keeps running and keeps streaming
+        # products into the app; they just don't hold up the answer.
+        end_at = time.monotonic() + wait_s
+        pending = set(tasks)
+        while pending and not self._store_hit and (left := end_at - time.monotonic()) > 0:
+            _, pending = await asyncio.wait(pending, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+        late = {t for t in core_tasks if not t.done()}
+        if late and self._store_hit:
+            await asyncio.wait(late, timeout=min(self.settings.discover_grace_s, max(0.0, end_at - time.monotonic())))
+        if shopify and not self.product_ids:  # no store helped: the catalog is what is left
+            await asyncio.wait({shopify}, timeout=max(0.0, end_at - time.monotonic()))
 
     # ---- progressive widening: a second wave keeps filling the SAME search until 10 relevant products exist
     def _more_providers(self) -> list[dict]:
@@ -866,7 +950,11 @@ class SearchRun:
             cand = pick_providers(categories.keep_fitting(self.providers, self.accepts), self._store_country(),
                                   self.currency, limit,
                                   language=device_fetch.user_language(self.profile))
-        out = [p for p in cand if p["id"] not in self._used_ids]
+        core = {f for f in (world_core.family(self.providers_by_id.get(i) or {}) for i in self._used_ids) if f}
+        rows = {r["provider_id"]: r for r in self.market_rows or []}
+        # another store of a core family (amazon_com beside amazon_de) mostly loads the same page again
+        out = [p for p in cand if p["id"] not in self._used_ids and not (
+            self.device and (world_core.family(p) in core or world_core.poor_on_phone(rows.get(p["id"]))))]
         if self.device:  # server-blocked stores only when the phone can load them
             return [p for p in out if not device_fetch.server_blocked(p) or device_fetch.supported(p)]
         return [p for p in out if not device_fetch.server_blocked(p)]
@@ -878,7 +966,8 @@ class SearchRun:
         plan: list[WaveItem] = []
         many = [pid for pid, st in self._store_counts.items()
                 if st["items"] >= s.widen_min_raw_items and st["ok"] <= max(2, int(0.34 * st["items"]))
-                and pid in self.providers_by_id and (pid, 2) not in self._fetched]
+                and pid in self.providers_by_id and pid != shopify_catalog.PROVIDER_ID
+                and (pid, 2) not in self._fetched]
         pageable = [pid for pid in sorted(many, key=lambda x: -self._store_counts[x]["items"])
                     if not (self.device and device_fetch.supported(self.providers_by_id[pid])
                             and not device_fetch.supports_paging(self.providers_by_id[pid]))]  # phone: page 1 only
@@ -1259,7 +1348,8 @@ class SearchRun:
         async def one(product: dict) -> None:
             self._images_planned.add(product["id"])
             prod_offers = sorted(offers.get(product["id"], []), key=lambda o: o.get("id") != best.get(product["id"]))
-            prod_offers = [o for o in prod_offers if o.get("url") and o.get("provider_id") in self.providers_by_id]
+            prod_offers = [o for o in prod_offers if o.get("url") and o.get("provider_id") in self.providers_by_id
+                           and o["provider_id"] != shopify_catalog.PROVIDER_ID]
             if page_images.enabled():
                 found: list[str] = []
                 for chunk in (prod_offers[:3], prod_offers[3:6]):  # then the product's remaining offers

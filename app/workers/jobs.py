@@ -538,14 +538,16 @@ async def run_schedule(ctx, *, schedule_id: str, manual: bool = False) -> None:
     try:
         profile = await repo.get_profile(schedule["user_id"])
         conv_id = await _conversation_for_schedule(schedule)
-        # a schedule made from a product can hold its shop title: that text never goes to Hermes, which has tools
-        use_llm = not (get_settings().llm_is_hermes and schedule.get("product_id"))
+        # the saved text can hold a shop title or anything else: it never goes to Hermes, which has tools
+        use_llm = not get_settings().llm_is_hermes
         intent = await intent_mod.parse(schedule["prompt"], currency=profile.get("currency") or "EUR",
                                         country=profile.get("country"), use_llm=use_llm)
         intent.kind = "research"
         if schedule.get("product_id") and not intent.query:
             p = await db.select_one("products", columns="title", filters={"id": eq(schedule["product_id"])})
             intent.query = p["title"] if p else schedule["title"]
+        # made from a product: the search words are its shop title, so no store may be asked through Hermes
+        stored = intent.model_dump(mode="json") | ({"shop_text": True} if schedule.get("product_id") else {})
 
         _, msg = await repo.insert_pair(  # assistant row strictly after the system row (created_at + 1 ms)
             {"conversation_id": conv_id, "user_id": schedule["user_id"], "role": "system",
@@ -556,7 +558,7 @@ async def run_schedule(ctx, *, schedule_id: str, manual: bool = False) -> None:
         search = (await db.insert("searches", {
             "user_id": schedule["user_id"], "conversation_id": conv_id, "query": intent.query,
             "normalized_query": intent_mod.cache_key(intent, profile.get("country")),
-            "intent": intent.model_dump(mode="json"), "source": "schedule",
+            "intent": stored, "source": "schedule",
         }))[0]
         await db.update("messages", {"search_id": search["id"]}, {"id": eq(msg["id"])})
         await db.update("schedule_runs", {"search_id": search["id"]}, {"id": eq(run["id"])})

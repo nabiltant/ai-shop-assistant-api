@@ -152,6 +152,11 @@ class Settings(BaseSettings):
     # optional UA for the WebView (empty: the app keeps its own real phone UA - a wrong one changes the layout)
     device_fetch_user_agent: str = ""
 
+    # Shopify Global Catalog (app/core/executors/shopify_catalog.py): products of many Shopify shops, one call per
+    # search. Works without a key, but Shopify says calls without a key are not for production: off by default
+    shopify_catalog: bool = False
+    shopify_catalog_timeout_s: float = 6.0
+
     # Self-learning store markets (app/core/markets.py, app/agent/onboard.py, README "Self-learning store markets")
     markets_enabled: bool = True  # false = always use the static regions table
     markets_explore: bool = True  # one candidate store per search is probed (never shown) to learn its health

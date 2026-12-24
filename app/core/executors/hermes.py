@@ -79,6 +79,9 @@ def _url(spec: TaskSpec) -> str:
     return url
 
 
+_LINK_VALUE = re.compile(r"[\w.%~+-]{1,200}")  # a product id or a slug, letters of any language
+
+
 async def fast_path(spec: TaskSpec) -> str:
     """Tell Hermes exactly which api-anything call answers this task (learned during setup)."""
     inst = await _install()
@@ -87,11 +90,16 @@ async def fast_path(spec: TaskSpec) -> str:
     if not inst or not site or not op:
         return "Fast path: none learned for this store yet. Browse the site."
     name, _, arg = op["operation"].partition(":")
-    value = one_line(spec.query, 120) if spec.task_type == "discover" else arg_value(arg or None, _url(spec))
+    spec_url = None if spec.task_type == "discover" else _url(spec)
+    value = one_line(spec.query, 120) if spec_url is None else arg_value(arg or None, spec_url)
+    if spec_url is not None and value != spec_url and not _LINK_VALUE.fullmatch(value):
+        raise Unavailable("no safe product id in the link")
     arg = arg or ("query" if spec.task_type == "discover" else "url")
     try:
         cmd = call_command(inst.get("cli_command"), site, name, arg, value, op.get("max_tier"))
-    except ValueError:
+    except ValueError as e:
+        if spec_url is not None:
+            raise Unavailable("no safe command for this product") from e
         return "Fast path: none usable for this store. Browse the site."
     return (f"Fast path (use this first, no browsing needed): run\n  {cmd}\n"
             "and map its JSON output to the result schema. Browse only if it returns ok=false.")

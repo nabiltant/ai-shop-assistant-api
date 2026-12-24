@@ -322,7 +322,7 @@ async def test_search_uses_markets_and_records_results(fake, monkeypatch):
     search = (await fake.insert("searches", {"user_id": USER, "query": "wireless headphones",
                                              "intent": {"query": "wireless headphones"}}))[0]
     await orchestrator.run_search(search["id"])
-    assert "amazon_de" not in seen and "mediamarkt_de" not in seen and len(seen) == 3
+    assert set(seen) == {"ebay", "amazon_com", "google_shopping", "bestbuy"}  # the core + the local store's own place
     by = {r["provider_id"]: r for r in fake.t("provider_markets")}
     assert by["google_shopping"]["fail_count"] == 1 and by["google_shopping"]["status"] == "active"
     ok_ids = [i for i in seen if i != "google_shopping"]

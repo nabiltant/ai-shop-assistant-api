@@ -305,7 +305,7 @@ async def test_progress_mentions_country_generically(fake, monkeypatch):  # noqa
                                 "country": None, "priority": 5, "is_enabled": True})
     msg = await _search(fake, "argan oil", monkeypatch)
     provs = fake.t("searches")[0]["providers"]
-    assert provs[0] == "aliexpress" and "amazon_de" in provs  # never AliExpress alone: Amazon DE is next
+    assert {"aliexpress", "amazon_de"} <= set(provs)  # both world shops
     progress = [v["content"] for t, v in fake.updates if t == "messages" and "Scanning" in str(v.get("content"))]
     assert progress and "in Morocco" in progress[0]
     assert "in Morocco" in msg["content"] and "aliexpress" not in msg["content"].lower()

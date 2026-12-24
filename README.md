@@ -573,6 +573,28 @@ one rebuild a minute); a short version of the relevant docs is added to the Herm
 `GET /v1/admin/providers/{id}/doc` (markdown; `?format=json` for the data, `?refresh=true` to rebuild first).
 `PROVIDER_DOCS_ENABLED=false` turns it off. Tolerant to the table being missing.
 
+## World shops first
+
+Every search in every country starts with the world core (`app/core/world_core.py`): eBay, Amazon (the site right for
+the user), AliExpress, Google Shopping and Etsy, loaded by the user's phone when it is online. A refusal of our *server*
+(`provider_markets.status` blocked / dead / degraded) does not leave them out; only a disabled provider or
+`ships_to_country=false` does. Without a phone only the core shops the server can reach are used.
+
+- Other shops (local ones first, chosen by the rules below) are a **bonus**: they fill the free places up to
+  `MAX_PROVIDERS_PER_SEARCH`, always at least 2. Their phone jobs are created after the core ones and the answer
+  does not wait for them; what they find still streams into the same search. Shops phones mostly fail to load
+  (Banggood in production: 2 of 16) get no place.
+- The answer waits for the first shop that **brought a product**; a shop that fails fast does not end the wait.
+- "... in Morocco": the shops of that place lead and are waited for, then the world shops. "... from Etsy": only that shop.
+
+**Shopify Global Catalog** (`SHOPIFY_CATALOG`, off by default; `app/core/executors/shopify_catalog.py`): one server call per
+search for products that ship to the user's country, beside the store pages. Titles and links are untrusted: cleaned,
+never sent to Hermes, shop pages never opened by the server. Timeout 6 s, 10 minutes cache, a pause after a refusal. The
+first use adds a disabled `providers` row `shopify_catalog` (offers need it). Shopify's rules: calls without a key share
+one limit and are not for production; keep price / stock 10 minutes and texts / pictures 24 hours at most; no product
+database built from it; links stay as given. Our `products` / `offers` tables keep data longer: solve that and get a key
+before production use.
+
 ## Self-learning store markets
 
 Stores are data, not code: every user gets **local** stores of their country, then **global** ones, then

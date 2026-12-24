@@ -26,6 +26,7 @@ def junk(i: int) -> dict:
 @pytest.fixture
 def wide(fake, monkeypatch):  # noqa: F811
     monkeypatch.setenv("MAX_PROVIDERS_PER_SEARCH", "1")
+    monkeypatch.setattr(orchestrator.world_core, "BONUS_MIN", 0)  # one store in the first wave
     monkeypatch.setenv("WIDEN_BUDGET_S", "10")
     monkeypatch.setenv("DISCOVER_GRACE_S", "0.1")
     get_settings.cache_clear()

