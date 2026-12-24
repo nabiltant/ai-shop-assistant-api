@@ -70,11 +70,15 @@ class FakeDB:
     def t(self, name: str) -> list[dict]:
         return self.tables.setdefault(name, [])
 
-    async def select(self, table, *, columns="*", filters=None, order=None, limit=None):
+    async def select(self, table, *, columns="*", filters=None, order=None, limit=None, offset=None):
         rows = [dict(r) for r in self.t(table) if _match(r, filters)]
+        if "product:products!inner(" in columns:  # embedded parent row
+            parents = {p["id"]: p for p in self.t("products")}
+            rows = [{**r, "product": dict(parents[r["product_id"]])} for r in rows if r["product_id"] in parents]
         if order:
-            col, _, direction = order.partition(".")
+            col, _, direction = order.split(",")[0].partition(".")
             rows.sort(key=lambda r: (r.get(col) is None, r.get(col)), reverse=direction == "desc")
+        rows = rows[offset or 0:]
         return rows[:limit] if limit is not None else rows
 
     async def select_one(self, table, **kw):

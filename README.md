@@ -44,6 +44,8 @@ and use `src/lib/api.ts`.
 | POST | `/v1/admin/providers/{id}/learn` | `X-Admin-Key`: learn / repair one store |
 | GET | `/v1/admin/stats` | `X-Admin-Key`: executor mix (cache / api_anything / hermes), latency, tokens |
 | GET | `/v1/go?url=<offer url>` | JWT. `{"url": <link for the user's country>, "country": "MA" \| null}` (see "Links per country") |
+| GET | `/v1/public/products?country=MA&q=&page=1` | No login. `{items, page, page_size: 12, has_more}` (see "Public products"). 422 bad `country` / `q` / `page` · 429 too many requests |
+| GET | `/v1/public/products/{id}?country=MA` | No login. One product with its offers. 404 unknown or not shown in this country |
 | POST | `/v1/device/heartbeat` | JWT. Smart browsing: `{platform, network, app_version}` → `{ok, active, extractor_version}`; sets `profiles.device_seen_at` (cleared when Wi-Fi-only and `network=cellular`) |
 | POST | `/v1/device/jobs/{id}/claim` | JWT. `200 {...job, job}` (the row, also nested under `job`) · 404 not yours · 409 not queued / expired |
 | POST | `/v1/device/jobs/{id}/result` | JWT. The phone's Result → `{accepted: n, requeued, page_currency, requested_currency}` · 404 not yours · 409 not claimed / expired · 422 final URL left the store |
@@ -572,6 +574,30 @@ one rebuild a minute); a short version of the relevant docs is added to the Herm
 (`X-Admin-Key`): `GET /v1/admin/providers/docs` (index, `?refresh=true` rebuilds all) and
 `GET /v1/admin/providers/{id}/doc` (markdown; `?format=json` for the data, `?refresh=true` to rebuild first).
 `PROVIDER_DOCS_ENABLED=false` turns it off. Tolerant to the table being missing.
+
+## Public products (no login)
+
+`app/core/storefront.py` shows guests the products of everybody's searches. Only product and offer facts are returned.
+- **Shown:** priced offers of known shops (`known_stores.is_known_host`: our own store list, Amazon, eBay, AliExpress,
+  Etsy; no classifieds), read in the last `PUBLIC_MAX_AGE_DAYS` (14), not known to be out of stock, not known to refuse the
+  country. Never shown: sex products (word list), prices under 30% of the usual price of the same product, photos that are
+  not on a known shop's servers. `description` is always null (free text from phones).
+- **Who may write public data** (`app/core/provenance.py`): users' phones report many offers, and a phone can lie. Every
+  offer write stores its source in `offers.meta.source` (server, or phone + the sealed account). Phone data is public only
+  from accounts at least `PUBLIC_MIN_ACCOUNT_DAYS` (7) old, up to `PUBLIC_MAX_OFFERS_PER_DAY` (300) writes a day and
+  `PUBLIC_MAX_OFFERS_PER_ACCOUNT` (1000) offers in the list. A newer account sees its own results as before, but changes no
+  title, photo or rating of a product others know, and guests keep seeing the last trusted price (`offers.meta.public`).
+- **Without `q`:** only special products. `deal` = 10-80% below the old price, `top_rated` = 4.3+ stars from 100+ reviews,
+  `best_price` = cheapest of 2+ shops. **With `q`:** all products whose title / brand has every word
+  (at least 2 characters, the first 8 words count).
+- **Order:** shops of the country, shops that ship there (`local: true` for both), then world and neighbour shops, then the
+  rest. Inside each step the shops take turns.
+- **Links** are cleaned of tracking parameters and get the country's site like `/v1/go`.
+- **Load:** one snapshot (at most 5000 newest offers) stays in memory for 2 minutes; the search runs on it (2 threads at
+  most, finished lists are kept), so the search text never reaches the database.
+- **Rate limit** (`app/core/rate_limit.py`): `PUBLIC_RATE_PER_MINUTE` (120) per client address, counted in the API process.
+  The address comes from the last `X-Forwarded-For` entry (written by Traefik); when that is a Cloudflare address, from
+  `CF-Connecting-IP`. Update the Cloudflare list there when https://www.cloudflare.com/ips/ changes.
 
 ## World shops first
 

@@ -72,12 +72,15 @@ class PostgREST:
         filters: dict[str, str] | None = None,
         order: str | None = None,
         limit: int | None = None,
+        offset: int | None = None,
     ) -> list[dict]:
         params: dict[str, Any] = {"select": columns, **(filters or {})}
         if order:
             params["order"] = order
         if limit is not None:
             params["limit"] = limit
+        if offset:
+            params["offset"] = offset
         r = await self._http().get(f"/{table}", params=params)
         self._check(r, f"select {table}")
         return r.json()

@@ -5,7 +5,8 @@ import re
 from datetime import UTC, datetime, timedelta
 
 from app.config import get_settings
-from app.core import fx
+from app.core import fx, provenance
+from app.core.provenance import SERVER, Writer
 from app.core.regions import cc, store_currency
 from app.core.schemas import DiscoverItem, clean_images
 from app.db.postgrest import db, eq
@@ -49,9 +50,11 @@ def _now() -> str:
 
 
 async def upsert_item(item: DiscoverItem, provider: dict, currency: str,
-                      country: str | None = None) -> tuple[dict, dict | None]:
+                      country: str | None = None, *, writer: Writer = SERVER) -> tuple[dict, dict | None]:
     """Create/merge the product and its offer for one discovered listing. Returns (product, offer).
-    `country` (the user's) stores what the phone saw about shipping into `offers.ships_to[country]`."""
+    `country` (the user's) stores what the phone saw about shipping into `offers.ships_to[country]`.
+    `writer`: who read the listing. A phone that is not trusted changes nothing on a product others know, and the first
+    trusted writer replaces what such a phone said about a product (app/core/provenance.py)."""
     fp = fingerprint(item)
     new_product = {
         "fingerprint": fp,
@@ -64,21 +67,29 @@ async def upsert_item(item: DiscoverItem, provider: dict, currency: str,
         "review_count": item.review_count,
     }
     created = await db.insert("products", new_product, upsert=True, on_conflict="fingerprint", ignore_duplicates=True)
+    old = None
     if created:
         product = created[0]
     else:
         product = await db.select_one("products", filters={"fingerprint": eq(fp)})
         if product is None:  # extremely unlikely race; let the caller skip it
             raise RuntimeError(f"product {fp} vanished")
+        offers = await _offers_of(product["id"])
+        old = next((o for o in offers if o.get("provider_id") == provider["id"] and o.get("url") == item.url), None)
+        shared = any(provenance.was_public(o.get("meta")) for o in offers)
         patch = {}
-        merged = merge_images(product.get("images"), item.image, item.images)
-        if merged != (product.get("images") or []):
-            patch["images"] = merged
-        for k in ("brand", "model", "gtin"):
-            if getattr(item, k) and not product.get(k):
-                patch[k] = getattr(item, k)
-        if item.rating is not None and product.get("rating") is None:
-            patch["rating"], patch["review_count"] = item.rating, item.review_count
+        if writer.trusted and offers and not shared:
+            patch = {**new_product, "description": None, "specs": {}, "pros": [], "cons": []}
+            patch.pop("fingerprint")
+        elif writer.trusted or not shared:
+            merged = merge_images(product.get("images"), item.image, item.images)
+            if merged != (product.get("images") or []):
+                patch["images"] = merged
+            for k in ("brand", "model", "gtin"):
+                if getattr(item, k) and not product.get(k):
+                    patch[k] = getattr(item, k)
+            if item.rating is not None and product.get("rating") is None:
+                patch["rating"], patch["review_count"] = item.rating, item.review_count
         if patch:
             await db.update("products", patch, {"id": eq(product["id"])})
             product |= patch
@@ -95,13 +106,13 @@ async def upsert_item(item: DiscoverItem, provider: dict, currency: str,
         }
         if item.currency_source:
             values["currency_source"] = db_currency_source(item.currency_source)
-        if "meta" not in _missing_cols and is_price_verify_store(provider):
-            await _keep_verified_price(values, product["id"], provider["id"], item.url)
-        if country and item.ships_to_user is not None and "ships_to" not in _missing_cols:
-            ships = await merged_ships(product["id"], provider["id"], item.url, country, item.ships_to_user,
-                                       item.shipping_text)
-            if ships is not None:
-                values["ships_to"] = ships
+        old_meta = (old or {}).get("meta")
+        if is_price_verify_store(provider) and (provenance.is_trusted(old_meta) or not writer.trusted):
+            _keep_verified_price(values, old_meta)
+        values["meta"] = await provenance.next_meta(old, writer, listing=True)
+        if country and item.ships_to_user is not None:
+            values["ships_to"] = merged_ships((old or {}).get("ships_to"), country, item.ships_to_user,
+                                              item.shipping_text, writer)
         rows = await _insert_offer(values)
         offer = rows[0] if rows else None
     return product, offer
@@ -194,16 +205,8 @@ def verified_recently(offer: dict) -> bool:
     return bool(meta.get("price_verified_at") and _fresh(meta["price_verified_at"]))
 
 
-async def _keep_verified_price(values: dict, product_id: str, provider_id: str, url: str) -> None:
+def _keep_verified_price(values: dict, meta: object) -> None:
     """The listing price must not overwrite a page price that was verified a moment ago (in place on `values`)."""
-    try:
-        row = await db.select_one("offers", columns="meta", filters={
-            "product_id": eq(product_id), "provider_id": eq(provider_id), "url": eq(url)})
-    except Exception as e:  # noqa: BLE001
-        if not _note_missing(e):
-            log.warning("verified price lookup failed: %s", e)
-        return
-    meta = (row or {}).get("meta")
     if not isinstance(meta, dict) or meta.get("verify") != "overwritten" or not _fresh(meta.get("price_verified_at")):
         return
     page = meta.get("price_page") or {}
@@ -230,7 +233,7 @@ def judge_price(listing: tuple[float | None, str | None], page: tuple[float | No
 
 
 async def apply_verified_price(offer: dict, page: dict, *, tolerance: float | None = None,
-                               country: str | None = None) -> dict:
+                               country: str | None = None, writer: Writer = SERVER) -> dict:
     """Compare the price the PRODUCT PAGE shows (read by the user's own phone, `page` = a cleaned device item) with the
     offer's listing price and write the verdict. Over `tolerance` (default PRICE_VERIFY_TOLERANCE, 25 %) after fx the
     offer price / currency become the page's (`meta.price_listing` keeps the old value, the mismatch is logged); under
@@ -246,8 +249,7 @@ async def apply_verified_price(offer: dict, page: dict, *, tolerance: float | No
     if verdict == "skip":
         return {"action": "skipped", "reason": "no page price"}
     now = _now()
-    old = offer.get("meta") if isinstance(offer.get("meta"), dict) else {}
-    meta = {**old, "price_verified_at": now,
+    meta = {**await provenance.next_meta(offer, writer, listing=False), "price_verified_at": now,
             "price_page": {"price": price, "currency": cur, "source": page.get("currency_source")},
             "verify": "overwritten" if verdict == "overwrite" else "kept"}
     for k in ("price_min", "price_max"):
@@ -268,7 +270,7 @@ async def apply_verified_price(offer: dict, page: dict, *, tolerance: float | No
     if offer.get("id"):
         await _update_offer(values, offer["id"])
     if country and page.get("ships_to_user") is not None and offer.get("id"):
-        await record_shipping(offer["id"], country, page["ships_to_user"], page.get("shipping_text"))
+        await record_shipping(offer["id"], country, page["ships_to_user"], page.get("shipping_text"), writer)
     return {"action": "overwritten" if verdict == "overwrite" else "kept", "diff": diff, "price": price,
             "currency": cur}
 
@@ -277,36 +279,55 @@ def ships_entry(ships: bool, text: str | None = None) -> dict:
     return {"ok": ships, "at": _now(), **({"text": text[:160]} if text else {})}
 
 
-async def merged_ships(product_id: str, provider_id: str, url: str, country: str, ships: bool,
-                       text: str | None) -> dict | None:
-    """The offer's `ships_to` map with this country's fresh answer merged in (other countries stay). None when the
-    column does not exist (migration not applied)."""
-    if "ships_to" in _missing_cols:
-        return None
-    try:
-        row = await db.select_one("offers", columns="ships_to", filters={
-            "product_id": eq(product_id), "provider_id": eq(provider_id), "url": eq(url)})
-    except Exception as e:  # noqa: BLE001
-        if _note_missing(e):
-            return None
-        raise
-    cur = (row or {}).get("ships_to")
-    return {**(cur if isinstance(cur, dict) else {}), cc(country): ships_entry(ships, text)}
+def merged_ships(cur: object, country: str, ships: bool, text: str | None, writer: Writer = SERVER) -> dict:
+    """The offer's `ships_to` map with this country's fresh answer merged in (other countries stay). The answer of a
+    phone that is not trusted is marked "new" and never replaces a trusted one."""
+    cur = cur if isinstance(cur, dict) else {}
+    have = cur.get(cc(country))
+    if writer.trusted:
+        return {**cur, cc(country): ships_entry(ships, text)}
+    if have and not (isinstance(have, dict) and have.get("new")):
+        return cur
+    return {**cur, cc(country): {**ships_entry(ships, text), "new": True}}
 
 
 async def record_shipping(offer_id: str | None, country: str | None, ships: bool | None,
-                          text: str | None = None) -> None:
+                          text: str | None = None, writer: Writer = SERVER) -> None:
     """A product page read by the phone said whether the store ships to the user's country: merge it into the offer."""
     if not offer_id or not country or ships is None or "ships_to" in _missing_cols:
         return
     try:
         row = await db.select_one("offers", columns="ships_to", filters={"id": eq(offer_id)})
-        cur = (row or {}).get("ships_to")
-        await db.update("offers", {"ships_to": {**(cur if isinstance(cur, dict) else {}),
-                                                cc(country): ships_entry(ships, text)}}, {"id": eq(offer_id)})
+        await db.update("offers", {"ships_to": merged_ships((row or {}).get("ships_to"), country, ships, text, writer)},
+                        {"id": eq(offer_id)})
     except Exception as e:  # noqa: BLE001
         if not _note_missing(e):
             raise
+
+
+async def _offers_of(product_id: str) -> list[dict]:
+    """The product's offers with everything a later write must keep."""
+    for _ in range(len(OPTIONAL_OFFER_COLS) + 1):
+        cols = [c for c in ("ships_to", "meta") if c not in _missing_cols]
+        try:
+            return await db.select("offers", columns=",".join(["id", "provider_id", "url", *provenance.PUBLIC_KEYS,
+                                                               *cols]), filters={"product_id": eq(product_id)})
+        except Exception as e:  # noqa: BLE001 - an older DB without these columns must still work
+            if not _note_missing(e):
+                raise
+    return []
+
+
+async def _may_change(product_id: str, writer: Writer, offer_id: str | None) -> bool:
+    """May this read change photos, specs, rating of the product? Not when others know the product already and the
+    phone, or the link that was read (`offer_id`), is not trusted."""
+    if writer.trusted and not offer_id:
+        return True
+    offers = await _offers_of(product_id)
+    if not any(provenance.was_public(o.get("meta")) for o in offers):
+        return True  # only phones that are not trusted know it: guests do not see it
+    read = next((o for o in offers if o["id"] == offer_id), None)
+    return writer.trusted and (read is None or provenance.was_public(read.get("meta")))
 
 
 async def _insert_offer(values: dict) -> list[dict]:
@@ -327,8 +348,12 @@ async def _update_offer(values: dict, offer_id: str) -> None:
         await db.update("offers", _strip(values), {"id": eq(offer_id)})
 
 
-async def apply_enrichment(task_type: str, data: dict, *, product_id: str | None, offer_id: str | None) -> None:
-    """Write a finished enrich task into the catalog (each write is a realtime event for the app)."""
+async def apply_enrichment(task_type: str, data: dict, *, product_id: str | None, offer_id: str | None,
+                           writer: Writer | None = SERVER) -> None:
+    """Write a finished enrich task into the catalog (each write is a realtime event for the app). `writer`: who read
+    the data; None = it comes from the catalog itself (cache), so its source stays."""
+    if task_type != "price" and product_id and writer and not await _may_change(product_id, writer, offer_id):
+        return
     if task_type == "price" and offer_id:
         values = {k: data.get(k) for k in ("price", "original_price", "shipping_cost", "in_stock", "delivery_eta",
                                            "seller", "coupon") if data.get(k) is not None}
@@ -337,6 +362,10 @@ async def apply_enrichment(task_type: str, data: dict, *, product_id: str | None
             if data.get("currency_source"):
                 values["currency_source"] = db_currency_source(data["currency_source"])
         values["last_checked_at"] = _now()
+        if writer and product_id:
+            old = next((o for o in await _offers_of(product_id) if o["id"] == offer_id), None)
+            if old:
+                values["meta"] = await provenance.next_meta(old, writer, listing=False)
         await _update_offer(values, offer_id)
     elif task_type == "images" and product_id and data.get("images"):
         row = await db.select_one("products", columns="images", filters={"id": eq(product_id)})

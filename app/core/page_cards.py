@@ -423,8 +423,25 @@ def _rule_id(rule: dict) -> str:
     return hashlib.sha256(json.dumps(rule, sort_keys=True).encode()).hexdigest()[:12]
 
 
+async def count(key: str, ttl: int) -> int:
+    """Adds one to a shared counter and returns it."""
+    r = await _redis()
+    if r is not None:
+        n = await r.incr(key)
+        await r.expire(key, ttl)
+        return int(n)
+    n = int(await _get(key) or 0) + 1
+    await _put(key, str(n), ttl)
+    return n
+
+
 async def _old_enough(user_id: str | None) -> bool:
     """May this account pay for a call, confirm or remove a rule? Never when its age is unknown."""
+    return await old_enough(user_id, get_settings().snapshot_rule_min_account_days)
+
+
+async def old_enough(user_id: str | None, days: int) -> bool:
+    """Was this account made at least `days` days ago? False when its age is unknown."""
     if not user_id:
         return False
     key = f"snapshot:born:{user_id}"
@@ -433,7 +450,7 @@ async def _old_enough(user_id: str | None) -> bool:
         made = await repo.account_created(str(user_id))
         born = str(made.timestamp()) if made else "unknown"
         await _put(key, born, RULE_TTL if made else 600)
-    return born != "unknown" and time.time() - float(born) >= get_settings().snapshot_rule_min_account_days * 86400
+    return born != "unknown" and time.time() - float(born) >= days * 86400
 
 
 async def _vote_out(key: str, why: str, user_id: str | None) -> None:

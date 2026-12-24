@@ -17,6 +17,7 @@ from app.core import lang as lang_mod
 from app.core import product_lexicon as lex
 from app.core.executors.base import TaskSpec
 from app.core.orchestrator import execute, run_search
+from app.core.provenance import SERVER
 from app.core.schedule_time import next_for_row
 from app.core.schemas import FollowUp, Intent, Location
 from app.db import repo
@@ -621,7 +622,8 @@ async def refresh_product(ctx, *, product_id: str, ttl_s: int = 3600) -> None:
     async def one(spec: TaskSpec) -> None:
         data = await execute(spec)
         if data:
-            await matching.apply_enrichment("price", data, product_id=product_id, offer_id=spec.offer_id)
+            await matching.apply_enrichment("price", data, product_id=product_id, offer_id=spec.offer_id,
+                                            writer=spec.context.get("read_by", SERVER))
 
     await asyncio.gather(*(one(sp) for sp in specs), return_exceptions=True)
 

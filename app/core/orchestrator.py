@@ -10,6 +10,7 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 
 from pydantic import ValidationError
 
@@ -20,6 +21,7 @@ from app.core import (
     fx,
     matching,
     page_cards,
+    provenance,
     ranking,
     relevance,
     store_names,
@@ -32,6 +34,7 @@ from app.core.executors import api_anything, cache, hermes, page_images, shopify
 from app.core.executors.base import Blocked, TaskSpec, Unavailable
 from app.core.lang import country_name
 from app.core.local_query import localize
+from app.core.provenance import SERVER
 from app.core.regions import (
     CURRENCY_REGION,
     EUROZONE,
@@ -126,6 +129,7 @@ async def execute(spec: TaskSpec) -> dict | None:
                     "duration_ms": int((time.monotonic() - t0) * 1000), "result": data,
                     "finished_at": repo.now_iso(),
                 }, {"id": eq(spec.agent_task_id)})
+            spec.context["read_by"] = None if name == "cache" else SERVER  # cached data keeps its first source
             return data
 
     if spec.agent_task_id:
@@ -430,7 +434,8 @@ class SearchRun:
             if data:
                 kinds = ("price", "images", "specs", "reviews") if spec.context.get("full") else (spec.task_type,)
                 for kind in kinds:
-                    await matching.apply_enrichment(kind, data, product_id=spec.product_id, offer_id=spec.offer_id)
+                    await matching.apply_enrichment(kind, data, product_id=spec.product_id, offer_id=spec.offer_id,
+                                                    writer=spec.context.get("read_by", SERVER))
                 if spec.task_type == "price":
                     self._schedule_rank()  # a new price can change the ranking / badges
         except Exception:
@@ -523,7 +528,7 @@ class SearchRun:
                 except ValidationError:
                     new = item
             try:
-                await on_item(new, _recovered=True)
+                await (on_item(new, _recovered=True, phone=True) if got else on_item(new, _recovered=True))
             except Exception:  # noqa: BLE001
                 log.exception("judging a recovered listing failed")
         self._recovered += done
@@ -582,7 +587,7 @@ class SearchRun:
             spec = self._spec("discover", provider, query=query)
             on_item = self._on_item(spec)
             for it in good:
-                await on_item(it)
+                await on_item(it, phone=via == "device")
         if via == "device" and not clean and error == "timeout":
             return  # the phone never answered: nothing is learned about the store
         outcome = "ok" if good else ("neutral" if clean or error == "no_results" else "fail")
@@ -641,14 +646,15 @@ class SearchRun:
         per_store = self.settings.enrich_per_store
         store_seen: list[str] = []
 
-        async def on_item(item, _recovered: bool = False) -> None:
+        async def on_item(item, _recovered: bool = False, phone: bool = False) -> None:
+            """`phone`: the user's phone read this item (else our server did), see app/core/provenance.py."""
             pid = spec.provider["id"]
             # the same gate the ranking uses: junk (stickers, "untested" lots, movies...) is counted, never stored
             verdict = self._verdict(item.title, item.brand, item.url)
             relevant = verdict.ok
             if not relevant and not _recovered and self._can_recover(item, spec.provider, verdict):
                 self._recover_used += 1  # title unknown: judged after the phone read the product page
-                self._short_queue.append((spec, item, on_item))
+                self._short_queue.append((spec, item, partial(on_item, phone=phone)))
                 return
             if (not relevant and item.url and relevance.is_short_title(item.title)
                     and not (verdict.media or verdict.accessory or verdict.junk or verdict.wrong_category)):
@@ -667,7 +673,9 @@ class SearchRun:
             if not relevant:
                 return
             try:
-                product, offer = await matching.upsert_item(item, spec.provider, self.currency, self.country)
+                read_by = await provenance.phone_writer(self.user_id) if phone else SERVER
+                product, offer = await matching.upsert_item(item, spec.provider, self.currency, self.country,
+                                                            writer=read_by)
             except Exception as e:  # noqa: BLE001
                 log.warning("upsert failed for %s: %s", item.url, e)
                 return
@@ -784,7 +792,7 @@ class SearchRun:
             }, {"id": eq(spec.agent_task_id)})
         on_item = self._on_item(spec)
         for item in items:
-            await on_item(item)
+            await on_item(item, phone=True)
 
     def _no_browse(self, provider: dict) -> bool:
         """After the phone tried this store: is a full Hermes browse pointless? Yes when the phone loaded the page, when
@@ -1126,7 +1134,7 @@ class SearchRun:
                            "page_currency": payload.get("page_currency")},
             }, {"id": eq(spec.agent_task_id)})
         for item in items:
-            await on_item(item)
+            await on_item(item, phone=True)
         return True
 
     # ---- product pages through the phone: photos / specs / price of the top products
@@ -1196,14 +1204,15 @@ class SearchRun:
                 return
             prov = self.providers_by_id.get(offer.get("provider_id"))
             verify = bool(prov) and matching.is_price_verify_store(prov, self._market_notes(prov))
+            read_by = await provenance.phone_writer(self.user_id)
             if verify:  # the page price (what the user sees) is checked against the listing price
                 await self._apply_verified(offer, item)
             else:
                 await self._check_rule_price(offer, item)
             await apply_device_product(item, product_id=product["id"], offer_id=offer["id"], country=self.country,
-                                       skip_price=verify)
+                                       skip_price=verify, writer=read_by)
             self._schedule_rank()
-            if len(item.get("images") or []) < cache.MIN_IMAGES:
+            if len(item.get("images") or []) < cache.MIN_IMAGES or not read_by.trusted:
                 missed.append(product["id"])  # the page gave few photos: let the server fill (it re-checks)
 
         await asyncio.gather(*(one(p, o, r["id"]) for (p, o, _), r in zip(plans, rows, strict=True)),
@@ -1240,7 +1249,8 @@ class SearchRun:
         self._verify_planned.add(offer["id"])
         await self._check_rule_price(offer, item)
         try:
-            res = await matching.apply_verified_price(offer, item, country=self.country)
+            res = await matching.apply_verified_price(
+                offer, item, country=self.country, writer=await provenance.phone_writer(self.user_id))
         except Exception:  # noqa: BLE001 - verification is a bonus
             log.exception("price verification failed for offer %s", offer.get("id"))
             return {"action": "skipped"}
@@ -1350,6 +1360,8 @@ class SearchRun:
             prod_offers = sorted(offers.get(product["id"], []), key=lambda o: o.get("id") != best.get(product["id"]))
             prod_offers = [o for o in prod_offers if o.get("url") and o.get("provider_id") in self.providers_by_id
                            and o["provider_id"] != shopify_catalog.PROVIDER_ID]
+            # a link of an unknown phone may show another product: its photos never join a product others know
+            prod_offers = [o for o in prod_offers if provenance.was_public(o.get("meta"))] or prod_offers
             if page_images.enabled():
                 found: list[str] = []
                 for chunk in (prod_offers[:3], prod_offers[3:6]):  # then the product's remaining offers
@@ -1506,7 +1518,8 @@ class SearchRun:
 
 
 async def apply_device_product(item: dict, *, product_id: str, offer_id: str | None,
-                               country: str | None = None, skip_price: bool = False) -> None:
+                               country: str | None = None, skip_price: bool = False,
+                               writer: provenance.Writer = SERVER) -> None:
     """A product page read by the phone (already validated) -> price / photos / specs / rating on the catalog.
     The item always has a currency when it has a price (page -> host-native -> canonical requested, see
     device_fetch.finish_currency); a price-less item leaves the offer as it is. `skip_price`: the price was already
@@ -1514,17 +1527,18 @@ async def apply_device_product(item: dict, *, product_id: str, offer_id: str | N
     if not skip_price and item.get("price") is not None and offer_id and item.get("currency"):
         await matching.apply_enrichment("price", {k: item.get(k) for k in (
             "price", "original_price", "currency", "currency_source", "in_stock", "delivery_eta")},
-            product_id=product_id, offer_id=offer_id)
+            product_id=product_id, offer_id=offer_id, writer=writer)
     if item.get("ships_to_user") is not None:  # the product page's shipping block is the most reliable signal
-        await matching.record_shipping(offer_id, country, item["ships_to_user"], item.get("shipping_text"))
+        await matching.record_shipping(offer_id, country, item["ships_to_user"], item.get("shipping_text"), writer)
     if item.get("images"):
-        await matching.apply_enrichment("images", {"images": item["images"]}, product_id=product_id, offer_id=None)
+        await matching.apply_enrichment("images", {"images": item["images"]}, product_id=product_id, offer_id=offer_id,
+                                        writer=writer)
     specs = {k: item.get(k) for k in ("brand", "model", "gtin", "description", "specs") if item.get(k)}
     if specs:
-        await matching.apply_enrichment("specs", specs, product_id=product_id, offer_id=None)
+        await matching.apply_enrichment("specs", specs, product_id=product_id, offer_id=offer_id, writer=writer)
     if item.get("rating") is not None:
         await matching.apply_enrichment("reviews", {"rating": item["rating"], "review_count": item.get("review_count")},
-                                        product_id=product_id, offer_id=None)
+                                        product_id=product_id, offer_id=offer_id, writer=writer)
 
 
 async def _tokens_used(search_id: str) -> int:

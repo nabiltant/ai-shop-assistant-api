@@ -298,6 +298,16 @@ def family(domain: str | None) -> str | None:
     return device_fetch.store_family(domain)
 
 
+def is_known_host(host: str | None) -> bool:
+    """A shop our own code knows: a store of KNOWN (any country) or a world shop (Amazon, eBay, AliExpress, Etsy). Not
+    Google Shopping: it lists shops nobody checked. A store that an agent or a user added to the
+    database is not enough."""
+    h = (host or "").lower().removeprefix("www.")
+    if device_fetch.family_of_host(h) in ("amazon", "ebay", "aliexpress") or h == "etsy.com":
+        return True
+    return any(h == d or h.endswith("." + d) for stores in KNOWN.values() for _name, d, _tpl, _cats in stores)
+
+
 def known_stores(country: str, max_n: int = 25) -> list[dict]:
     """The fallback stores of one country in the shape `onboard.parse_stores` returns (all local, ships unknown
     except True: they are the country's own stores). Every entry is checked against the LOCAL rule

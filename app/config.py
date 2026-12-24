@@ -85,6 +85,14 @@ class Settings(BaseSettings):
     # re-price tracked products every 15 min and send price alerts (may use Hermes tokens)
     price_tracking: bool = False
 
+    # Public product feed (app/core/storefront.py, no login)
+    public_rate_per_minute: int = 120  # per client address; phone networks put many users behind one address
+    public_max_age_days: int = 14  # an offer whose price was read longer ago is not shown
+    # what users' phones read is public only for accounts at least this old, and only so many offers per account
+    public_min_account_days: int = 7
+    public_max_offers_per_day: int = 300
+    public_max_offers_per_account: int = 1000  # of the at most 5000 offers in the public list
+
     # Research tuning
     max_providers_per_search: int = 5
     # hard cap on the products one search returns (app/core/ranking.MAX_RESULTS caps it at 10)
