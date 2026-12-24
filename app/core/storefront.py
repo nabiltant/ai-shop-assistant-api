@@ -84,6 +84,9 @@ _ADULT_PHRASES = ("butt plug", "cock ring", "love doll", "strap on dildo", "nipp
                   "lubrifiant intime", "intimate lubricant", "personal lubricant", "adult toy", "adult toys",
                   "jouet pour adulte", "crotchless", "g spot")
 
+# the shops of the feed without a search: a guest may be in any country. Local shops show in search results.
+_GLOBAL_SHOPS = frozenset({"amazon", "ebay", "aliexpress", "etsy.com"})
+
 # how near an offer is to a country
 OWN, SHIPS, WORLD, FAR = 3, 2, 1, 0
 
@@ -346,9 +349,10 @@ async def _items() -> list[Item]:
 
 
 # ------------------------------------------------------------------------------------------------- list and search
-def _pick(item: Item, country: str) -> Pick | None:
+def _pick(item: Item, country: str, shops: frozenset[str] | None = None) -> Pick | None:
     """The offer this country sees first (nearest, then cheapest) and what is special about it."""
-    near = [(n, o) for o in item.offers if (n := _nearness(o, country)) is not None]
+    near = [(n, o) for o in item.offers
+            if (shops is None or o.shop in shops) and (n := _nearness(o, country)) is not None]
     if not near:
         return None
     top = max(n for n, _ in near)
@@ -393,7 +397,11 @@ def _find(items: list[Item], picks: list[Pick] | None, country: str,
     """(what this country sees of every product, the ordered list for these words). Runs in a thread."""
     if picks is None:
         picks = [p for i in items if (p := _pick(i, country))]
-    found = _matches(picks, words) if words else [p for p in picks if p.badge and not p.item.noise]
+    if words:
+        found = _matches(picks, words)
+    else:
+        found = [p for i in items
+                 if not i.noise and (p := _pick(i, country, _GLOBAL_SHOPS)) and p.badge]
     return picks, _ordered(found)[:MAX_LIST]
 
 
@@ -405,7 +413,7 @@ def _keep(cache: OrderedDict, key: object, value: list, limit: int) -> None:
 
 
 async def _list(country: str, words: tuple[str, ...]) -> list[Pick]:
-    """The ordered products for these words (none: the special ones). At most SEARCH_THREADS lists are made at once."""
+    """The ordered products for these words (none: global specials). At most SEARCH_THREADS lists are made at once."""
     state, key = _state, (country, words)
     await _items()
     if (hit := state.lists.get(key)) is not None:

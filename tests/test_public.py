@@ -17,6 +17,10 @@ PROVIDERS = [("jumia_ma", "Jumia", "jumia.ma", "MA"), ("ebay", "eBay", "ebay.com
              ("avito_ma", "Avito", "avito.ma", "MA"), ("kleinanzeigen_de", "Kleinanzeigen", "kleinanzeigen.de", "MA")]
 
 
+GLOBAL_SHOPS = storefront._GLOBAL_SHOPS
+ALL_SHOPS = GLOBAL_SHOPS | {"jumia.ma", "bestbuy.com", "avito.ma", "kleinanzeigen.de", "decathlon.ma"}
+
+
 @pytest.fixture
 def fake(monkeypatch):
     fake = FakeDB()
@@ -25,6 +29,8 @@ def fake(monkeypatch):
     monkeypatch.setattr(storefront, "db", fake)
     monkeypatch.setattr(repo, "db", fake)
     monkeypatch.setattr(repo, "_providers_cache", None)
+    # the other tests check the feed rules with any known shop; the global-only rule has its own test below
+    monkeypatch.setattr(storefront, "_GLOBAL_SHOPS", ALL_SHOPS)
     storefront.reset()
     rate_limit.reset()
     yield fake
@@ -307,3 +313,14 @@ def test_adult_products_are_never_public(client, fake):
     assert set(titles(feed(client))) == ok
     assert titles(feed(client, q="vibrator")) == [] and titles(feed(client, q="sex toy")) == []
     assert all(client.get(f"/v1/public/products/{i}?country=MA").status_code == 404 for i in ids)
+
+
+def test_feed_has_global_shops_only_but_search_finds_local_ones(client, fake, monkeypatch):
+    monkeypatch.setattr(storefront, "_GLOBAL_SHOPS", GLOBAL_SHOPS)
+    add(fake, "Local blender", jumia(1, 80, original_price=100))
+    add(fake, "World blender", ebay(2, 8, original_price=10))
+    add(fake, "Both shops blender", jumia(3, 50, original_price=100), ebay(3, 9, original_price=12))
+    items = {i["title"]: i for i in feed(client).json()["items"]}
+    assert set(items) == {"World blender", "Both shops blender"}
+    assert items["Both shops blender"]["url"].startswith("https://www.ebay.com/")
+    assert "Local blender" in titles(feed(client, q="blender"))
