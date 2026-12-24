@@ -357,15 +357,16 @@ def _store_of(r: Ranked) -> str:
     return str((r.best_offer or {}).get("provider_id") or "")
 
 
-def _spread_over_stores(rows: list[Ranked], penalty: float = 6.0) -> list[Ranked]:
+def _spread_over_stores(rows: list[Ranked], penalty: float = 6.0, store_cap: int = 4) -> list[Ranked]:
     """Broad searches: within the same tier / relevance band, the next card prefers a store that has few cards
-    already (each card from a store costs `penalty` score points), so the top 10 is not one marketplace's page."""
+    already (each card from a store costs `penalty` score points), so the top 10 is not one marketplace's page.
+    A store that has `store_cap` cards waits for the other stores' priced matches of the same tier."""
     if len({_store_of(r) for r in rows}) < 2:
         return rows
     left, out, used = list(rows), [], Counter()
     while left:
-        best = max(left, key=lambda r: (r.tier == 1, _band(r.relevance), _has_price(r), r.loc,
-                                        r.score - penalty * used[_store_of(r)]))
+        best = max(left, key=lambda r: (r.tier == 1, _has_price(r), used[_store_of(r)] < store_cap,
+                                        _band(r.relevance), r.loc, r.score - penalty * used[_store_of(r)]))
         left.remove(best)
         used[_store_of(best)] += 1
         out.append(best)

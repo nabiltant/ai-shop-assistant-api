@@ -302,3 +302,25 @@ def test_broad_queries_keep_their_close_tier():
                         "fabric wrinkle remover 1200w")
     assert v.ok and v.tier == relevance.TIER_CLOSE
     assert relevance.judge("Résultats de recherche pour: 'running shoes'", "men running shoes").junk
+
+
+def test_wireless_in_other_languages_counts_as_wireless():
+    for title in ("Casque Bluetooth sans fil", "Kabellose Kopfhorer Bluetooth", "Auriculares inalambricos"):
+        assert relevance.judge(title, "wireless headphones").score == 1.0, title
+    assert relevance.judge("Casque filaire avec fil", "wireless headphones").score < 1.0
+
+
+def test_one_store_takes_at_most_four_cards_when_others_have_matches():
+    listings = [("ebay", f"Wireless Headphones model {i}") for i in range(10)]
+    listings += [(store, f"{store} headphones over ear {i}") for store in ("aliexpress", "etsy") for i in range(4)]
+    products, offers = [], {}
+    for i, (store, title) in enumerate(listings):
+        products.append({"id": f"p{i}", "title": title, "brand": None, "rating": None, "review_count": None,
+                         "specs": {}})
+        offers[f"p{i}"] = [{"id": f"o{i}", "provider_id": store, "price": 100.0 + i, "currency": "EUR",
+                            "url": f"https://www.{store}.com/item/{i}", "in_stock": True, "shipping_cost": None,
+                            "delivery_eta": None}]
+    intent = intent_mod.set_mode(Intent(query="wireless headphones"))
+    providers = {s: {"priority": 10} for s in ("ebay", "aliexpress", "etsy")}
+    stores = [r.best_offer["provider_id"] for r in ranking.rank(products, offers, providers, intent, "EUR")]
+    assert len(stores) == 10 and stores.count("ebay") == 4

@@ -181,11 +181,17 @@ MODIFIER_GROUPS: dict[str, tuple[str, ...]] = {
               "نساء"),
     "garment": ("garment", "garments", "clothes", "clothing", "vetement", "vetements", "kleidung", "kleider",
                 "ropa", "prenda", "prendas"),
+    "wireless": ("wireless", "kabellos", "kabellose", "kabelloser", "inalambrico", "inalambricos", "inalambrica",
+                 "inalambricas", "لاسلكي", "لاسلكية"),
     "kids": ("kids", "kid", "children", "child", "enfant", "enfants", "kinder", "nino", "ninos", "junior", "jr",
              "boys", "girls", "garcon", "fille", "bambini", "اطفال"),
 }
 MODIFIER_WORD_GROUP: dict[str, str] = {w: g for g, words in MODIFIER_GROUPS.items() for w in words}
 _ALL_GROUPS: dict[str, tuple[str, ...]] = {**SYNONYM_GROUPS, **MODIFIER_GROUPS}
+
+
+# "wireless" written as two words: no single word of the phrase may count alone ("avec fil" is wired)
+_WIRELESS_PHRASES = {("sans", "fil"), ("senza", "fili"), ("sin", "cable"), ("sin", "cables")}
 
 
 def group_of(word: str) -> str | None:
@@ -1356,6 +1362,8 @@ def _judge_base(title: str, query: str, *, mode: str | None = None, brands: list
     terms = core_terms(query, brands)
     title_toks = tokens(title)
     title_groups = {g for g in (group_of(t) for t in title_toks) if g}
+    if _WIRELESS_PHRASES & set(zip(title_toks, title_toks[1:], strict=False)):
+        title_groups.add("wireless")
 
     if search_page_kind(title, urls):  # the store's own search page, never a product (every mode)
         return RelevanceVerdict(0.0, "junk listing (store search page)", mode, wrong_category="search_page",
