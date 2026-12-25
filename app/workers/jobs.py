@@ -20,6 +20,7 @@ from app.core import (
     matching,
     offers,
     photo_search,
+    product_link,
     ranking,
     smalltalk,
     store_names,
@@ -67,6 +68,15 @@ async def process_chat_turn(
         said = [message, *(str(h["content"]) for h in ctx.history if h.get("role") == "user")]
         if not ctx.untrusted_words and await _repeats_untrusted_search(user_id, said):
             ctx.untrusted_words = True
+
+        # a pasted shop link: search the product named in it, never the address itself
+        linked = product_link.read(message)
+        if linked == "":
+            await writer.set_message(assistant_message_id, status="complete", content=product_link.UNREADABLE,
+                                     metadata={"type": "chat", "quick_replies": []})
+            return
+        if linked:
+            message, ctx.untrusted_words = linked, True  # words from a link: rules only, not the chat model
 
         # user memory: what the user tells us (name, country, likes) is remembered across conversations
         stored = profile.get("memory") if isinstance(profile.get("memory"), dict) else {}
