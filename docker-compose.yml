@@ -28,6 +28,10 @@ services:
       ENVIRONMENT: production
       REDIS_URL: redis://redis:6379/0
       INLINE_WORKER: "false"
+      # Photo search on the main Hermes. It has tools (a terminal): the owner accepted this risk on 2026-12-25.
+      # Set IMAGE_SEARCH to "false" to turn photo search off.
+      IMAGE_SEARCH: "true"
+      IMAGE_SEARCH_ALLOW_TOOLS: "true"
     expose:
       - "8000"
     depends_on:
