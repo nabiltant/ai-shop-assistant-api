@@ -64,6 +64,7 @@ class Settings(BaseSettings):
     # Photo search (app/core/photo_search.py): one Hermes call says which product a photo shows. A photo is untrusted
     # and Hermes has tools, so it only works with a second Hermes profile without tools: its own address and its own key
     image_search: bool = False
+    image_search_allow_tools: bool = False  # photos may go to the main Hermes, which has tools
     hermes_vision_url: str = ""  # must be another address (host or port) than HERMES_URL
     hermes_vision_api_key: str = ""  # never HERMES_API_KEY
     hermes_vision_model: str = ""  # empty = HERMES_MODEL
@@ -252,11 +253,16 @@ class Settings(BaseSettings):
     @property
     def vision_endpoint(self) -> tuple[str, str, str]:
         """(url, key, model) of the Hermes that looks at photos."""
+        if self.image_search_allow_tools and not self.hermes_vision_url:
+            return self.hermes_url, self.hermes_api_key, self.hermes_vision_model or self.hermes_model
         return self.hermes_vision_url, self.hermes_vision_api_key, self.hermes_vision_model or self.hermes_model
 
     @property
     def image_search_enabled(self) -> bool:
-        """On only with a separate vision Hermes: the main one has tools, and its key is never sent anywhere else."""
+        """On with a separate vision Hermes (the main one has tools, and its key is never sent anywhere else), or when
+        the owner accepts in IMAGE_SEARCH_ALLOW_TOOLS that photos go to the main Hermes."""
+        if self.image_search and self.image_search_allow_tools and not self.hermes_vision_url:
+            return bool(self.hermes_url and self.hermes_api_key)
         address, key = _address(self.hermes_vision_url), self.hermes_vision_api_key
         return bool(self.image_search and address and address != _address(self.hermes_url)
                     and key and key != self.hermes_api_key)

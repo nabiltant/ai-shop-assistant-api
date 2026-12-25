@@ -401,3 +401,15 @@ async def test_the_vision_call_goes_to_its_own_hermes(on, monkeypatch):
     assert await photo_search.describe(JPEG, "image/jpeg") == "red mug"
     assert seen["url"] == "https://vision.example/v1/chat/completions" and seen["auth"] == "Bearer vision-key"
     assert seen["body"]["model"] == "hermes-agent"
+
+
+def test_main_hermes_only_when_the_owner_accepts_it(on, monkeypatch):
+    for k, v in (("HERMES_VISION_URL", ""), ("HERMES_VISION_API_KEY", ""), ("HERMES_URL", "https://main.example"),
+                 ("HERMES_API_KEY", "main-key")):
+        monkeypatch.setenv(k, v)
+    get_settings.cache_clear()
+    assert get_settings().image_search_enabled is False
+    monkeypatch.setenv("IMAGE_SEARCH_ALLOW_TOOLS", "true")
+    get_settings.cache_clear()
+    assert get_settings().image_search_enabled is True
+    assert get_settings().vision_endpoint[:2] == ("https://main.example", "main-key")
