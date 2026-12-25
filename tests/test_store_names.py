@@ -101,7 +101,8 @@ def test_every_all_stores_button_works(label):
 
 
 def test_resolve():
-    assert store_names.resolve(["Amazon", "Jumia", "Best Buy"], P, "MA") == (["amazon_com", "jumia_ma"], ["Best Buy"])
+    assert store_names.resolve(["Amazon", "Jumia", "Best Buy"], P, "MA") == (
+        ["amazon_com", "jumia_ma", "bestbuy"], [])  # Best Buy: from the catalog (world_stores.py)
     assert store_names.resolve(["Amazon"], P, "DE") == (["amazon_de"], [])
     assert store_names.resolve(["Amazon.de"], P, "MA") == (["amazon_de"], [])
     assert store_names.resolve(["Offshop"], P, "MA") == ([], ["Offshop"])
@@ -124,7 +125,7 @@ async def test_search_run_only_uses_the_named_store(fake):  # noqa: F811
         assert r.intent.query == "hybrid book"
         assert [p["id"] for p in r.pick_providers()] == ["jumia_ma"]
         assert r._more_providers() == []
-    unknown = run("hybrid book", stores=["Best Buy"])
+    unknown = run("hybrid book", stores=["Offshop"])
     assert unknown.pick_providers() == [] and unknown._more_providers() == []
     # words read from a photo never choose the store
     assert run("hybrid book from jumia", shop_text=True).stores == []

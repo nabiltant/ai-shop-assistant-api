@@ -15,7 +15,8 @@ BRANDS = ["EVGA", "MSI", "ZOTAC", "Gigabyte", "Asus", "Palit", "PNY", "Sapphire"
 def real(i: int, tag: str) -> dict:
     brand = BRANDS[i % len(BRANDS)]
     return {"title": f"{brand} GeForce GTX 1060 Ti {tag}{i} 6GB Graphics Card",
-            "url": f"https://shop.example/p/{tag}-{i}", "price": 150.0 + i, "currency": "EUR"}
+            "url": f"https://shop.example/p/{tag}-{i}", "price": 150.0 + i, "currency": "EUR",
+            "image": f"https://shop.example/i/{tag}-{i}.jpg"}
 
 
 def junk(i: int) -> dict:

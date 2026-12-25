@@ -152,7 +152,7 @@ async def test_an_old_photo_still_counts(on):
 
 
 async def test_the_note_adds_store_budget_and_colour(sees, on):
-    calls = sees({"product": "leather backpack"})
+    sees({"product": "leather backpack"})
     note = "in red under 100 euro from amazon"
     r = await _post({"message": note, "image": _image()})
     msg = await _reply(on, r)
@@ -161,8 +161,8 @@ async def test_the_note_adds_store_budget_and_colour(sees, on):
         "leather backpack", ["Amazon"], 100, ["red"])
     assert "only on **Amazon**" in msg["content"]
 
-    msg = await _reply(on, await _post({"message": "find it on noon.com", "image": _image()}))
-    assert msg["metadata"]["guidance"] == "store_unavailable" and "Noon" in msg["content"]
+    msg = await _reply(on, await _post({"message": "find it on kilishop.com", "image": _image()}))
+    assert msg["metadata"]["guidance"] == "store_unavailable" and "kilishop" in msg["content"]
     # a store printed in the photo is not the user's wish
     sees({"product": "backpack from amazon"})
     msg = await _reply(on, await _post({"message": "", "image": _image()}))

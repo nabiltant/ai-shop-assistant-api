@@ -684,6 +684,12 @@ _ACCESSORY_PHRASES = (
 _ACCESSORY_LEAD = {"replacement", "spare", "ersatz", "repuesto", "rechange", "remplacement"}
 
 
+# things that are mostly sold as a kit or a box: "Fishing Lures Kit for Bass", "Tackle Box with Tackle Included"
+_SOLD_AS_KITS = {"fishing", "lure", "lures", "bait", "baits", "tackle", "hook", "hooks", "sewing", "knitting", "craft",
+                 "crafts", "painting", "makeup"}
+_KITS = {"kit", "kits", "box", "boxes", "set", "pack", "bag"}
+
+
 def is_accessory(title: str, query_words: set[str] | None = None) -> bool:
     """True when the title says the item is FOR a product instead of being it ("Hard Case for ProSensor 710").
 
@@ -694,12 +700,13 @@ def is_accessory(title: str, query_words: set[str] | None = None) -> bool:
         return False
     norm = normalize(title)
     toks = norm.split()
-    if any(p in norm for p in _ACCESSORY_PHRASES):
+    kits = _KITS if qw & _SOLD_AS_KITS else set()
+    if any(p in norm for p in _ACCESSORY_PHRASES if p.split()[0] not in kits):
         return True
     if toks and toks[0] in _ACCESSORY_LEAD:
         return True
     for i, tok in enumerate(toks):
-        if tok in ACCESSORY_NOUNS and any(t in _FOR_WORDS for t in toks[i + 1: i + 5]):
+        if tok in ACCESSORY_NOUNS and tok not in kits and any(t in _FOR_WORDS for t in toks[i + 1: i + 5]):
             return True
     if not (qw & PART_NOUNS):
         tset = set(toks)

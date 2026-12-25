@@ -25,7 +25,7 @@ from app.config import get_settings
 from app.core import device_fetch, provenance, ranking, regions, relevance
 from app.core.categories import known_categories
 from app.core.links import localize_url
-from app.core.schemas import clean_images
+from app.core.schemas import clean_images, clean_title
 from app.db import repo
 from app.db.postgrest import DBError, db, eq, gte, in_
 
@@ -62,7 +62,7 @@ _NEEDS = {"amazon": re.compile(r"/dp/[A-Z0-9]{10}$"), "ebay": re.compile(r"/itm/
 _IMAGE_HOSTS = ("media-amazon.com", "images-amazon.com", "ssl-images-amazon.com", "ebayimg.com", "aliexpress-media.com",
                 "alicdn.com", "etsystatic.com", "jumia.is", "fnac-static.com", "zara.net", "mediadecathlon.com",
                 "walmartimages.com", "bbystatic.com", "target.scene7.com", "assets.mmsrg.com", "ztat.net",
-                "neweggimages.com")
+                "neweggimages.com", "kwcdn.com", "nooncdn.com", "ltwebstatic.com")
 _IMAGE_FILE = re.compile(r"\.(?:jpe?g|png|webp|avif|gif)$", re.IGNORECASE)
 _IMAGE_PARAMS = {"w", "h", "width", "height", "f", "format"}
 
@@ -259,7 +259,7 @@ def _is_adult(text: str) -> bool:
 
 def _text(row: dict) -> tuple[str, str | None]:
     """(title, brand) as plain single lines."""
-    return one_line(row.get("title"), 300), one_line(row.get("brand"), 100) or None
+    return one_line(clean_title(row.get("title")), 300), one_line(row.get("brand"), 100) or None
 
 
 def _hidden(title: str, brand: str | None) -> bool:
@@ -281,12 +281,13 @@ def _build(rows: list[dict], providers: dict[str, dict], oldest: datetime) -> li
     items = []
     for pid, p in products.items():
         title, brand = _text(p)
-        if _hidden(title, brand):
+        images = _images(p.get("images"))
+        if not images or _hidden(title, brand):  # a card without a photo is never shown
             continue
         words = relevance.normalize(f"{title} {brand or ''}")
         kept = _drop_absurd(list(offers[pid].values()))
         items.append(Item(
-            row={**p, "title": title}, text=" " + words, images=_images(p.get("images")),
+            row={**p, "title": title}, text=" " + words, images=images,
             signature=relevance.title_signature(title, brand, p.get("model")), offers=kept,
             noise=_is_noise(title, kept[0].url), noise_words=frozenset(_NOISE_WORDS.intersection(words.split()))))
     return items
@@ -468,8 +469,9 @@ async def _detail(product_id: str) -> tuple[dict, list[Offer]] | None:
     found = None
     if row and ok:
         title, brand = _text(row)
-        if not _hidden(title, brand):
-            found = {**row, "title": title, "brand": brand, "images": _images(row.get("images"))}, ok
+        images = _images(row.get("images"))
+        if images and not _hidden(title, brand):
+            found = {**row, "title": title, "brand": brand, "images": images}, ok
     if len(_state.details) >= MAX_DETAILS:
         _state.details.pop(next(iter(_state.details)))
     _state.details[product_id] = (time.monotonic(), found)

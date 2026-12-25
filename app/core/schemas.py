@@ -1,5 +1,6 @@
 """Pydantic contracts: API bodies, parsed intent, and the normalized JSON every executor must return."""
 
+import html
 import re
 from datetime import time
 from typing import Annotated, Any, Literal
@@ -53,16 +54,58 @@ HttpStr = Annotated[str | None, BeforeValidator(_is_http)]
 
 # ---------------------------------------------------------------- product images
 _IMG_SKIP = re.compile(
-    r"((^|/)(icon|logo|favicon|pixel|blank|spacer|placeholder|transparent|spinner|avatar|flag|badge)s?([-_./]|$)"
-    r"|sprite|1x1|beacon|/ads?/|/tracking/|\.svg$|\.gif$|\.ico$)",
+    r"((^|/)(icon|logo|favicon|blank|spacer|placeholder|transparent|spinner|avatar|flag|badge)s?([-_./]|$)"
+    # Amazon's own graphics are under /images/G/, eBay's photos under /images/g/
+    # "pixel.png" is a tracking dot, "pixel-9-pro.jpg" is a phone
+    r"|(^|/)(?:tracking[-_])?pixel([./]|$)|(transparent|gr[ea]y)[-_]?(pixel|background)|no[-_]?(image|photo|picture)\b"
+    r"|sprite|1x1|beacon|/ads?/|/tracking/|/tfs/|(?-i:/images/G/)|\.svg$|\.gif$|\.ico$)",
     re.IGNORECASE,
 )
-_IMG_DIM = re.compile(r"(?<![\d])(\d{1,4})x(\d{1,4})(?![\d])")
+# "50x50", also "50x50q75", but not inside a file id ("81x7KpLm3pL" is an Amazon photo, not 81 x 7 pixels)
+_IMG_DIM = re.compile(r"(?<![A-Za-z\d])(\d{1,4})x(\d{1,4})(?=q\d|[^A-Za-z\d]|$)")
+_FILE_DIM = re.compile(r"/(\d{1,4})x(\d{1,4})\.(?:png|jpe?g|webp|gif)$", re.IGNORECASE)  # AliExpress icons and banners
+# pictures many products of one store share: AliExpress logos (share image, page header, "Choice" badge)
+_STORE_LOGOS = re.compile(r"HTB18eCBQXXXXXXfXXXX760XFXXXa|Sbd1efe80605e4673a2ecb3cf4320df13C|"
+                          r"S9e9c6a1256f14dfbab49944e1866d4516")
 _IMG_WIDTH = re.compile(r"[?&](?:w|width|h|height|size|sz)=(\d{1,4})\b", re.IGNORECASE)
 # Amazon-style size tokens: "._AC_US40_.jpg", "._SX679_.jpg", "._AC_UY218_.jpg" -> the full-size original
 _AMZ_SIZE = re.compile(r"\._[A-Za-z0-9,_-]+_\.(jpe?g|png|webp)", re.IGNORECASE)
 # AliExpress / alicdn CDN size suffix: ".../abc.jpg_50x50.jpg", ".../abc.jpg_220x220q75.jpg_.webp" -> ".../abc.jpg"
 _ALI_SIZE = re.compile(r"(\.(?:jpe?g|png|webp))_[^/?#]*$", re.IGNORECASE)
+
+
+def junk_image(url: str) -> bool:
+    """A store logo, sprite, icon, banner or blank picture: never a product photo. Mirrors junkImage in extractor.js."""
+    path = url.split("?", 1)[0].split("#", 1)[0]
+    if _IMG_SKIP.search("/" + path.partition("://")[2].partition("/")[2]) or _STORE_LOGOS.search(path):
+        return True
+    words = [w for w in re.split(r"[-_.]+", path.rpartition("/")[2].lower().rpartition(".")[0]) if w]
+    if len(words) <= 3 and "logo" in (words[:1] + words[-1:]):  # "store-logo.png", not "nike-big-logo-tee-black.jpg"
+        return True
+    m = _FILE_DIM.search(path)
+    if m:
+        w, h = int(m.group(1)), int(m.group(2))
+        return min(w, h) < 70 or max(w, h) > 3.2 * min(w, h)
+    return False
+
+
+_AD_WORDS = r"(?:sponsored|sponsoris[ée]e?|gesponsert|patrocinado|sponsorizzato|gesponsord|sponsorowane)"
+# "SponsoredFishing Lures": the label is glued to the title (a capital, digit or quote follows: never one word)
+_AD_GLUED = re.compile(r"^(?:Sponsored|SPONSORED|Sponsoris[ée]e?|Gesponsert|Patrocinado|Sponsorizzato|Gesponsord|"
+                       r"Sponsorowane)(?=[A-Z0-9À-Þ\"'“(\[\u0600-\u06ff])")
+_AD_LEAD = re.compile(rf"^{_AD_WORDS}(?:\s+ad)?\s*[:\-–—·|]\s*|^{_AD_WORDS}\s+(?=\S{{2}})", re.IGNORECASE)
+_AD_NOTE = re.compile(r"^you.re seeing this ad based on .{0,90}?(?:leave ad feedback|let us know)\.?\s*", re.IGNORECASE)
+
+
+def clean_title(title: Any) -> str:
+    """A shop title without the "Sponsored" label and with real characters for HTML entities (`&quot;`, `&amp;#39;`)."""
+    t = str(title or "")
+    if "&" in t:
+        t = html.unescape(html.unescape(t))
+    t = re.sub(r"\s+", " ", t).strip()
+    for _ in range(3):
+        t = _AD_NOTE.sub("", _AD_LEAD.sub("", _AD_GLUED.sub("", t).strip())).strip()
+    return t
 
 
 _AMZ_PAGE_HOST = re.compile(r"https://(?:www\.)?amazon\.[a-z.]+/")
@@ -89,11 +132,11 @@ def _image_url(v: Any) -> str | None:
     # a srcset URL cut at its commas resolves to "https://www.amazon.com/789_FMwebp_QL65_.jpg": never a photo
     if _AMZ_PAGE_HOST.match(u) and "/images/" not in path:
         return None
-    if _IMG_SKIP.search("/" + path[len("https://"):].partition("/")[2]):
+    if junk_image(u):
         return None
     if "media-amazon.com" in u or "images-amazon.com" in u or "ssl-images-amazon" in u:
         u = _AMZ_SIZE.sub(r".\1", u)  # thumbnail -> full-size image
-    elif "alicdn.com" in u:
+    elif "alicdn.com" in u or "aliexpress-media.com" in u:
         u = _ALI_SIZE.sub(r"\1", u)  # ".jpg_220x220q75.jpg_.webp" -> ".jpg"
     for m in _IMG_DIM.finditer(u):
         w, h = int(m.group(1)), int(m.group(2))
@@ -300,6 +343,11 @@ class DiscoverItem(BaseModel):
     review_count: Count = None
     # the shared reading rule that gave the price (page_cards.report_wrong_price); internal, never stored
     page_rule: str | None = Field(default=None, exclude=True)
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _title(cls, v: Any) -> Any:
+        return clean_title(v) if isinstance(v, str) else v
 
     @field_validator("images", mode="before")
     @classmethod

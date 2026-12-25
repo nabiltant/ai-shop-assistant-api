@@ -153,6 +153,8 @@ class Settings(BaseSettings):
     # user's own searches. Off globally with DEVICE_FETCH=false; per user it needs profiles.device_fetch_enabled.
     device_fetch: bool = True
     device_fetch_online_s: float = 45.0  # device counts as online when its last heartbeat is this recent
+    # a store the user named may be slow (the app gives a page up to 28 s, plus the wait for a free place)
+    device_fetch_wait_slow_s: float = 40.0
     device_fetch_wait_s: float = 20.0  # how long a search waits for the phone's results before falling back
     device_fetch_poll_s: float = 0.5  # DB polling interval while waiting (the result arrives in the API process)
     device_fetch_job_ttl_s: int = 60  # search / product jobs expire after this (test jobs: 3x)

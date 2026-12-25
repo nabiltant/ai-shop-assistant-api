@@ -71,6 +71,12 @@ async def providers(enabled_only: bool = True) -> list[dict]:
     return rows
 
 
+def forget_providers() -> None:
+    """A row was added: the next `providers()` reads the table again."""
+    global _providers_cache
+    _providers_cache = None
+
+
 async def providers_by_id() -> dict[str, dict]:
     return {p["id"]: p for p in await providers()}
 

@@ -8,7 +8,7 @@ from app.config import get_settings
 from app.core import fx, provenance
 from app.core.provenance import SERVER, Writer
 from app.core.regions import cc, store_currency
-from app.core.schemas import DiscoverItem, clean_images
+from app.core.schemas import DiscoverItem, clean_images, clean_title
 from app.db.postgrest import db, eq
 
 log = logging.getLogger(__name__)
@@ -36,7 +36,7 @@ MAX_IMAGES = 12
 
 def merge_images(existing: list[str] | None, *new) -> list[str]:
     """Existing images stay (and keep their order); new ones are appended, deduped, up to MAX_IMAGES."""
-    have = list(existing or [])
+    have = clean_images(list(existing or []), limit=MAX_IMAGES)  # also drops logos stored by older versions
     for u in clean_images(*new, limit=MAX_IMAGES * 2):
         if len(have) >= MAX_IMAGES:
             break
@@ -85,6 +85,8 @@ async def upsert_item(item: DiscoverItem, provider: dict, currency: str,
             merged = merge_images(product.get("images"), item.image, item.images)
             if merged != (product.get("images") or []):
                 patch["images"] = merged
+            if (title := clean_title(product.get("title"))) and title != product.get("title"):
+                patch["title"] = title  # stored as "SponsoredFishing Lures ..." by older versions
             for k in ("brand", "model", "gtin"):
                 if getattr(item, k) and not product.get(k):
                     patch[k] = getattr(item, k)

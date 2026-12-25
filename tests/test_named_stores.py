@@ -113,9 +113,9 @@ async def test_store_before_any_product(fake):  # noqa: F811
 
 
 @pytest.mark.parametrize("text, store, words", [
-    ("argan oil on noon.com", "Noon", "can't search **Noon**"),
-    ("argan oil from Walmart", "Walmart", "can't search **Walmart**"),
-    ("je cherche une huile d'argan sur cdiscount", "Cdiscount", "Je ne peux pas encore chercher sur **Cdiscount**"),
+    ("argan oil on kilishop.com", "kilishop.com", "can't search **kilishop.com**"),
+    ("argan oil from Kroger", "Kroger", "can't search **Kroger**"),
+    ("je cherche une huile d'argan sur Conforama", "Conforama", "Je ne peux pas encore chercher sur **Conforama**"),
 ])
 async def test_a_store_we_can_not_search_is_said_plainly(fake, text, store, words):  # noqa: F811
     conv = await _conv(fake)
@@ -130,23 +130,23 @@ async def test_a_store_we_can_not_search_is_said_plainly(fake, text, store, word
 async def test_arabic_store_with_the_model(fake, llm_on, monkeypatch):  # noqa: F811
     _llm_returns(monkeypatch, [_research(query="argan oil") | {"language": "ar"}])
     m = await _say(fake, await _conv(fake), "أريد شراء زيت الأركان من نون")
-    assert m["metadata"]["stores"] == ["Noon"] and "لا أستطيع البحث في **Noon**" in m["content"]
+    assert _offer(m)["stores"] == ["Noon"] and "فقط على **Noon**" in m["content"]  # added when it is searched
     m = await _say(fake, await _conv(fake), "أريد شراء زيت الأركان من أمازون")
     assert _offer(m)["stores"] == ["Amazon"] and "فقط على **Amazon**" in m["content"]
 
 
 async def test_yes_searches_all_stores_and_refining_stays_at_the_store(fake):  # noqa: F811
     conv = await _conv(fake)
-    await _say(fake, conv, "argan oil on noon.com")
+    await _say(fake, conv, "argan oil on kilishop.com")
     m = await _say(fake, conv, "under 20 euro")
-    assert m["metadata"]["guidance"] == "store_unavailable" and "Noon" in m["content"]
+    assert m["metadata"]["guidance"] == "store_unavailable" and "kilishop" in m["content"]
     m = await _say(fake, conv, "yes")
     assert _offer(m)["query"] == "argan oil" and _offer(m)["budget_max"] == 20 and "stores" not in _offer(m)
 
 
 async def test_known_and_unknown_store_together(fake):  # noqa: F811
-    m = await _say(fake, await _conv(fake), "argan oil from amazon and walmart")
-    assert _offer(m)["stores"] == ["Amazon"] and "can't search **Walmart**" in m["content"]
+    m = await _say(fake, await _conv(fake), "argan oil from amazon and Kroger")
+    assert _offer(m)["stores"] == ["Amazon"] and "can't search **Kroger**" in m["content"]
 
 
 async def test_nothing_found_at_the_store(fake, monkeypatch):  # noqa: F811
@@ -187,7 +187,7 @@ async def test_schedule_keeps_the_store(fake, monkeypatch):  # noqa: F811
     assert next(r for r in fake.t("messages") if r.get("search_id") == search["id"])["metadata"]["store_ids"] == [
         "amazon_de"]
 
-    m = await _say(fake, await _conv(fake), "every morning check the price of argan oil on walmart")
+    m = await _say(fake, await _conv(fake), "every morning check the price of argan oil on kilishop.com")
     assert m["metadata"]["guidance"] == "store_unavailable"
 
 

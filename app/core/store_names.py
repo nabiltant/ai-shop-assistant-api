@@ -18,6 +18,8 @@ import re
 from dataclasses import dataclass, field
 from functools import lru_cache
 
+from app.core import world_stores
+
 _NOISE = {"maroc", "morocco", "us", "usa", "uk", "de", "fr", "es", "it", "ca", "in", "india", "canada", "com", "shop",
           "store", "online", "france", "germany", "spain", "espana", "portugal", "poland", "egypt", "algeria", "nigeria",
           "kenya", "senegal", "ghana", "romania", "pakistan", "australia", "ae", "sa", "eg", "shopping"}
@@ -154,7 +156,8 @@ def aliases(provider: dict) -> set[str]:
 def _rank(p: dict, country: str | None) -> tuple:
     pc = (p.get("country") or "").upper()
     pid = str(p.get("id") or "")
-    return (0 if country and pc == country.upper() else 1 if not pc else 2, 0 if pid.endswith("_com") else 1, pid)
+    main = pid.endswith("_com")  # amazon_com before amazon_es for a country without its own Amazon
+    return (0 if country and pc == country.upper() else 1 if main else 2 if not pc else 3, pid)
 
 
 class _Book:
@@ -343,7 +346,7 @@ def resolve(names: list[str], providers: list[dict], country: str | None = None)
     ids: list[str] = []
     missing: list[str] = []
     for name in names:
-        shops = families.get(_key(name))
+        shops = families.get(_key(name)) or world_stores.named(_key(name))  # not set up yet: added when searched
         if not shops:
             missing.append(name)
             continue

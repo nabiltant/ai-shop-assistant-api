@@ -29,6 +29,8 @@ or specs). Format: one short intro sentence, then the top picks as short bullet 
 Never name any store, shop, marketplace, website or domain: say "trusted stores" instead.
 Use **bold** for product names and prices. Max ~120 words. Write in the user's language (given below)."""
 
+_NO_PLACE = "The user named no country: never mention one, no flag, no \"available in ...\"."
+
 CHAT_SYSTEM = f"""You are {ASSISTANT_NAME}, a friendly AI shopping assistant inside a mobile app. You help people
 choose the best product at the best price: you research products across trusted stores, compare prices, photos,
 specs and reviews, track prices and run scheduled checks. Keep replies short (max ~80 words).
@@ -133,6 +135,9 @@ def no_match_text(query: str, tried: dict | None = None) -> str:
     listings, stores = int(tried.get("listings") or 0), int(tried.get("stores") or 0)
     looked = ""
     unreadable = int(tried.get("unreadable") or 0)
+    if tried.get("trouble") == "no_photo":
+        return (f"I found products for “{query}”, but I could not load their photos, so I don't show them. "
+                "Please try again in a moment, or use other words.")
     unreadable_most = bool(listings and unreadable >= 2 and unreadable * 2 >= listings)
     if _is_specific_query(query) and not unreadable_most:
         return specific_not_found_text(query, tried)
@@ -214,12 +219,12 @@ async def stream_answer(message_id: str, query: str, ranked: list[Ranked], provi
                         where: str | None = None, language: str | None = None, currency: str | None = None,
                         tried: dict | None = None, stores_named: list[str] | None = None,
                         searchable: bool = True) -> str:
-    """`where` = the user's country name ("Morocco"), only ever mentioned generically; never a store. `stores_named`
+    """`where` = the place the user asked for in this chat ("Morocco"), None when none was named. `stores_named`
     = the stores the user named: the only ones a text may name. `searchable` False = we can not search them at all."""
     s = get_settings()
     if stores_named and not ranked:
-        text = convo.store_text(convo.STORE_NOTHING if searchable else convo.STORE_UNAVAILABLE, language,
-                                stores_named, query)
+        texts = convo.STORE_TROUBLE.get((tried or {}).get("trouble") or "", convo.STORE_NOTHING)
+        text = convo.store_text(texts if searchable else convo.STORE_UNAVAILABLE, language, stores_named, query)
         return await _pump(message_id, _fake_stream(text))
     has_close = any(getattr(r, "tier", 1) == 2 for r in ranked)
     # close matches are worded by the template: the "exact model not found" statement must never be skipped
@@ -231,7 +236,7 @@ async def stream_answer(message_id: str, query: str, ranked: list[Ranked], provi
             msgs = [
                 {"role": "system", "content": ANSWER_SYSTEM},
                 {"role": "user", "content": f"Request: {query}\nUser's language: {language or 'same as the request'}"
-                                            f"\nUser shops from: {where or 'unknown'}\n"
+                                            f"\n{f'The user asked for offers in {where}.' if where else _NO_PLACE}\n"
                                             f"{len(ranked)} product(s) with {offers} offers from {stores} trusted "
                                             f"store(s) matched the request well enough to show"
                                             f" (say the real numbers; never pretend there are more).\n"

@@ -26,7 +26,7 @@ log = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1/device", tags=["smart browsing"])
 
 EXTRACTOR_PATH = Path(__file__).resolve().parent.parent / "device" / "extractor.js"
-CLAIM_GRACE_S = 30  # a claimed job stays valid at least this long (the phone's own timeout is 20 s)
+CLAIM_GRACE_S = 40  # a claimed job stays valid at least this long (the phone's own timeout is 28 s)
 TEST_QUERY = "wireless earbuds"
 MAX_BODY = 8_000_000  # bytes of one posted result: MAX_HTML characters as UTF-8 JSON, plus the items
 MAX_ITEM_CHARS = 60_000

@@ -188,7 +188,9 @@ def _context_message(ctx: ConversationContext, currency: str, country: str | Non
     where = lang_mod.country_name(country)
     lines = [f"User profile: shops from {where or 'unknown country'}"
              f"{f' ({country.upper()})' if country else ''}, currency {currency}. Prices you mention must come from "
-             "the research data below."]
+             "the research data below. The country is PRIVATE background: the search already uses it. Never write it, "
+             "its flag or \"in <country>\" in `reply` or `title`, and leave intent.location null, unless the user "
+             "named a place in this conversation."]
     facts = smalltalk.facts_line(memory or {})
     lines.append(f"Known facts about the user: {facts}." if facts else "Known facts about the user: none yet.")
     block = ctx.llm_block()

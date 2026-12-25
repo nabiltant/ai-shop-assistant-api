@@ -394,7 +394,7 @@ async def test_verify_prices_reads_the_pages_of_marketplace_results(fake, monkey
     monkeypatch.setattr(df, "create_jobs", create_jobs)
     monkeypatch.setattr(df, "JobWaiter", Waiter)
     monkeypatch.setattr(df, "take_result", take)
-    run = SimpleNamespace(device=True, settings=get_settings(), product_ids=[product["id"]], profile={
+    run = SimpleNamespace(device=True, phone_wait_s=1.0, settings=get_settings(), product_ids=[product["id"]], profile={
         "country": "MA", "currency": "MAD", "locale": "fr"}, user_id="u", search_id="s", country="MA",
         providers_by_id={"aliexpress": ALI, "amazon_com": amz}, selection=None, _verify_planned=set(),
         _verify_jobs=0, _price_changed=False, ranked_calls=0, _rule_offers={})

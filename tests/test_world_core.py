@@ -282,8 +282,9 @@ async def test_shopify_products_in_a_search_never_reach_hermes_or_a_page_load(fa
     monkeypatch.setattr(page_images, "fetch_images", fetch)
     msg = await _search(fake, "wireless headphones", monkeypatch)  # every store page fails, the catalog still answers
     offers = [o for o in fake.t("offers") if o["provider_id"] == shopify_catalog.PROVIDER_ID]
-    assert len(offers) == 1 and offers[0]["price"] == 45.99 and fake.t("search_results")
-    assert msg["status"] == "complete" and "Zeta" in msg["content"]
+    assert len(offers) == 1 and offers[0]["price"] == 45.99
+    assert not fake.t("search_results")  # no photo: never shown
+    assert msg["status"] == "complete" and "could not load their photos" in msg["content"]
     assert seen and not [x for x in seen if "shop" in x]
     saved = [p for p in fake.t("providers") if p["id"] == shopify_catalog.PROVIDER_ID]
     assert len(saved) == 1 and saved[0]["is_enabled"] is False  # so no search, onboarding or tracker picks it up

@@ -58,7 +58,8 @@ def add(fake, title, *offers, **product):
     _n[0] += 1
     pid = f"00000000-0000-4000-8000-{_n[0]:012d}"
     now = datetime.now(UTC).isoformat()
-    fake.t("products").append({"id": pid, "title": title, "brand": None, "model": None, "images": [], "rating": None,
+    fake.t("products").append({"id": pid, "title": title, "brand": None, "model": None,
+                               "images": ["https://i.ebayimg.com/images/g/x/s-l500.jpg"], "rating": None,
                                "review_count": None, "description": None, **product})
     for i, (provider, url, price, extra) in enumerate(offers):
         fake.t("offers").append({"id": f"{pid}-{i}", "product_id": pid, "provider_id": provider, "url": url,

@@ -172,7 +172,7 @@ def extract_images(page: str, base_url: str = "", limit: int = LIMIT) -> list[st
             continue
     meta = _meta_images(page)
     # the declared main image first, then the gallery
-    ordered = meta[:1] + raw + meta[1:]
+    ordered = raw + meta if "aliexpress." in base_url else meta[:1] + raw + meta[1:]  # AliExpress shares its logo
     urls = [n for u in ordered if (n := normalize(u, base_url))]
     return clean_images(urls, limit=limit)
 

@@ -23,6 +23,7 @@ import re
 from dataclasses import dataclass, field
 
 from app.core import intent as intent_mod
+from app.core import lang as lang_mod
 from app.core import product_lexicon as lex
 from app.core import relevance
 from app.core.schemas import Intent, Location
@@ -296,6 +297,37 @@ def place_name(loc: dict | Location | None, lang: str = "en") -> str:
     return text
 
 
+_OTHER_NAMES = {  # how a reply in another language writes the user's country
+    "MA": ("Maroc", "Marruecos", "Marokko", "Maghrib", "المغرب"), "DZ": ("Algérie", "Algerie", "الجزائر"),
+    "TN": ("Tunisie", "تونس"), "EG": ("Égypte", "Egypte", "مصر"), "DE": ("Deutschland", "Allemagne"),
+    "ES": ("España", "Espagne"), "IT": ("Italia", "Italie"), "BE": ("Belgique", "België"), "CH": ("Suisse", "Schweiz"),
+    "US": ("the United States", "the USA", "États-Unis", "USA"), "GB": ("the United Kingdom", "Royaume-Uni"),
+    "AE": ("the United Arab Emirates", "Émirats", "الإمارات"), "SA": ("Arabie saoudite", "السعودية"),
+}
+
+
+def named_a_place(message: str, ctx) -> bool:
+    """Did the user name a country or city in this conversation (now or before)?"""
+    said = [message, *(str(h.get("content") or "") for h in ctx.history or [] if h.get("role") == "user")]
+    return any(lex.extract_location(t) for t in said)
+
+
+def without_place(text: str, country: str | None) -> str:
+    """`text` without "in <the user's country>" and its flag: the chat model knows the country and likes to say it."""
+    code = (country or "").strip().upper()
+    names = [n for n in (lang_mod.country_name(code), *_OTHER_NAMES.get(code, ())) if n]
+    if not text or not names:
+        return text
+    flag = "".join(chr(0x1F1E6 + ord(c) - 65) for c in code) if re.fullmatch(r"[A-Z]{2}", code) else ""
+    out = text.replace(flag, "") if flag else text
+    one = "|".join(map(re.escape, sorted(names, key=len, reverse=True)))
+    prep = (r"(?:for you\s+|available\s+|disponibles?\s+|pour vous\s+)?(?:in|to|from|within|across|for|au|aux|en|pour le|pour la|"
+            r"f|fi|in der|nach|para|في)")
+    out = re.sub(rf"\s*\(\s*(?:{prep}\s+)?\**(?:{one})\**\s*\)", "", out)
+    out = re.sub(rf"\s+{prep}\s+(\**)(?:{one})(?!\w)\1", "", out, flags=re.IGNORECASE)
+    return re.sub(r"[ \t]{2,}", " ", out).strip() if out != text else text
+
+
 def in_place(loc: dict | Location | None, lang: str = "en") -> str:
     """" in Morocco" / " au Maroc" / " f Morocco" (leading space), "" without a place."""
     p = place_name(loc, lang)
@@ -385,6 +417,54 @@ STORE_NOTHING = _t(
     ["9lebt ghir f **{stores}** w ma l9it walo 3la “{what}”. Bghiti n9leb f ga3 les stores?"],
     ["بحثت فقط في **{stores}** ولم أجد شيئاً يطابق «{what}». ربما المنتج غير موجود هناك أو لم أستطع قراءة الصفحة. "
      "هل تريد أن أبحث في كل المتاجر؟"])
+# why a named store gave nothing, when we know it (SearchRun.trouble)
+STORE_TROUBLE = {
+    "login": _t(
+        ["**{stores}** asks you to sign in before it shows products, so I can't read it. "
+         "Do you want me to search all stores for “{what}”?"],
+        ["**{stores}** demande de se connecter avant de montrer ses produits, je ne peux donc pas le lire. "
+         "Voulez-vous que je cherche « {what} » dans toutes les boutiques ?"],
+        ["**{stores}** kaytleb login 9bel ma ybeyyen les produits, dakchi 3lach ma 9dertch n9rah. "
+         "Bghiti n9leb 3la “{what}” f ga3 les stores?"],
+        ["يطلب **{stores}** تسجيل الدخول قبل عرض المنتجات، لذلك لا أستطيع قراءته. "
+         "هل تريد أن أبحث عن «{what}» في كل المتاجر؟"]),
+    "blocked": _t(
+        ["**{stores}** blocked the page with a robot check, so I can't read its products now. "
+         "Do you want me to search all stores for “{what}”?"],
+        ["**{stores}** a bloqué la page avec un contrôle anti-robot, je ne peux pas lire ses produits maintenant. "
+         "Voulez-vous que je cherche « {what} » dans toutes les boutiques ?"],
+        ["**{stores}** blokka la page b contrôle dyal robot, ma 9dertch n9ra les produits daba. "
+         "Bghiti n9leb 3la “{what}” f ga3 les stores?"],
+        ["حظر **{stores}** الصفحة بفحص الروبوت، لذلك لا أستطيع قراءة منتجاته الآن. "
+         "هل تريد أن أبحث عن «{what}» في كل المتاجر؟"]),
+    "slow": _t(
+        ["**{stores}** took too long to load on your phone. Please try again in a moment, or I can search all stores "
+         "for “{what}”. Do you want that?"],
+        ["**{stores}** a mis trop de temps à charger sur votre téléphone. Réessayez dans un instant, ou je cherche "
+         "« {what} » dans toutes les boutiques. Voulez-vous ?"],
+        ["**{stores}** t3ettel bezzaf f tilifoun dyalk. 3awd jereb mn b3d, wla n9leb 3la “{what}” f ga3 les stores?"],
+        ["استغرق تحميل **{stores}** وقتاً طويلاً على هاتفك. حاول بعد قليل، أو أبحث عن «{what}» في كل المتاجر؟"]),
+    "no_photo": _t(
+        ["I found products on **{stores}** for “{what}”, but I could not load their photos, so I don't show them. "
+         "Do you want me to search all stores?"],
+        ["J'ai trouvé des produits sur **{stores}** pour « {what} », mais sans photo lisible, je ne les montre donc pas. "
+         "Voulez-vous que je cherche dans toutes les boutiques ?"],
+        ["L9it produits f **{stores}** 3la “{what}”, walakin bla tsawer, dakchi 3lach ma werritchomch. "
+         "Bghiti n9leb f ga3 les stores?"],
+        ["وجدت منتجات في **{stores}** لـ«{what}» لكن لم أستطع تحميل صورها، لذلك لا أعرضها. "
+         "هل تريد أن أبحث في كل المتاجر؟"]),
+}
+for _why, _de, _es in (
+    ("login", "**{stores}** verlangt eine Anmeldung, bevor Produkte erscheinen. Soll ich „{what}“ in allen Shops suchen?",
+     "**{stores}** pide iniciar sesión antes de mostrar productos. ¿Busco «{what}» en todas las tiendas?"),
+    ("blocked", "**{stores}** hat die Seite mit einer Roboter-Prüfung gesperrt. Soll ich „{what}“ in allen Shops suchen?",
+     "**{stores}** bloqueó la página con un control de robots. ¿Busco «{what}» en todas las tiendas?"),
+    ("slow", "**{stores}** hat zu lange geladen. Soll ich „{what}“ in allen Shops suchen?",
+     "**{stores}** tardó demasiado en cargar. ¿Busco «{what}» en todas las tiendas?"),
+    ("no_photo", "Bei **{stores}** gibt es Treffer zu „{what}“, aber ohne Foto zeige ich sie nicht. In allen Shops suchen?",
+     "Encontré productos en **{stores}** para «{what}», pero sin foto no los muestro. ¿Busco en todas las tiendas?"),
+):
+    STORE_TROUBLE[_why]["de"], STORE_TROUBLE[_why]["es"] = [_de], [_es]
 STORE_NEED_PRODUCT = _t(["Sure, I'll look only on **{stores}**. Which product do you want?"],
                         ["D'accord, je chercherai uniquement sur **{stores}**. Quel produit voulez-vous ?"],
                         ["Wakha, ghadi n9leb ghir f **{stores}**. Ina produit bghiti?"],

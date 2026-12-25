@@ -73,7 +73,7 @@ from app.core.regions import (
     store_currency,
     store_home,
 )
-from app.core.schemas import clean_images, parse_count, parse_currency, parse_price, parse_rating
+from app.core.schemas import clean_images, clean_title, parse_count, parse_currency, parse_price, parse_rating
 from app.db import repo
 from app.db.postgrest import db, in_
 
@@ -158,11 +158,12 @@ SEARCH_EXTRACTOR = {"amazon": "amazon_search", "aliexpress": "aliexpress_search"
 # and the generic extractor itself recognises Magento / PrestaShop / WooCommerce / Shopify / Jumia markup anyway.
 STORE_EXTRACTORS = {"jumia": "jumia_search", "avito": "avito_search", "decathlon": "decathlon_search",
                     "sephora": "sephora_search", "zara": "zara_search", "magento": "magento_search",
-                    "prestashop": "prestashop_search", "shopify": "shopify_search",
+                    "noon": "noon_search", "prestashop": "prestashop_search", "shopify": "shopify_search",
                     "woocommerce": "woocommerce_search"}
 STORE_HOSTS: tuple[tuple[str, re.Pattern], ...] = (
     ("jumia", re.compile(r"(^|\.)jumia\.[a-z.]+$")),
     ("avito", re.compile(r"(^|\.)avito\.ma$")),
+    ("noon", re.compile(r"(^|\.)noon\.com$")),
     ("decathlon", re.compile(r"(^|\.)decathlon\.[a-z.]+$")),
     ("sephora", re.compile(r"(^|\.)sephora\.[a-z.]+$")),
     ("zara", re.compile(r"(^|\.)zara\.com$")),
@@ -478,6 +479,7 @@ def _build_job(provider: dict, profile: dict, kind: str = "search", *, query: st
         return None
     country = user_country(profile)
     lang = user_language(profile)
+    asked = bool(provider.get("on_demand"))  # the user named this store: its home site is loaded from any country
     kind = "test" if kind == "test" else "search"
     ext = SEARCH_EXTRACTOR[fam]
     q = localize(q, site_language(provider, fam, country, lang))  # "running shoes" finds nothing on a French shop
@@ -507,29 +509,29 @@ def _build_job(provider: dict, profile: dict, kind: str = "search", *, query: st
         return _job(provider, kind, f"https://www.google.com/search?tbm=shop&q={quote_plus(q)}&hl={lang}"
                     f"&gl={c.lower()}&cr=country{c}", "google.com", ext, country, exp_cur, lang)
     if fam == "walmart":
-        if country != "US":
+        if country != "US" and not asked:
             return None
         return _job(provider, kind, f"https://www.walmart.com/search?q={quote_plus(q)}", "walmart.com", ext,
                     country, "USD", "en")
     if fam == "bestbuy":
-        if country != "US":
+        if country != "US" and not asked:
             return None
         return _job(provider, kind, f"https://www.bestbuy.com/site/searchpage.jsp?st={quote_plus(q)}&intl=nosplash",
                     "bestbuy.com", ext, country, "USD", "en", [_cookie("intl_splash", "false", ".bestbuy.com")])
     if fam == "mediamarkt":
-        if country not in ("DE", "AT"):
+        if country not in ("DE", "AT") and not asked:
             return None
         host = "mediamarkt.at" if country == "AT" else "mediamarkt.de"
         return _job(provider, kind, f"https://www.{host}/de/search.html?query={quote_plus(q)}", host, ext, country,
                     "EUR", "de")
     if fam == "otto":
-        if country != "DE":
+        if country != "DE" and not asked:
             return None
         return _job(provider, kind, f"https://www.otto.de/suche/{quote(q)}/", "otto.de", ext, country, "EUR", "de")
     if fam == "nike":
-        if country not in NIKE_PATH:
+        if country not in NIKE_PATH and not asked:
             return None
-        path, nlang, ncur = NIKE_PATH[country]
+        path, nlang, ncur = NIKE_PATH.get(country) or NIKE_PATH["US"]
         prefix = f"/{path}" if path else ""
         return _job(provider, kind, f"https://www.nike.com{prefix}/w?q={quote_plus(q)}&vst={quote_plus(q)}",
                     "nike.com", ext, country, ncur, nlang)
@@ -940,7 +942,8 @@ SEARCH_TITLE = re.compile(
     r"nous avons trouv[ée] \d+|recherche\s*:|\u0646\u062a\u0627\u0626\u062c \u0627\u0644\u0628\u062d\u062b|"
     r"\u0627\u0644\u0628\u062d\u062b \u0639\u0646", re.IGNORECASE)
 _SEARCH_SEGMENT = re.compile(r"(?:^|/)(?:catalogsearch/result|search|recherche|suche|buscar|cerca|zoeken|szukaj|"
-                             r"arama|ara|sok|resultats|wholesale-[^/]*|results?)(?:/|$|\.html?$)", re.IGNORECASE)
+                             r"arama|ara|sok|resultats|wholesale-[^/]*|search[-_]results?|pdsearch|"
+                             r"results?)(?:/|$|\.html?$)", re.IGNORECASE)
 _SEARCH_ROUTE = re.compile(r"route=product/search|controller=search|[?&]s=[^&]+&post_type=product", re.IGNORECASE)
 
 
@@ -1014,6 +1017,11 @@ def finish_currency(it: dict, *, page_currency: str | None = None, page_source: 
     return it
 
 
+def _site_names(host: str) -> set[str]:
+    bare = _bare(host)
+    return {bare.split(".")[0], bare.replace(".", "")}
+
+
 def clean_item(raw: Any, *, base: str, allowed_host: str, page_currency: str | None,
                page_currency_source: str | None = None, finalize: bool = True,
                requested_currency: str | None = None, search_url: str | None = None) -> dict | None:
@@ -1023,9 +1031,11 @@ def clean_item(raw: Any, *, base: str, allowed_host: str, page_currency: str | N
     items that ARE that page (or any search page / a title like "Résultats de recherche pour ...") are dropped."""
     if not isinstance(raw, dict):
         return None
-    title = _str(raw.get("title"), 300)
+    title = _str(clean_title(raw.get("title")), 300)
     if not title or len(title) < 2:
         return None
+    if search_url and re.sub(r"\W", "", title.lower()) in _site_names(allowed_host):
+        return None  # "Temu": the page's own share card, not a product
     url = _abs(raw.get("url"), base)
     if not url or not host_matches(_host(url), allowed_host):
         return None

@@ -297,7 +297,7 @@ async def test_fill_images_falls_back_to_agent_only_when_needed(fake, monkeypatc
     assert len(with_photos) == 6
 
 
-async def test_progress_mentions_country_generically(fake, monkeypatch):  # noqa: F811
+async def test_progress_and_answer_never_mention_the_profile_country(fake, monkeypatch):  # noqa: F811
     from tests.test_pipeline import _search
 
     fake.t("profiles")[0]["country"] = "MA"
@@ -307,8 +307,8 @@ async def test_progress_mentions_country_generically(fake, monkeypatch):  # noqa
     provs = fake.t("searches")[0]["providers"]
     assert {"aliexpress", "amazon_de"} <= set(provs)  # both world shops
     progress = [v["content"] for t, v in fake.updates if t == "messages" and "Scanning" in str(v.get("content"))]
-    assert progress and "in Morocco" in progress[0]
-    assert "in Morocco" in msg["content"] and "aliexpress" not in msg["content"].lower()
+    assert progress and "Morocco" not in progress[0]
+    assert "Morocco" not in msg["content"] and "aliexpress" not in msg["content"].lower()
 
 
 # ------------------------------------------------------------------ regions

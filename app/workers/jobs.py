@@ -33,7 +33,7 @@ from app.core.executors.base import TaskSpec
 from app.core.orchestrator import execute, run_search
 from app.core.provenance import SERVER
 from app.core.schedule_time import next_for_row
-from app.core.schemas import FollowUp, Intent, Location
+from app.core.schemas import FollowUp, Intent, Location, clean_images
 from app.db import repo
 from app.db.postgrest import db, eq, gte, in_, is_, lt
 from app.workers import queue as queue_mod
@@ -613,8 +613,13 @@ async def _already_researched(conversation_id: str, intent) -> dict | None:
             continue
         if intent.brands and old.get("brands") and norm(old.get("brands")) != norm(intent.brands):
             continue
-        if await db.select("search_results", columns="id", filters={"search_id": eq(row["id"])}, limit=1):
-            return row
+        found = await db.select("search_results", columns="id,product_id",
+                                filters={"search_id": eq(row["id"])}, limit=10)
+        if found:
+            products = await db.select("products", columns="id,images",
+                                       filters={"id": in_([r["product_id"] for r in found])})
+            if len([p for p in products if clean_images(p.get("images"))]) == len({r["product_id"] for r in found}):
+                return row  # the app shows all of these cards: one without a photo means a new search
     return None
 
 
@@ -657,7 +662,7 @@ async def _write_guidance(an: lex.Analysis, ctx: context_mod.ConversationContext
                           assistant_message_id: str) -> None:
     """Clarification for a non-product ("girls") / unclear word, or category suggestions for a discovery request."""
     if an.action == "discover":
-        text, quick = lex.discovery_replies(language, lang_mod.country_name(profile.get("country")), ctx.history)
+        text, quick = lex.discovery_replies(language, None, ctx.history)
         reason = "discovery"
     else:
         text, quick = lex.clarify_reply(an.extraction, language, ctx.history)
@@ -705,6 +710,12 @@ async def _write_agent_turn(turn: agent.AgentTurn, ctx: context_mod.Conversation
     reply = writer.scrub_stores(turn.reply)
     intent = turn.intent
     stores = stores or _StoreWish()
+    if not convo.named_a_place(message, ctx):  # the profile country drives the search, it is never said by itself
+        reply = convo.without_place(reply, profile.get("country"))
+        if turn.title:
+            turn.title = convo.without_place(turn.title, profile.get("country"))
+        if intent:
+            intent.location = None
     if turn.kind == "schedule" and intent and intent.schedule:
         await _write_schedule(intent.schedule, profile, assistant_message_id, content=reply, stores=stores.asked)
         return

@@ -73,18 +73,60 @@
     });
     return best;
   }
-  function imgSrc(img) {
-    if (!img) return null;
-    var u = largestFromSrcset(attr(img, ['srcset', 'data-srcset'])) ||
-      attr(img, ['data-old-hires', 'data-src', 'data-lazy-src', 'data-original', 'data-defer-load', 'src']);
-    u = abs(u);
-    if (u && PLACEHOLDER_IMG.test(u)) {  // Zara: a transparent png until the card scrolls into view
-      u = abs(attr(img, ['data-src', 'data-lazy-src', 'src']));
-      if (u && PLACEHOLDER_IMG.test(u)) return null;
-    }
-    return u && !/^data:/.test(u) ? u : null;
+  // largest URL of Amazon's data-a-dynamic-image='{"https://...":[w,h], ...}'
+  function dynamicImage(img) {
+    var d = safeJSON((img.getAttribute && img.getAttribute('data-a-dynamic-image')) || '');
+    if (!d || typeof d !== 'object') return null;
+    return Object.keys(d).sort(function (x, y) { return ((d[y] || [])[0] || 0) - ((d[x] || [])[0] || 0); })[0] || null;
   }
-  var PLACEHOLDER_IMG = /transparent-background|\/(?:blank|placeholder|spacer)\.(?:gif|png|svg)/i;
+  // the first REAL photo URL of an <img>: a lazy image has a data: / blank src until it scrolls into view
+  function imgSrc(img) {
+    if (!img || !img.getAttribute) return null;
+    var c = [largestFromSrcset(attr(img, ['srcset'])), largestFromSrcset(attr(img, ['data-srcset'])), dynamicImage(img)];
+    ['data-old-hires', 'data-src', 'data-lazy-src', 'data-lazy', 'data-original', 'data-defer-load', 'data-image', 'src']
+      .forEach(function (n) { c.push(img.getAttribute(n)); });
+    for (var i = 0; i < c.length; i++) { var u = abs(c[i]); if (u && !junkImage(u)) return u; }
+    return null;
+  }
+  // Pictures that are never a product photo: store logos, sprites, blank / tracking pixels, payment badges, icons.
+  // Mirrored by schemas.junk_image on the server, which filters again (also what is already stored).
+  var PLACEHOLDER_IMG = /transparent[-_]?(?:background|pixel)|gr[ea]y[-_]pixel|\/(?:(?:tracking[-_])?pixel|(?:blank|placeholder|spacer|loading|loader|lazy|no[-_]?(?:image|photo|picture)|default|dummy|1x1)(?:[-_](?:image|img|photo|product|\d+(?:x\d+)?))?)\.(?:gif|png|svg|jpe?g|webp)|\/(?:sprites?|logos?|favicons?|flags|icons?)\/|sprite[\w-]*\.(?:png|svg|webp)|\.svg(?:$|[?#])|\/tfs\/|fls-[a-z]+\.amazon|doubleclick|google-analytics|facebook\.com\/tr/i;
+  var STORE_LOGOS = /\/images\/G\/|HTB18eCBQXXXXXXfXXXX760XFXXXa|Sbd1efe80605e4673a2ecb3cf4320df13C|S9e9c6a1256f14dfbab49944e1866d4516/;
+  function junkImage(u) {
+    if (!u) return true;
+    if (PLACEHOLDER_IMG.test(u) || STORE_LOGOS.test(u)) return true;
+    var path = u.split(/[?#]/)[0], file = path.slice(path.lastIndexOf('/') + 1).toLowerCase();
+    var words = file.replace(/\.[a-z]+$/, '').split(/[-_.]+/).filter(Boolean);
+    if (words.length <= 3 && (words[0] === 'logo' || words[words.length - 1] === 'logo')) return true;  // "store-logo.png", not "nike-big-logo-tee-black.jpg"
+    var size = path.match(/\/(\d{1,4})x(\d{1,4})\.(?:png|jpe?g|webp|gif)$/i);  // AliExpress icons: /kf/<id>/48x48.png
+    return !!size && badSize(+size[1], +size[2]);
+  }
+  function badSize(w, h) { return w > 0 && h > 0 && (w < 70 || h < 70 || w / h > 3.2 || h / w > 3.2); }
+  // what only the page knows: a logo / icon by its class, a thin banner by its real size
+  function junkNode(img) {
+    if (/(?:^|[\s_-])(?:logo|icon|badge|flag|sprite|avatar)/i.test(attr(img, ['class']) || '') || /\blogo\b/i.test(attr(img, ['alt']) || '')) return true;
+    for (var p = img.parentElement, d = 0; p && d < 3; p = p.parentElement, d++) {
+      if (/(?:^|[\s_-])logo/i.test(attr(p, ['class', 'id']) || '')) return true;
+    }
+    return badSize(img.naturalWidth || 0, img.naturalHeight || 0);
+  }
+  // the photo of one card: every <img>, then <source>, lazy attributes and CSS backgrounds
+  function cardPhoto(card, sels) {
+    if (!card) return null;
+    var imgs = [];
+    (sels || []).concat(['img']).forEach(function (sl) { qa(sl, card).forEach(function (n) { if (imgs.indexOf(n) < 0) imgs.push(n); }); });
+    for (var i = 0; i < imgs.length && i < 40; i++) {
+      var u = imgSrc(imgs[i]);
+      if (u && !junkNode(imgs[i])) return u;
+    }
+    var other = qa('source[srcset], source[data-srcset], [data-src], [data-bg], [data-background-image], [data-image], [style*="background"]', card);
+    for (var j = 0; j < other.length && j < 40; j++) {
+      var bg = /url\(\s*["']?([^"')]+)/i.exec(attr(other[j], ['style']) || '');
+      var v = imgSrc(other[j]) || abs(attr(other[j], ['data-bg', 'data-background-image'])) || (bg && abs(bg[1]));
+      if (v && !junkImage(v) && !junkNode(other[j])) return v;
+    }
+    return null;
+  }
   function aliFull(u) { return u ? u.replace(/(\.(?:jpe?g|png|webp))_[^/?#]*$/i, '$1') : u; }
   function uniq(arr) {
     var seen = {}, out = [];
@@ -202,8 +244,8 @@
   }
 
   // ------------------------------------------------------------------ page state
-  var BLOCK_URL = /\/sorry\/|captcha|_____tmd_____|\/punish|validatecaptcha|\/blocked\?|px-captcha|\/challenge|\/cdn-cgi\/challenge/i;
-  var BLOCK_TEXT = /robot check|verify you are human|unusual traffic|are you a robot|not a robot|enter the characters you see|saisissez les caract|geben sie die zeichen|introduce los caracteres|slide to verify|please slide|press (?:&|and) hold|pardon our interruption|request unsuccessful|attention required|just a moment\.\.\.|access denied|zugriff verweigert|accès refusé|bot detection|vérifiez que vous êtes humain/i;
+  var BLOCK_URL = /\/sorry\/|captcha|_____tmd_____|\/punish|validatecaptcha|\/blocked(?:[?\/#]|$)|px-captcha|\/challenge|\/cdn-cgi\/challenge/i;
+  var BLOCK_TEXT = /robot check|robot or human|verify you are human|unusual traffic|are you a robot|not a robot|enter the characters you see|saisissez les caract|geben sie die zeichen|introduce los caracteres|slide to verify|please slide|press (?:&|and) hold|pardon our interruption|request unsuccessful|attention required|just a moment\.\.\.|access denied|zugriff verweigert|accès refusé|bot detection|vérifiez que vous êtes humain/i;
 
   function isBlocked() {
     try {
@@ -213,10 +255,16 @@
         return true;
       }
       var title = clean(document.title);
-      if (/robot check|captcha|access denied|just a moment|attention required/i.test(title)) return true;
+      if (/robot check|robot or human|captcha|access denied|just a moment|attention required/i.test(title)) return true;
       var body = document.body ? clean((document.body.innerText || '').slice(0, 4000)) : '';
       return body.length < 3000 && BLOCK_TEXT.test(body);
     } catch (e) { return false; }
+  }
+
+  // The store sends visitors to its sign-in page (Temu): reported, never filled in or gone around.
+  var LOGIN_URL = /\/(?:[a-z-]{2,5}\/)?(?:user\/|account\/|customer\/account\/|auth\/)?(?:log-?in|sign-?in|connexion)(?:\.html?|\.php)?\/?$/i;
+  function loginWall() {
+    try { return LOGIN_URL.test(location.pathname); } catch (e) { return false; }
   }
 
   function pageLanguage() {
@@ -338,6 +386,7 @@
     var op = o.originalText != null ? parsePrice(o.originalText) : { value: o.original_price, currency: null };
     var images = uniq((o.images || []).concat(o.image ? [o.image] : []).map(abs).filter(Boolean));
     if (o.image) { var main = abs(o.image); images = uniq([main].concat(images)); }
+    images = images.filter(function (u) { return !junkImage(u); });
     var rating = o.rating;
     if (typeof rating === 'string') { var rm = rating.match(/\d+(?:[.,]\d+)?/); rating = rm ? parseFloat(rm[0].replace(',', '.')) : null; }
     if (rating != null && !(rating >= 0 && rating <= 5)) rating = null;
@@ -356,7 +405,7 @@
       curSrc = 'symbol';
     }
     return {
-      title: clean(o.title).slice(0, 300), url: abs(o.url), price: price,
+      title: stripAd(o.title).slice(0, 300), url: abs(o.url), price: price,
       currency: cur, currency_source: curSrc, original_price: orig,
       image: images[0] || null, images: images.slice(0, 12), rating: rating == null ? null : rating,
       review_count: typeof rc === 'number' && isFinite(rc) ? rc : null,
@@ -523,7 +572,7 @@
     return cards.map(function (c) {
       var title = chooseTitle(titleCandidates(c.el, [{ sel: 'h2' }, { sel: 'h3' }, { sel: 'h4' }, { sel: '[role="heading"]' }]).concat([c.a.getAttribute('title'), c.a.getAttribute('aria-label'), c.img.getAttribute('alt')]),
         firstText(c.el, ['h2', 'h3', 'h4', '[role="heading"]'])) || firstText(c.el, ['[class*="title" i]', '[class*="name" i]']) || clean(txt(c.a));
-      return item({ title: title, url: c.a.getAttribute('href'), priceText: txt(c.priceEl), image: imgSrc(c.img) });
+      return item({ title: title, url: c.a.getAttribute('href'), priceText: txt(c.priceEl), image: cardPhoto(c.el) });
     });
   }
 
@@ -541,10 +590,29 @@
     '\\b(?:bought in past month|achet\\u00e9s? le mois|ajouter au panier|add to cart|in den einkaufswagen|more buying choices|options d.achat)\\b',
     '^\\s*(?:prime|bestseller|best seller|meilleure vente|choix amazon|amazon.s choice|limited time deal|offre|deal)\\s*$'
   ].join('|'), 'i');
-  function cleanTitleCandidate(s) {
+  // the label is its own element, so textContent glues it to the title: "SponsoredFishing Lures" (case matters here:
+  // "Sponsored" + a capital, a digit or a quote is never one word)
+  var AD_GLUED = /^(?:Sponsored|SPONSORED|Sponsoris[\u00e9e]e?|Gesponsert|Patrocinado|Sponsorizzato|Gesponsord|Sponsorowane)(?=[A-Z0-9\u00c0-\u00de"'\u201c(\[\u0600-\u06ff])/;
+  var AD_NOTE = /^you.re seeing this ad based on .{0,90}?(?:leave ad feedback|let us know)\.?\s*/i;
+  var ENTITIES = { quot: '"', amp: '&', apos: "'", lt: '<', gt: '>', nbsp: ' ', rsquo: '\u2019', lsquo: '\u2018', rdquo: '\u201d', ldquo: '\u201c', ndash: '\u2013', mdash: '\u2014', eacute: '\u00e9', egrave: '\u00e8', agrave: '\u00e0', hellip: '\u2026', trade: '\u2122', reg: '\u00ae', deg: '\u00b0' };
+  function decodeEntities(s) {
+    return String(s).replace(/&(#x[0-9a-f]{1,6}|#\d{1,7}|[a-z]{2,8});/gi, function (m, e) {
+      if (e.charAt(0) !== '#') return Object.prototype.hasOwnProperty.call(ENTITIES, e.toLowerCase()) ? ENTITIES[e.toLowerCase()] : m;
+      var n = /^#x/i.test(e) ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      return n >= 32 && n <= 0x10ffff ? String.fromCodePoint(n) : ' ';
+    });
+  }
+  function stripAd(s) {
     var t = clean(s);
+    if (t.indexOf('&') >= 0) t = clean(decodeEntities(decodeEntities(t)));  // some stores escape twice: "&amp;quot;"
+    for (var i = 0; i < 3; i++) {
+      t = t.replace(AD_GLUED, '').trim().replace(AD_PREFIX, '').replace(AD_WORD, '').replace(AD_NOTE, '').trim();
+    }
+    return t;
+  }
+  function cleanTitleCandidate(s) {
+    var t = stripAd(s);
     if (!t) return '';
-    t = t.replace(AD_PREFIX, '').replace(AD_WORD, '');
     t = t.replace(/\s+-\s+image \d{1,2}$/i, '');  // Jumia: alt of the 2nd, 3rd ... photo of the card
     t = t.replace(/\s*(?:sponsored|sponsoris[e\u00e9]e?|gesponsert)\s*$/i, '').trim();
     if (t.length < 2 || !/[a-z\u00c0-\u024f\u0600-\u06ff]{2}/i.test(t)) return '';
@@ -567,20 +635,29 @@
     if (head && !(wordCount(head) <= 2) && head.length >= best.length) return head;
     return best;
   }
-  // specs: [{sel, attrs:[...], text:bool}] -> every candidate string found in `el`
+  // the parts of a title in their own elements ("HP" + "17.3 inch Laptop") with a space between them
+  function spacedText(el) {
+    var parts = [];
+    (function walk(n) {
+      if (!n.children || !n.children.length) { parts.push(n.textContent || ''); return; }
+      Array.prototype.forEach.call(n.childNodes, walk);
+    })(el);
+    return clean(parts.join(' ')).replace(/\s+([,;:!?)])/g, '$1');
+  }
+  // specs: [{sel, attrs:[...], text:bool, spaced:bool}] -> every candidate string found in `el`
   function titleCandidates(el, specs) {
     var out = [];
     specs.forEach(function (sp) {
       qa(sp.sel, el).slice(0, 4).forEach(function (n) {
         (sp.attrs || []).forEach(function (a) { var v = n.getAttribute && n.getAttribute(a); if (v) out.push(v); });
-        if (sp.text !== false) { var t = txt(n); if (t) out.push(t); }
+        if (sp.text !== false) { var t = sp.spaced ? spacedText(n) : txt(n); if (t) out.push(t); }
       });
     });
     return out;
   }
   var AMAZON_TITLE_SPECS = [
     { sel: 'h2', attrs: ['aria-label'] }, { sel: 'h2 span' }, { sel: 'h2 a span' },
-    { sel: '[data-cy="title-recipe"]' },
+    { sel: 'h2', spaced: true }, { sel: '[data-cy="title-recipe"]', spaced: true },
     { sel: 'a.a-link-normal.s-no-outline', attrs: ['aria-label', 'title'], text: false },
     { sel: 'h2 a', attrs: ['aria-label', 'title'], text: false },
     { sel: 'img.s-image', attrs: ['alt'], text: false },
@@ -589,7 +666,8 @@
   function amazonCardTitle(card) {
     var h2 = q('h2', card);
     var primary = h2 ? (txt(q('span', h2)) || txt(h2)) : '';
-    return chooseTitle(titleCandidates(card, AMAZON_TITLE_SPECS), primary);
+    var cands = titleCandidates(card, AMAZON_TITLE_SPECS);
+    return chooseTitle(cands, primary);
   }
 
   // ------------------------------------------------------------------ Amazon
@@ -599,46 +677,115 @@
     if (asin && /^[A-Z0-9]{10}$/.test(asin)) return location.origin + '/dp/' + asin;
     return href;
   }
+  var AMAZON_CARDS = 'div.s-result-item[data-asin]:not([data-asin=""])[data-component-type="s-search-result"], div[data-asin]:not([data-asin=""]).s-result-item, [data-component-type="s-search-result"][data-asin]:not([data-asin=""])';
+  var AMAZON_PHOTO = /https:\/\/[^"'\s\\()<>]+?\/images\/I\/[^"'\s\\()<>]+?\.(?:jpe?g|png|webp)/i;
+  function amazonPhoto(card, asin) {
+    var u = cardPhoto(card, ['img.s-image', 'img[src*="/images/I/"]']);
+    if (u && /\/images\/I\//.test(u)) return u;
+    var m = AMAZON_PHOTO.exec(card.innerHTML || '');  // still only in a lazy attribute / a <noscript>
+    if (m && !junkImage(m[0])) return m[0];
+    if (u || !/^[A-Z0-9]{10}$/.test(asin || '')) return u;
+    // the photo is not inside the card box: the picture link of the same product, else the box around the card
+    var links = qa('a[href*="/' + asin + '"]');
+    for (var i = 0; i < links.length; i++) { u = cardPhoto(links[i]); if (u) return u; }
+    for (var p = card.parentElement, d = 0; p && d < 3; p = p.parentElement, d++) {
+      if (qa('[data-asin]', p).some(function (x) { var o = x.getAttribute('data-asin'); return o && o !== asin; })) break;
+      u = cardPhoto(p);
+      if (u) return u;
+    }
+    return null;
+  }
+  function amazonPrice(card) {
+    var el = first(card, ['.a-price:not([data-a-strike]) .a-offscreen', '.a-price .a-offscreen', '[data-cy="price-recipe"] .a-offscreen']);
+    if (el && /\d/.test(txt(el))) return txt(el);
+    var whole = txt(q('.a-price-whole', card)).replace(/[.,\s]+$/, '');
+    if (whole) return txt(q('.a-price-symbol', card)) + ' ' + whole + '.' + (txt(q('.a-price-fraction', card)) || '00');
+    // no buy box: "More Buying Choices $12.99 (3 new offers)"
+    var area = qa('[data-cy="price-recipe"], [data-cy="secondary-offer-recipe"], .a-color-price, .a-color-base', card).map(txt)
+      .filter(function (t) { return t.length < 80 && PRICE_RX.test(t); })[0];
+    return area ? PRICE_RX.exec(area)[0] + (area.slice(PRICE_RX.exec(area).index + PRICE_RX.exec(area)[0].length).match(/^[\d.,]*/) || [''])[0] : null;
+  }
+  function amazonCard(c) {
+    var asin = c.getAttribute('data-asin');
+    var origEl = first(c, ['.a-price[data-a-strike] .a-offscreen', '.a-text-price .a-offscreen']);
+    var ratingText = firstText(c, ['.a-icon-star-small .a-icon-alt', '.a-icon-star-mini .a-icon-alt', 'i[class*="a-star"] .a-icon-alt', '.a-icon-alt']);
+    var rcEl = first(c, ['a[href*="customerReviews"] span', '[data-csa-c-func-deps="aui-da-a-popover"] + span', 'span.s-underline-text', '[aria-label*="rating" i]']);
+    var sig = cardShipping(c, ['[data-cy="delivery-recipe"]', '.udm-primary-delivery-message', '[class*="delivery" i]']);
+    return item(withShipping({
+      title: amazonCardTitle(c), url: amazonCardUrl(c, asin), priceText: amazonPrice(c),
+      originalText: origEl ? txt(origEl) : null, image: amazonPhoto(c, asin), rating: ratingText || null,
+      review_count: rcEl ? (rcEl.getAttribute('aria-label') || txt(rcEl)) : null
+    }, sig));
+  }
+  // the second reading of a card fills what the first one missed (photo, price, full title)
+  function fillItem(a, b) {
+    if (!a) return b;
+    if (!a.image && b.image) { a.image = b.image; a.images = b.images; }
+    if (a.price == null && b.price != null) {
+      ['price', 'currency', 'currency_source', 'original_price'].forEach(function (k) { a[k] = b[k]; });
+    }
+    if ((b.title || '').length > (a.title || '').length) a.title = b.title;
+    ['rating', 'review_count', 'ships_to_user', 'shipping_text'].forEach(function (k) { if (a[k] == null) a[k] = b[k]; });
+    return a;
+  }
+  function pageLoaded() { return !document.readyState || document.readyState === 'complete'; }
+  // Amazon streams the result list and fills the cards while they scroll into view: reading at the first card gave 1-4
+  // products without a photo. So: read, scroll, read again, until nothing new comes (at most ~9 s).
   async function amazonSearch() {
-    var sel = 'div.s-result-item[data-asin]:not([data-asin=""])[data-component-type="s-search-result"], div[data-asin]:not([data-asin=""]).s-result-item';
-    await waitFor(function () { return qa(sel).length > 0; });
-    var cards = qa(sel).filter(function (c) { return !isMediaCard(c); });
-    return cards.map(function (c) {
-      var asin = c.getAttribute('data-asin');
-      var title = amazonCardTitle(c);
-      var priceEl = first(c, ['.a-price:not([data-a-strike]) .a-offscreen', '.a-price .a-offscreen', '[data-cy="price-recipe"] .a-offscreen']);
-      var origEl = first(c, ['.a-price[data-a-strike] .a-offscreen', '.a-text-price .a-offscreen']);
-      var ratingText = firstText(c, ['.a-icon-star-small .a-icon-alt', '.a-icon-star-mini .a-icon-alt', 'i[class*="a-star"] .a-icon-alt', '.a-icon-alt']);
-      var rcEl = first(c, ['a[href*="customerReviews"] span', '[data-csa-c-func-deps="aui-da-a-popover"] + span', 'span.s-underline-text', '[aria-label*="rating" i]']);
-      var sig = cardShipping(c, ['[data-cy="delivery-recipe"]', '.udm-primary-delivery-message', '[class*="delivery" i]']);
-      return item(withShipping({
-        title: title, url: amazonCardUrl(c, asin), priceText: priceEl ? txt(priceEl) : null,
-        originalText: origEl ? txt(origEl) : null, image: imgSrc(q('img.s-image', c)), rating: ratingText || null,
-        review_count: rcEl ? (rcEl.getAttribute('aria-label') || txt(rcEl)) : null
-      }, sig));
-    });
+    function cards() {
+      var c = qa(AMAZON_CARDS);
+      return c.length ? c : qa('[data-asin]:not([data-asin=""])').filter(function (x) { return q('a[href*="/dp/"]', x) && q('img', x); });
+    }
+    await waitFor(function () { return cards().length > 0; });
+    var byAsin = {}, order = [];
+    function read() {
+      cards().forEach(function (c) {
+        if (isMediaCard(c)) return;
+        var asin = c.getAttribute('data-asin');
+        if (!byAsin[asin]) order.push(asin);
+        byAsin[asin] = fillItem(byAsin[asin], amazonCard(c));
+      });
+      var full = order.filter(function (k) { return byAsin[k].image && byAsin[k].price != null; }).length;
+      return { n: order.length, full: full, key: order.length + ':' + full };
+    }
+    var end = Date.now() + 9000, state = read(), same = 0;
+    while (state.n && Date.now() < end && !isBlocked()) {
+      if (pageLoaded() && same >= (state.n >= 10 ? (state.full >= state.n * 0.8 ? 1 : 4) : 6)) break;
+      try { window.scrollBy(0, Math.max(700, window.innerHeight || 800)); } catch (e) { /* ignore */ }
+      await sleep(400);
+      var next = read();
+      same = next.key === state.key ? same + 1 : 0;
+      state = next;
+    }
+    return order.map(function (k) { return byAsin[k]; });
   }
 
   function amazonImages() {
     var out = [];
-    var land = q('#landingImage, #imgBlkFront, #main-image, #ebooksImgBlkFront');
+    var land = q('#landingImage, #imgBlkFront, #main-image, #ebooksImgBlkFront') ||
+      q('#imageBlock img[data-a-dynamic-image], #image-block img, #main-image-container img, #imgTagWrapperId img, img[data-a-image-name="landingImage"]');
     if (land) {
       var dyn = safeJSON(land.getAttribute('data-a-dynamic-image') || '');
       if (dyn) {
         Object.keys(dyn).sort(function (a, b) { return (dyn[b][0] || 0) - (dyn[a][0] || 0); }).slice(0, 1).forEach(function (u) { out.push(u); });
       }
       out.push(land.getAttribute('data-old-hires'));
+      out.push(imgSrc(land));
     }
     scriptsText().forEach(function (s) {
-      if (s.indexOf('colorImages') < 0 && s.indexOf('"hiRes"') < 0) return;
-      var rx = /"(?:hiRes|large)"\s*:\s*"(https:[^"]+)"/g, m;
+      if (s.indexOf('colorImages') < 0 && s.indexOf('"hiRes"') < 0 && s.indexOf('"mainUrl"') < 0) return;
+      var rx = /"(?:hiRes|large|mainUrl)"\s*:\s*"(https:[^"]+)"/g, m;
       while ((m = rx.exec(s)) && out.length < 30) out.push(m[1]);
     });
     qa('#altImages img, .imageThumbnail img').forEach(function (img) {
       var u = imgSrc(img);
       if (u) out.push(u.replace(/\._[A-Za-z0-9,_-]+_\.(jpe?g|png|webp)/i, '.$1'));
     });
-    return uniq(out.map(abs).filter(Boolean)).filter(function (u) { return !/sprite|transparent-pixel|grey-pixel/.test(u); });
+    if (!out.some(function (u) { return abs(u); })) {  // the mobile page: any big product photo, then the share image
+      qa('[data-a-dynamic-image], img[src*="/images/I/"], img[data-src*="/images/I/"]').slice(0, 6).forEach(function (n) { if (!junkNode(n)) out.push(imgSrc(n)); });
+      out.push(meta(['og:image']));
+    }
+    return uniq(out.map(abs).filter(Boolean)).filter(function (u) { return !junkImage(u); });
   }
   function rowsToSpecs(rows, specs) {
     rows.forEach(function (tr) {
@@ -650,6 +797,7 @@
   }
   async function amazonProduct() {
     await waitFor(function () { return q('#productTitle, #title'); });
+    await waitFor(function () { return amazonImages().length > 0; }, 2500);
     var specs = {};
     rowsToSpecs(qa('#productOverview_feature_div tr, #poExpander tr'), specs);
     rowsToSpecs(qa('#productDetails_techSpec_section_1 tr, #productDetails_techSpec_section_2 tr, #productDetails_detailBullets_sections1 tr, #technicalSpecifications_section_1 tr'), specs);
@@ -803,8 +951,18 @@
     }
     return out;
   }
+  // [price, old price] of a box whose parts are glued together in textContent
+  function gluedPrices(box) {
+    if (!box) return [];
+    var leaves = qa('*', box).filter(function (n) { return !n.children.length; }).map(txt)
+      .filter(function (t) { return /^[^\d%]{0,6}\d[\d.,\s]*[^\d%]{0,6}$/.test(t) && detectCurrency(t); });
+    if (leaves.length) return leaves.slice(0, 2);
+    var m = /^[^\d%]{1,6}\d[\d.,\s]*?[.,]\d{2}(?=\d{1,2}\s?%|\D|$)/.exec(txt(box));
+    return m ? [m[0]] : [];
+  }
   async function aliexpressProduct() {
-    await waitFor(function () { return q('h1, [data-pl="product-title"]'); });
+    await waitFor(function () { return q('h1, [data-pl="product-title"], [class*="titleText--"]'); });
+    await waitFor(function () { return q('[class*="mediaSlide--"] img, img[class*="mainImage--"], [class*="slider--"] img, .images-view-item img') || aliStates().length; }, 3000);
     var rp = null;
     aliStates().forEach(function (s) { if (!rp && s && s.data) rp = s.data; });
     var imgs = [];
@@ -813,9 +971,10 @@
       var m = s.match(/"imagePathList"\s*:\s*\[([^\]]+)\]/);
       if (m) (m[1].match(/"([^"]+)"/g) || []).forEach(function (x) { imgs.push(x.replace(/"/g, '')); });
     });
-    qa('[class*="slider--img"] img, [class*="slider--item"] img, .images-view-item img, [class*="magnifier--image"], [class*="image-view--previewBox"] img')
-      .forEach(function (img) { imgs.push(imgSrc(img)); });
-    imgs.push(meta(['og:image']));
+    qa('[class*="slider--img"] img, [class*="slider--item"] img, .images-view-item img, [class*="magnifier--image"], [class*="image-view--previewBox"] img, [class*="mediaSlide--"] img, img[class*="mainImage--"]')
+      .forEach(function (img) { if (!junkNode(img)) imgs.push(imgSrc(img)); });
+    if (!imgs.some(Boolean)) qa('[class*="skus--"] img, [class*="sku-item--image"] img').forEach(function (img) { imgs.push(imgSrc(img)); });
+    if (!imgs.some(Boolean)) imgs.push(meta(['og:image']));  // often the AliExpress logo: only when there is nothing else
     var specs = {};
     qa('[class*="specification--prop"], .product-prop').forEach(function (row) {
       var k = firstText(row, ['[class*="specification--title"]', '.property-title']).replace(/:$/, '');
@@ -823,11 +982,12 @@
       if (k && v) specs[k] = v;
     });
     var pm = (rp && rp.priceModule) || {};
-    var priceText = firstText(document, ['[class*="price--currentPriceText"]', '[class*="price-default--current"]', '[class*="price--current"]', '.product-price-current', '.uniform-banner-box-price']) ||
+    var wrap = gluedPrices(q('[class*="priceWrap--"]'));  // the phone page: "DH222.2550% offDH444.5"
+    var priceText = wrap[0] || firstText(document, ['[class*="price--currentPriceText"]', '[class*="price-default--current"]', '[class*="price--current"]', '.product-price-current', '.uniform-banner-box-price']) ||
       pm.formatedActivityPrice || pm.formatedPrice || null;
-    var origText = firstText(document, ['[class*="price--originalText"]', '[class*="price-default--original"]', '[class*="price--original"]', '.product-price-original']) || pm.formatedPrice || null;
+    var origText = firstText(document, ['[class*="price--originalText"]', '[class*="price-default--original"]', '[class*="price--original"]', '.product-price-original']) || wrap[1] || pm.formatedPrice || null;
     var id = (location.pathname.match(/\/item\/(?:[^/]*\/)?(\d{6,})\.html/) || [])[1];
-    var title = firstText(document, ['h1[data-pl="product-title"]', '[class*="title--wrap"] h1', '.product-title-text', 'h1']) ||
+    var title = firstText(document, ['h1[data-pl="product-title"]', '[class*="title--wrap"] h1', '.product-title-text', '[class*="titleText--"]', 'h1']) ||
       (rp && rp.titleModule && rp.titleModule.subject) || meta(['og:title']);
     var pmCur = (pm.minActivityAmount && pm.minActivityAmount.currency) || (pm.minAmount && pm.minAmount.currency) ||
       (pm.maxAmount && pm.maxAmount.currency) || null;
@@ -993,7 +1153,64 @@
         review_count: firstText(c, ['.c-reviews', '.c-total-reviews']) || null
       });
     });
-    return items.length ? items : heuristicCards(/\/site\//);
+    return items.length ? items : linkCards(/\/product\/[^?#]+\/sku\/\d+|\/site\/[^?#]+\.p\b/, { title: ['.sku-title', 'h2', 'h3'],
+      price: ['[data-testid="price-block-customer-price"]', '[data-testid="customer-price"]'], currency: 'USD' });
+  }
+
+  // Cards found through their product links: climb from the link to the smallest box that has a photo and a price and
+  // still holds only this product.
+  var PRODUCT_LINK = /-g-\d{6,}\.html|[?&]goods_id=\d+|-p-\d{5,}|\/ip\/|\/sku\/\d+|\/dp\/[A-Z0-9]{10}|\/p\/|\/itm\/|\/item\/\d+|\/products?\/[^\/?#]{4,}/i;
+  function linkKey(href) { var x = parseUrl(href); return x ? x.pathname.replace(/\/+$/, '') + ((x.search.match(/goods_id=\d+/) || [''])[0]) : ''; }
+  function priceLeaf(el) {
+    var hit = qa('span, div, p, b, strong, ins', el).filter(function (n) {
+      if (n.children.length > 3) return false;
+      var t = txt(n);
+      return t.length > 0 && t.length < 40 && PRICE_RX.test(t);
+    })[0];
+    return hit ? txt(hit) : null;
+  }
+  function linkCards(rx, o) {
+    o = o || {};
+    var out = [], seen = {};
+    qa('a[href]').filter(function (a) { return rx.test(a.getAttribute('href') || ''); }).slice(0, 200).forEach(function (a) {
+      var key = linkKey(a.getAttribute('href'));
+      if (!key || seen[key]) return;
+      var box = null, photo = null, price = null;
+      for (var el = a, d = 0; el && el !== document.body && d < 7; el = el.parentElement, d++) {
+        var others = qa('a[href]', el).some(function (x) { var h = x.getAttribute('href') || ''; return rx.test(h) && linkKey(h) !== key; });
+        if (others) break;
+        box = el;
+        photo = cardPhoto(el);
+        price = o.price ? firstText(el, o.price) : priceLeaf(el);
+        if (photo && price) break;
+      }
+      if (!box) return;
+      seen[key] = 1;
+      var title = chooseTitle(titleCandidates(box, (o.title || ['h2', 'h3', 'h4', '[class*="title" i]', '[class*="name" i]']).map(function (x) { return { sel: x }; })
+        .concat([{ sel: 'img', attrs: ['alt'], text: false }])).concat([a.getAttribute('title'), a.getAttribute('aria-label'), txt(a).length < 200 ? txt(a) : '']), '');
+      if (!title) title = cleanTitleCandidate(clean(txt(box)).replace(price || '', '')).slice(0, 200);
+      if (!title) return;
+      var old = null;
+      if (o.split && price) { var sp = o.split(price); price = sp[0]; old = sp[1]; }
+      out.push(item({ title: title, url: a.getAttribute('href'), priceText: price || null, originalText: old || null, image: photo, currency: o.currency || null }));
+    });
+    return out;
+  }
+
+  // ------------------------------------------------------------------ Noon (Gulf + Egypt): the currency is not on the card
+  var NOON_CURRENCY = { uae: 'AED', saudi: 'SAR', egypt: 'EGP', kuwait: 'KWD', qatar: 'QAR', bahrain: 'BHD', oman: 'OMR' };
+  async function noonSearch() {
+    var rx = /\/N[0-9A-Z]{6,}\/p\/|\/p\/\?|\/p\/?$/;
+    await waitFor(function () { return qa('[data-qa="plp-product-box-name"], a[class*="productBoxLink"]').length > 3; });
+    await nudgeLazy();
+    var cc = NOON_CURRENCY[(location.pathname.split('/')[1] || '').split('-')[0]] || null;
+    return linkCards(rx, {
+      title: ['[data-qa="plp-product-box-name"]', 'h2'], price: ['[data-qa="plp-product-box-price"]'], currency: cc,
+      split: function (t) {  // "27.6039.9930% Off": the price, the old price, the discount
+        var m = clean(t).match(/\d[\d,]*\.\d{2}/g) || clean(t).match(/\d[\d,]*/g) || [];
+        return [m[0] || null, m[1] || null];
+      }
+    });
   }
 
   // ------------------------------------------------------------------ German stores
@@ -1050,8 +1267,8 @@
   // like a product page: the old generic extractor returned that PAGE as ONE product. Mirrored by
   // device_fetch.SEARCH_TITLE / is_search_url on the server, which drops them again.
   var SEARCH_TITLE_RX = /r[e\u00e9]sultats? (?:de (?:la )?recherche|pour)|search results?|results? for\b|suchergebnis|ergebnisse (?:f\u00fcr|fuer)|resultados? de (?:la )?b[u\u00fa]squeda|resultados para|risultati (?:della |di )?ricerca|zoekresultaten|wyniki wyszukiwania|arama sonu[c\u00e7]lar|s[o\u00f6]k(?:resultat|ning)|you searched for|vous avez recherch[e\u00e9]|nous avons trouv[e\u00e9] \d+|recherche\s*:|\u0646\u062a\u0627\u0626\u062c \u0627\u0644\u0628\u062d\u062b|\u0627\u0644\u0628\u062d\u062b \u0639\u0646/i;
-  var SEARCH_SEG_RX = /(?:^|\/)(?:catalogsearch\/result|search|recherche|suche|buscar|cerca|zoeken|szukaj|arama|ara|sok|resultats|wholesale-[^\/]*|results?)(?:\/|$|\.html?$)/i;
-  var SEARCH_QUERY_RX = /[?&](?:q|query|s|search|searchtext|searchterm|search_query|keyword|keywords|text|k|_nkw|st|term|string|qs|searchstring|ntt)=|route=product\/search|controller=search/i;
+  var SEARCH_SEG_RX = /(?:^|\/)(?:catalogsearch\/result|search|recherche|suche|buscar|cerca|zoeken|szukaj|arama|ara|sok|resultats|wholesale-[^\/]*|search[-_]results?|pdsearch|results?)(?:\/|$|\.html?$)/i;
+  var SEARCH_QUERY_RX = /[?&](?:q|query|s|search|searchtext|searchterm|search_query|search_key|searchkey|keyword|keywords|text|k|_nkw|st|term|string|qs|searchstring|ntt)=|route=product\/search|controller=search/i;
 
   function looksLikeSearchTitle(t) { return !!t && SEARCH_TITLE_RX.test(String(t)); }
   function parseUrl(u, base) { try { return new URL(u, base || (typeof location !== 'undefined' ? location.href : undefined)); } catch (e) { return null; } }
@@ -1116,7 +1333,7 @@
           { sel: '.product-title' }, { sel: 'h2' }, { sel: 'h3' }, { sel: 'h4' },
           { sel: 'img', attrs: ['alt'], text: false }]).concat([a.getAttribute('title'), a.getAttribute('aria-label')]), '');
         if (!title) return;
-        out.push(item({ title: title, url: a.getAttribute('href'), priceText: pt, image: imgSrc(q('img', card)) }));
+        out.push(item({ title: title, url: a.getAttribute('href'), priceText: pt, image: cardPhoto(card) }));
       });
     });
     return out;
@@ -1202,7 +1419,7 @@
       if (!title) return;
       out.push(item({
         title: title, url: href, priceText: /\d/.test(pt) ? pt : null, originalText: oldEl ? txt(oldEl) : null,
-        image: imgSrc(first(card, spec.img || ['img'])), brand: spec.brandAttr ? (attr(a, spec.brandAttr) || attr(card, spec.brandAttr)) : null
+        image: cardPhoto(card, spec.img), brand: spec.brandAttr ? (attr(a, spec.brandAttr) || attr(card, spec.brandAttr)) : null
       }));
     });
     return out;
@@ -1266,7 +1483,7 @@
         .concat([a.getAttribute('title'), a.getAttribute('aria-label')]), '');
       if (!title) title = clean(txt(a).replace(m[0], '')).slice(0, 120);
       if (!title) return;
-      out.push(item({ title: title, url: href, priceText: m[0], image: imgSrc(q('img', card)) }));
+      out.push(item({ title: title, url: href, priceText: m[0], image: cardPhoto(card) }));
     });
     return out;
   }
@@ -1380,6 +1597,14 @@
     if (items.length < 2) items = listing(finalize(items.concat(stateItems())), searchLike);
     if (items.length < 2) items = listing(finalize(items.concat(selectorCards())), searchLike);
     if (items.length < 2) items = listing(finalize(items.concat(heuristicCards(null))), searchLike);
+    // JSON-LD lists often hold only names and links (Noon, Temu-like stores): the photo and the price are on the cards
+    var good = function (it) { return it.image && it.price != null; };
+    if (items.filter(good).length < Math.max(2, items.length / 2)) {
+      var cards = listing(finalize(linkCards(PRODUCT_LINK).concat(selectorCards(), heuristicCards(null))), searchLike), byKey = {};
+      cards.forEach(function (it) { byKey[linkKey(it.url)] = fillItem(byKey[linkKey(it.url)], it); });
+      items.forEach(function (it) { var c = byKey[linkKey(it.url)]; if (c && c !== it) fillItem(it, c); });
+      if (items.filter(good).length < 2) items = finalize(cards.filter(good).concat(items));
+    }
     // a single product is only read from the page's own og / JSON-LD when this is NOT a search page (a store that
     // redirected the search straight to the one matching product)
     if (!items.length && !searchLike) items = listing(finalize(fromOG()), false);
@@ -1391,7 +1616,7 @@
     var it = lds[0] || finalize(fromOG())[0];
     if (!it) return [];
     if ((it.images || []).length < 3) {
-      var more = qa('img').filter(function (img) { return (img.naturalWidth || img.width || 0) >= 300; }).map(imgSrc).filter(Boolean);
+      var more = qa('img').filter(function (img) { return (img.naturalWidth || img.width || 0) >= 300 && !junkNode(img); }).map(imgSrc).filter(Boolean);
       it.images = uniq((it.images || []).concat(more)).slice(0, 12);
       it.image = it.images[0] || null;
     }
@@ -1403,7 +1628,7 @@
     amazon_search: amazonSearch, amazon_product: amazonProduct,
     aliexpress_search: aliexpressSearch, aliexpress_product: aliexpressProduct,
     ebay_search: ebaySearch, ebay_product: ebayProduct, google_shopping: googleShopping, walmart_search: walmartSearch,
-    bestbuy_search: bestbuySearch, mediamarkt_search: mediamarktSearch, otto_search: ottoSearch,
+    bestbuy_search: bestbuySearch, noon_search: noonSearch, mediamarkt_search: mediamarktSearch, otto_search: ottoSearch,
     steam_search: steamSearch, generic: generic, generic_product: genericProduct,
     jumia_search: familySearch('jumia'), magento_search: familySearch('magento'), prestashop_search: familySearch('prestashop'),
     shopify_search: familySearch('shopify'), woocommerce_search: familySearch('woocommerce'),
@@ -1430,7 +1655,7 @@
   }
 
   var FAMILY_IDS = { jumia_search: 1, magento_search: 1, prestashop_search: 1, shopify_search: 1, woocommerce_search: 1,
-    decathlon_search: 1, sephora_search: 1, zara_search: 1, avito_search: 1, generic: 1 };
+    decathlon_search: 1, sephora_search: 1, zara_search: 1, avito_search: 1, noon_search: 1, generic: 1 };
 
   // nothing readable: the app sends the page's HTML to the API (page_cards.py looks for products in it). Scripts,
   // styles and drawings are 80 % of the bytes and hold no product cards: dropped first (the page is thrown away after)
@@ -1454,6 +1679,8 @@
       var fn = EXTRACTORS[extractorId] || (/_product$/.test(extractorId || '') ? genericProduct : generic);
       if (isBlocked()) {
         res.blocked = true;
+      } else if (loginWall()) {
+        res.error = 'login_required';
       } else {
         var out = await fn(job || {});
         if (out && !Array.isArray(out) && out.error) {
@@ -1470,6 +1697,7 @@
             items = finalize(more);
           }
           res.blocked = !items.length && isBlocked();
+          if (!items.length && !res.blocked && loginWall()) res.error = 'login_required';
           if (!items.length && !res.blocked && !res.error && FAMILY_IDS[extractorId] && saysNoResults()) res.error = 'no_results';
           // the page's own currency first; only then the currency the items agree on
           var sig = pageCurrency();
@@ -1518,7 +1746,7 @@
   };
   root.__SA_EXTRACTORS = Object.keys(EXTRACTORS);
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { chooseTitle: chooseTitle, cleanTitleCandidate: cleanTitleCandidate, amazonCardTitle: amazonCardTitle, parseNumber: parseNumber, parsePrice: parsePrice, detectCurrency: detectCurrency, parseCount: parseCount,
+    module.exports = { chooseTitle: chooseTitle, cleanTitleCandidate: cleanTitleCandidate, junkImage: junkImage, amazonCardTitle: amazonCardTitle, parseNumber: parseNumber, parsePrice: parsePrice, detectCurrency: detectCurrency, parseCount: parseCount,
       shippingSignal: shippingSignal, looksLikeSearchTitle: looksLikeSearchTitle, isSearchUrl: isSearchUrl,
       samePage: samePage, keepListingItem: keepListingItem, aliPriceCurrency: aliPriceCurrency, googleMerchantUrl: googleMerchant, googlePriceToken: function (t) { var m = PRICE_TOKEN.exec(t || ''); return m ? m[0] : null; },
       extractors: EXTRACTORS, familySpecs: FAMILY_SPECS, extract: extract };

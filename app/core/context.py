@@ -14,7 +14,7 @@ from pydantic import ValidationError
 
 from app.core import fx, ranking, store_names
 from app.core.photo_search import FAILED as PHOTO_FAILED
-from app.core.schemas import Intent
+from app.core.schemas import Intent, clean_images, clean_title
 from app.db import repo
 from app.db.postgrest import db, eq, in_
 
@@ -216,14 +216,15 @@ async def _results(search_id: str, currency: str | None = None, named_store: boo
     out: list[ResultItem] = []
     for r in rows:
         p = by_id.get(r["product_id"])
-        if not p:
+        images = clean_images(p.get("images")) if p else []
+        if not images:  # a product without a photo is never shown, compared or counted
             continue
         prod_offers = offers.get(p["id"], [])
         best = next((o for o in prod_offers if o["id"] == r.get("best_offer_id")), None) or \
             (None if named_store else ranking.best_offer(prod_offers)) or {}
         specs = {str(k): str(v) for k, v in (p.get("specs") or {}).items()}
         out.append(ResultItem(
-            rank=int(r.get("rank") or len(out) + 1), product_id=p["id"], title=p.get("title") or "Product",
+            rank=int(r.get("rank") or len(out) + 1), product_id=p["id"], title=clean_title(p.get("title")) or "Product",
             brand=p.get("brand"),
             price=float(best["price"]) if best.get("price") is not None else None,
             currency=best.get("currency"),
@@ -231,7 +232,7 @@ async def _results(search_id: str, currency: str | None = None, named_store: boo
             in_stock=best.get("in_stock"), delivery_eta=best.get("delivery_eta"),
             rating=float(p["rating"]) if p.get("rating") is not None else None,
             review_count=p.get("review_count"), specs=specs, badge=r.get("badge"), reason=r.get("reason") or "",
-            images=[str(u) for u in (p.get("images") or []) if u], user_currency=currency,
+            images=images, user_currency=currency,
         ))
     out.sort(key=lambda x: x.rank)
     return out

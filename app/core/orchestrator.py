@@ -27,6 +27,7 @@ from app.core import (
     relevance,
     store_names,
     world_core,
+    world_stores,
     writer,
 )
 from app.core import intent as intent_mod
@@ -46,7 +47,7 @@ from app.core.regions import (
     shopping_region,
     store_currency,
 )
-from app.core.schemas import DiscoverResult, Intent, result_model
+from app.core.schemas import DiscoverResult, Intent, clean_images, clean_title, result_model
 from app.db import repo
 from app.db.postgrest import db, eq, gte
 
@@ -59,7 +60,9 @@ LOCAL_DEVICE_PROBES = 2  # never-tried local stores probed on the user's phone a
 
 # What the phone says when it DID load the store and there is simply nothing to read / nothing found: a full Hermes
 # browse of the same page (55-80k tokens, cut off after 20 s anyway) would not find more.
-SETTLED_ERRORS = ("no_results", "search_redirected_home", "name_not_resolved")
+PHOTO_WAIT_BELOW = 5  # fewer cards than this, and matches without a photo: wait for their photos before the answer
+PHOTO_WAIT_S = 12.0
+SETTLED_ERRORS = ("no_results", "search_redirected_home", "name_not_resolved", "login_required")
 
 # Store choice per user lives in app/core/regions.py (re-exported here for older imports).
 __all__ = ["CURRENCY_REGION", "EUROZONE", "pick_providers", "shopping_region"]
@@ -187,17 +190,30 @@ class SearchRun:
         saved = store_names.saved_limit(search.get("intent"))  # what the app was told when the search was accepted
         self.named_stores = saved["store_ids"] if saved else store_names.resolve(self.stores, providers,
                                                                                  self._store_country())[0]
+        self._new_stores: list[str] = []  # named shops without a `providers` row yet (added in `run`)
+        if self.stores:
+            known = {p["id"] for p in providers}
+            self._new_stores = [i for i in self.named_stores if i not in known and i in world_stores.catalog()]
+            self.providers = [world_stores.on_demand(p) if p["id"] in self.named_stores else p for p in
+                              [*self.providers, *(world_stores.catalog()[i] for i in self._new_stores)]]
+            self.providers_by_id = {p["id"]: p for p in self.providers}
         self.product_ids: list[str] = []
         self._rank_lock = asyncio.Lock()
         self._rank_scheduled = False
         self._d_planned = self._d_done = self._e_planned = self._e_done = 0
         self._enriching: set[str] = set()
         self._images_planned: set[str] = set()  # products with an images task already running
-        self.where = country_name(self.country if self.location else profile.get("country"))  # "Morocco": generic
+        # said in texts only when the user named the place; the profile country just drives the search
+        self.where = country_name(self.country) if self.location else None
         self._discover_tasks: set[asyncio.Task] = set()
         self._enrich_tasks: set[asyncio.Task] = set()
         self._bg: set[asyncio.Task] = set()
         self.settings = get_settings()
+        # how long to wait for the phone: a store the user named is worth waiting for (nothing else is searched)
+        self.phone_wait_s = max(self.settings.device_fetch_wait_s, self.settings.device_fetch_wait_slow_s) \
+            if self.stores else self.settings.device_fetch_wait_s
+        self._dirty: dict[str, dict] = {}  # product id -> cleaned title / photos to save
+        self._no_photo = 0  # good matches held back because they have no photo
         # smart browsing: the user's phone loads the pages (not for a place the phone is not in: it would be localized
         # for the wrong country)
         self.device = device_fetch.device_available(profile) and not self.foreign_location
@@ -345,15 +361,48 @@ class SearchRun:
             products = [p for p in products if p["id"] in offers]
         return products, offers
 
+    async def _without_photo(self) -> list[ranking.Ranked]:
+        """The matching products that are held back because no photo of them is known yet, best first."""
+        products, offers = await self._products_with_offers(self.product_ids)
+        return ranking.rank([p for p in products if not clean_images(p.get("images"))], offers, self.providers_by_id,
+                            self.intent, self.currency, self.country, location=self.location)
+
+    async def _repair(self, ranked: list[ranking.Ranked]) -> None:
+        """The app reads the cards from the products table: titles and photos saved by older versions ("SponsoredFishing
+        Lures", an AliExpress logo as the first photo) are cleaned there too."""
+        for r in ranked:
+            fix = self._dirty.pop(r.product["id"], None)
+            if fix:
+                try:
+                    await db.update("products", fix, {"id": eq(r.product["id"])})
+                except Exception:  # noqa: BLE001 - cosmetic
+                    log.exception("cleaning product %s failed", r.product["id"])
+
+    def _clean(self, products: list[dict]) -> list[dict]:
+        """The products that can be shown: with at least one real photo. Title and photos are cleaned."""
+        out = []
+        for p in products:
+            images, title = clean_images(p.get("images")), clean_title(p.get("title")) or p.get("title")
+            if not images:
+                continue
+            fix = {k: v for k, v in (("images", images), ("title", title)) if v != p.get(k)}
+            if fix:
+                self._dirty[p["id"]] = fix
+            out.append({**p, **fix})
+        return out
+
     async def write_results(self) -> list[ranking.Ranked]:
         """Rank what we have and write the result rows. Irrelevant products are dropped by the relevance gate
         (app/core/relevance.py) and never written; at most `ranking.result_cap()` (<= 10) rows exist per search,
         so a product that an earlier, thinner wave put in the top 10 is removed again when better ones arrive."""
         async with self._rank_lock:
             products, offers = await self._products_with_offers(self.product_ids)
-            ranked = ranking.rank(products, offers, self.providers_by_id, self.intent, self.currency, self.country,
+            shown = self._clean(products)  # no photo = no card, not counted, not in the text
+            self._no_photo = len(products) - len(shown)
+            ranked = ranking.rank(shown, offers, self.providers_by_id, self.intent, self.currency, self.country,
                                   location=self.location)
             ranked = ranked[: ranking.result_cap()]  # belt and braces: never more than 10 cards
+            await self._repair(ranked)
             if ranked:
                 await db.insert("search_results", [
                     {"search_id": self.search_id, "user_id": self.user_id, "product_id": r.product["id"],
@@ -503,7 +552,7 @@ class SearchRun:
         waiter = None
         runner = None
         if rows and len(rows) == len(live):
-            wait_s = min(s.device_fetch_wait_s, float(getattr(s, "short_title_recover_wait_s", 12.0)))
+            wait_s = min(self.phone_wait_s, float(getattr(s, "short_title_recover_wait_s", 12.0)))
             waiter = device_fetch.JobWaiter([r["id"] for r in rows], wait_s, s.device_fetch_poll_s)
             runner = asyncio.create_task(waiter.run())
 
@@ -633,7 +682,7 @@ class SearchRun:
             job = device_fetch.build_job(provider, self.profile, "search", query=query)
             if job:
                 rows = await device_fetch.create_jobs(self.user_id, self.search_id, [job], s.device_fetch_job_ttl_s)
-                waiter = device_fetch.JobWaiter([rows[0]["id"]], s.device_fetch_wait_s, s.device_fetch_poll_s)
+                waiter = device_fetch.JobWaiter([rows[0]["id"]], self.phone_wait_s, s.device_fetch_poll_s)
                 runner = asyncio.create_task(waiter.run())
                 try:
                     done = await waiter.wait(rows[0]["id"])
@@ -748,7 +797,7 @@ class SearchRun:
         if not job:
             return False
         rows = await device_fetch.create_jobs(self.user_id, self.search_id, [job], s.device_fetch_job_ttl_s)
-        waiter = device_fetch.JobWaiter([rows[0]["id"]], s.device_fetch_wait_s, s.device_fetch_poll_s)
+        waiter = device_fetch.JobWaiter([rows[0]["id"]], self.phone_wait_s, s.device_fetch_poll_s)
         runner = asyncio.create_task(waiter.run())
         try:
             return await self._device_discover(spec, rows[0]["id"], waiter, on_item)
@@ -870,12 +919,14 @@ class SearchRun:
         self._d_planned = len(specs)
         if self.message_id:  # white-label: never name the stores
             n = len(provs)
-            where = f" for you in {self.where}" if self.where else ""
-            await writer.set_message(self.message_id, status="streaming",
-                                     content=f"Scanning {n} trusted store{'s' if n != 1 else ''}{where}…")
+            where = f" in {self.where}" if self.where else ""
+            text = f"Scanning {n} trusted store{'s' if n != 1 else ''}{where}…"
+            if self.stores and device_plan:  # the user named them, so the text may too
+                text = f"Loading **{', '.join(self.stores)}** on your phone. This can take up to a minute…"
+            await writer.set_message(self.message_id, status="streaming", content=text)
 
         # The phone takes jobs oldest first, a few at a time: the core is saved first, the bonus shops get more time
-        phone_s = self.settings.device_fetch_wait_s
+        phone_s = self.phone_wait_s
         jobs, core_waiter = await self._create_jobs(
             [j for pid, j in device_plan.items() if pid not in self._bonus_ids], phone_s)
         bonus_jobs, bonus_waiter = await self._create_jobs(
@@ -894,8 +945,11 @@ class SearchRun:
             try:
                 # unproven / degraded stores get a short budget so they never hold the progress bar
                 ready = self._api_ready(spec.provider)
-                async with asyncio.timeout(markets_mod.store_wait_budget(
-                        row, device=self.device and (ready or spec.provider["id"] in jobs)) + extra_s):
+                on_phone = self.device and (ready or spec.provider["id"] in jobs)
+                budget = markets_mod.store_wait_budget(row, device=on_phone)
+                if on_phone and self.stores:
+                    budget = max(budget, self.phone_wait_s + 2)
+                async with asyncio.timeout(budget + extra_s):
                     if ready:
                         if await self._api_discover(self._local_spec(spec), on_item):
                             return
@@ -929,7 +983,7 @@ class SearchRun:
         wait_s = (self.settings.hermes_timeout_s if hermes_only and self.settings.hermes_mode == "http"
                   else self.settings.discover_timeout_s + 2)
         if jobs:  # the phone needs a few seconds per page: never answer before it had its chance
-            wait_s = max(wait_s, self.settings.device_fetch_wait_s + 2)
+            wait_s = max(wait_s, self.phone_wait_s + 2)
         tasks = [self._track(asyncio.create_task(one(sp)), self._discover_tasks) for sp in specs]
         sel = self.selection
         if sel and sel.explore and sel.explore_row and self.settings.markets_explore and not self.stores:
@@ -991,6 +1045,9 @@ class SearchRun:
                 if st["items"] >= s.widen_min_raw_items and st["ok"] <= max(2, int(0.34 * st["items"]))
                 and pid in self.providers_by_id and pid != shopify_catalog.PROVIDER_ID
                 and (pid, 2) not in self._fetched]
+        if self.stores:  # nothing else is searched: the next page of the named store fills the list
+            many += [pid for pid, st in self._store_counts.items() if st["items"] and pid not in many
+                     and pid in self.named_stores and pid in self.providers_by_id and (pid, 2) not in self._fetched]
         pageable = [pid for pid in sorted(many, key=lambda x: -self._store_counts[x]["items"])
                     if not (self.device and device_fetch.supported(self.providers_by_id[pid])
                             and not device_fetch.supports_paging(self.providers_by_id[pid]))]  # phone: page 1 only
@@ -1028,7 +1085,8 @@ class SearchRun:
             for w in plan:
                 if w.page > 1:
                     self._fetched.add((w.provider["id"], w.page))
-            found = await self._run_wave(plan, t0 + s.widen_budget_s, ranking.result_cap())
+            budget = max(s.widen_budget_s, self.phone_wait_s) if self.stores else s.widen_budget_s
+            found = await self._run_wave(plan, t0 + budget, ranking.result_cap())
             if self._short_queue:
                 await self.recover_titles()
                 found = len(await self.write_results())
@@ -1056,7 +1114,7 @@ class SearchRun:
                 except Exception:  # noqa: BLE001 - no device jobs: the server executors take over
                     log.exception("creating widening device jobs failed")
         if jobs:
-            waiter = device_fetch.JobWaiter(list(jobs.values()), min(s.device_fetch_wait_s,
+            waiter = device_fetch.JobWaiter(list(jobs.values()), min(self.phone_wait_s,
                                                                       max(1.0, end_at - time.monotonic())),
                                             s.device_fetch_poll_s)
             runner = asyncio.create_task(waiter.run())
@@ -1161,13 +1219,17 @@ class SearchRun:
         s = self.settings
         try:
             ranked = await self.write_results()
-            _, offers = await self._products_with_offers([r.product["id"] for r in ranked[:s.device_fetch_product_top]])
+            # good matches without a photo first: they can only be shown when their page gives one
+            bare = (await self._without_photo())[: max(0, ranking.result_cap() - len(ranked))]
+            ranked = bare + ranked
+            n_top = max(s.device_fetch_product_top, len(bare))
+            _, offers = await self._products_with_offers([r.product["id"] for r in ranked])
         except Exception:
             log.exception("device details: ranking failed")
             return []
         plans: list[tuple[dict, dict, dict]] = []  # (product, offer, job)
         price_reads = 0
-        top = ranked[: s.device_fetch_product_top]
+        top = ranked[:n_top]
         # listings shown without a price get their product page read too (a few per search, ranked ones first)
         unpriced = [r for r in ranked if r.best_offer and r.best_offer.get("price") is None]
         for r in [*top, *(u for u in unpriced[:UNPRICED_READ_MAX] if u not in top)]:
@@ -1206,7 +1268,7 @@ class SearchRun:
             for p, _, _ in plans:
                 self._images_planned.discard(p["id"])
             return
-        waiter = device_fetch.JobWaiter([r["id"] for r in rows], s.device_fetch_wait_s, s.device_fetch_poll_s)
+        waiter = device_fetch.JobWaiter([r["id"] for r in rows], self.phone_wait_s, s.device_fetch_poll_s)
         runner = asyncio.create_task(waiter.run())
         missed: list[str] = []
 
@@ -1320,7 +1382,7 @@ class SearchRun:
                     log.exception("creating price verification job failed")
                     return
                 job_id = rows[0]["id"]
-                waiter = device_fetch.JobWaiter([job_id], min(s.device_fetch_wait_s, left), s.device_fetch_poll_s)
+                waiter = device_fetch.JobWaiter([job_id], min(self.phone_wait_s, left), s.device_fetch_poll_s)
                 runner = asyncio.create_task(waiter.run())
                 try:
                     row = await waiter.wait(job_id)
@@ -1347,7 +1409,7 @@ class SearchRun:
         `images_hermes_below` images, an images task goes to the agent (Hermes, ~50k tokens), a few at a time."""
         s = self.settings
         try:
-            ranked = await self.write_results()
+            ranked = await self._without_photo() + await self.write_results()
             ids = [r.product["id"] for r in ranked] or list(product_ids or [])
             ids = ids[: max(s.images_direct_max, s.images_fill_top)]
             products, offers = await self._products_with_offers(ids)
@@ -1422,15 +1484,27 @@ class SearchRun:
         if not rows:
             return False
         self.product_ids = [r["product_id"] for r in rows]
-        if not await self.write_results() and self.stores:
-            return False  # nothing of the named store is left in it: ask the store itself
+        ranked = await self.write_results()
+        if not ranked:
+            return False  # nothing of the named store is left in it, or no photo: ask the stores again
+        if self.stores and self.device and len(ranked) < 4 and self.intent.mode != "specific":
+            return False  # a thin old answer of the one store the user wants
         await self._set_search(from_cache=True, progress=40)
         return True
+
+    def trouble(self) -> str | None:
+        """Why there is nothing to show, when we know it: "no_photo"; for a named store "login" | "blocked" | "slow"."""
+        if self._no_photo:
+            return "no_photo"
+        errors = " ".join(self._device_errors.get(i, "") for i in self.named_stores).lower() if self.stores else ""
+        return next((why for key, why in (("login", "login"), ("block", "blocked"), ("captcha", "blocked"),
+                                          ("timeout", "slow")) if key in errors), None)
 
     def _tried(self, ranked: list[ranking.Ranked]) -> dict:
         """What the search tried (never a store name): used by the "nothing matched" text and the metadata."""
         country = getattr(self.intent, "country", None)
-        return {"query": self._terms or self.search["query"], "listings": self._raw_total,
+        trouble = {} if ranked or not (why := self.trouble()) else {"trouble": why}
+        return {**trouble, "query": self._terms or self.search["query"], "listings": self._raw_total,
                 "stores": len([p for p, c in self._store_counts.items() if c["items"]]) or len(self._used_ids),
                 "unreadable": self._unreadable, "recovered": self._recovered,
                 "suggestions": [] if ranked else relevance.suggest_queries(self.search["query"], country)}
@@ -1461,11 +1535,31 @@ class SearchRun:
             **(convo.store_empty_metadata(self.intent.language) if self.stores and not ranked else {}),
         })
 
+    async def _wait_for_photos(self, tasks: set[asyncio.Task]) -> list[ranking.Ranked]:
+        """Until enough products have a photo, all photo readings ended, or the time is over."""
+        end_at = time.monotonic() + (self.phone_wait_s if self.stores else PHOTO_WAIT_S)
+        ranked: list[ranking.Ranked] = []
+        while True:
+            left = end_at - time.monotonic()
+            pending = {t for t in tasks if not t.done()}
+            if pending and left > 0:
+                await asyncio.wait(pending, timeout=min(1.5, left))
+            ranked = await self.write_results()
+            if len(ranked) >= PHOTO_WAIT_BELOW or left <= 0 or not pending:
+                return ranked
+
     # ---- main
     async def run(self) -> None:
         await fx.ensure_fresh()
         await self._set_search(status="running", started_at=repo.now_iso(), progress=2)
         if self.stores and not self.named_stores:  # said plainly, no other store is used instead
+            await self._answer([])
+            await self._set_search(status="completed", progress=100, completed_at=repo.now_iso())
+            return
+        for pid in self._new_stores:
+            if not await world_stores.ensure(pid):
+                self.named_stores = [i for i in self.named_stores if i != pid]
+        if self.stores and not self.named_stores:
             await self._answer([])
             await self._set_search(status="completed", progress=100, completed_at=repo.now_iso())
             return
@@ -1480,13 +1574,14 @@ class SearchRun:
             await self.discover()
         if await self._cancelled():
             return
+        photo_tasks: set[asyncio.Task] = set()
         if self.device and self.product_ids and self.settings.device_fetch_product_top > 0:
             # the products are reserved here, before the server photo fill picks its own
             plans = await self.device_detail_plans()
             if plans:
-                self._track(asyncio.create_task(self.device_details(plans)), self._enrich_tasks)
+                photo_tasks.add(self._track(asyncio.create_task(self.device_details(plans)), self._enrich_tasks))
         # photos for the top cards that have none / only a thumbnail (e.g. search ops that return image: null)
-        self._track(asyncio.create_task(self.fill_images(list(self.product_ids))), self._enrich_tasks)
+        photo_tasks.add(self._track(asyncio.create_task(self.fill_images(list(self.product_ids))), self._enrich_tasks))
         if self.message_id and self.product_ids:
             prods, offers = await self._products_with_offers(self.product_ids)
             _, offers = ranking.drop_unshippable(prods, offers, self.providers_by_id, self.country)
@@ -1498,6 +1593,9 @@ class SearchRun:
         if self._short_queue:  # titles that were only a brand: read the real ones on the phone, then judge them
             recover_task = self._track(asyncio.create_task(self.recover_titles()), self._widen_tasks)
         ranked = await self.write_results()
+        if len(ranked) < PHOTO_WAIT_BELOW and self._no_photo and photo_tasks:
+            # good matches still lack a photo: their pages are being read now, a thin answer is worse than a short wait
+            ranked = await self._wait_for_photos(photo_tasks)
         # fewer than 10 relevant products: a background wave (next pages, more stores, a query variant) keeps
         # writing into this same search for up to `widen_budget_s`
         widen_task = self._start_widen(len(ranked))
@@ -1508,7 +1606,7 @@ class SearchRun:
                 text = ("I couldn't read the listings properly, trying again…" if recover_task
                         else "Nothing great yet, looking a bit wider…")
                 await writer.set_message(self.message_id, content=text)
-            extra = self.settings.device_fetch_wait_s if recover_task else 5
+            extra = self.phone_wait_s if recover_task else 5
             await asyncio.wait(waiting, timeout=self.settings.widen_budget_s + extra)
             ranked = await self.write_results()
         await self._answer(ranked)

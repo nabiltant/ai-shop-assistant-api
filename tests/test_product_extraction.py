@@ -18,6 +18,8 @@ async def _done_search(f, conv: str, query: str, *, results: int = 3, **intent) 
     s = (await f.insert("searches", {"user_id": USER, "conversation_id": conv, "query": query,
                                      "status": "completed", "intent": {"query": query, **intent}}))[0]
     for i in range(results):
+        if not any(p["id"] == f"p{i}" for p in f.t("products")):
+            f.t("products").append({"id": f"p{i}", "title": "x", "images": ["https://shop.example/a.jpg"]})
         await f.insert("search_results", {"search_id": s["id"], "product_id": f"p{i}", "rank": i + 1})
     return s
 
