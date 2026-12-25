@@ -351,6 +351,82 @@ LIMIT_TEXT = _t(["You've reached today's free search limit. It resets tomorrow, 
 CLARIFY_NOTE = _t(["Noted, **{place}**. "], ["Noté pour **{place}**. "], ["Wakha, **{place}**. "], ["تمام، **{place}**. "])
 
 
+# ------------------------------------------------------------------ stores the user named (app/core/store_names.py)
+STORE_OFFER = _t(
+    ["Got it: **{what}**, only on **{stores}**. Shall I start the research?",
+     "I'll look for **{what}** only on **{stores}**. Want me to start?"],
+    ["C'est noté : **{what}**, uniquement sur **{stores}**. Je lance la recherche ?",
+     "Je cherche **{what}** uniquement sur **{stores}**. Je lance ?"],
+    ["Wakha: **{what}**, ghir f **{stores}**. Nbda l-ba7t?"],
+    ["تمام: **{what}**، فقط على **{stores}**. هل أبدأ البحث؟"])
+ALL_STORES_OFFER = _t(
+    ["OK, I'll look for **{what}** in all stores. Shall I start the research?"],
+    ["D'accord, je cherche **{what}** dans toutes les boutiques. Je lance la recherche ?"],
+    ["Wakha, ghadi n9leb 3la **{what}** f ga3 les stores. Nbda?"],
+    ["حسناً، سأبحث عن **{what}** في كل المتاجر. هل أبدأ؟"])
+STORE_UNAVAILABLE = _t(
+    ["I can't search **{stores}** yet, and I won't show you other stores in its place without asking. "
+     "Do you want me to search all stores for **{what}**?"],
+    ["Je ne peux pas encore chercher sur **{stores}**, et je ne veux pas utiliser d'autres boutiques sans vous le "
+     "demander. Voulez-vous que je cherche **{what}** dans toutes les boutiques ?"],
+    ["Mazal ma n9derch n9leb f **{stores}**, w ma bghitch nst3mel stores khrin bla ma nsowlek. "
+     "Bghiti n9leb 3la **{what}** f ga3 les stores?"],
+    ["لا أستطيع البحث في **{stores}** حالياً، ولن أعرض متاجر أخرى بدلاً منه دون أن أسألك. "
+     "هل تريد أن أبحث عن **{what}** في كل المتاجر؟"])
+STORE_LEFT_OUT = _t(["I can't search **{stores}** yet, so I left it out."],
+                    ["Je ne peux pas encore chercher sur **{stores}**, je ne l'ai donc pas inclus."],
+                    ["Mazal ma n9derch n9leb f **{stores}**, dakchi 3lach ma zedtouch."],
+                    ["لا أستطيع البحث في **{stores}** حالياً، لذلك لم أضفه."])
+STORE_NOTHING = _t(
+    ["I looked only on **{stores}** and found nothing that matches “{what}”. It may not be there, or I could not read "
+     "the page. Do you want me to search all stores?"],
+    ["J'ai cherché uniquement sur **{stores}** et je n'ai rien trouvé pour « {what} ». Le produit n'y est peut-être pas, "
+     "ou je n'ai pas pu lire la page. Voulez-vous que je cherche dans toutes les boutiques ?"],
+    ["9lebt ghir f **{stores}** w ma l9it walo 3la “{what}”. Bghiti n9leb f ga3 les stores?"],
+    ["بحثت فقط في **{stores}** ولم أجد شيئاً يطابق «{what}». ربما المنتج غير موجود هناك أو لم أستطع قراءة الصفحة. "
+     "هل تريد أن أبحث في كل المتاجر؟"])
+STORE_NEED_PRODUCT = _t(["Sure, I'll look only on **{stores}**. Which product do you want?"],
+                        ["D'accord, je chercherai uniquement sur **{stores}**. Quel produit voulez-vous ?"],
+                        ["Wakha, ghadi n9leb ghir f **{stores}**. Ina produit bghiti?"],
+                        ["حسناً، سأبحث فقط في **{stores}**. أي منتج تريد؟"])
+STORE_NOTED = _t(["Noted, only on **{stores}**. "], ["Noté, uniquement sur **{stores}**. "],
+                 ["Wakha, ghir f **{stores}**. "], ["تمام، فقط على **{stores}**. "])
+for _texts, _de, _es in (  # research offers exist in German and Spanish too (writer._OFFER_TEXTS)
+    (STORE_OFFER, "Alles klar: **{what}**, nur bei **{stores}**. Soll ich die Suche starten?",
+     "Entendido: **{what}**, solo en **{stores}**. ¿Empiezo la búsqueda?"),
+    (ALL_STORES_OFFER, "OK, ich suche **{what}** in allen Shops. Soll ich starten?",
+     "Vale, busco **{what}** en todas las tiendas. ¿Empiezo?"),
+    (STORE_UNAVAILABLE, "**{stores}** kann ich noch nicht durchsuchen, und ohne Rückfrage nehme ich keine anderen Shops. "
+     "Soll ich **{what}** in allen Shops suchen?",
+     "Todavía no puedo buscar en **{stores}** y no quiero usar otras tiendas sin preguntarte. "
+     "¿Quieres que busque **{what}** en todas las tiendas?"),
+    (STORE_LEFT_OUT, "**{stores}** kann ich noch nicht durchsuchen, deshalb ist es nicht dabei.",
+     "Todavía no puedo buscar en **{stores}**, por eso no está incluido."),
+    (STORE_NOTHING, "Ich habe nur bei **{stores}** gesucht und nichts zu „{what}“ gefunden. Soll ich in allen Shops suchen?",
+     "He buscado solo en **{stores}** y no he encontrado nada para «{what}». ¿Busco en todas las tiendas?"),
+    (STORE_NEED_PRODUCT, "Gern, ich suche nur bei **{stores}**. Welches Produkt möchtest du?",
+     "Claro, buscaré solo en **{stores}**. ¿Qué producto quieres?"),
+    (STORE_NOTED, "Notiert, nur bei **{stores}**. ", "Anotado, solo en **{stores}**. "),
+):
+    _texts["de"], _texts["es"] = [_de], [_es]
+ALL_STORES_QUICK = {"en": "Search all stores", "fr": "Chercher dans toutes les boutiques",
+                    "ary": "9elleb f ga3 les stores", "ar": "ابحث في كل المتاجر", "de": "In allen Shops suchen",
+                    "es": "Buscar en todas las tiendas"}
+_AND = {"en": " and ", "fr": " et ", "ary": " w ", "ar": " و ", "de": " und ", "es": " y "}
+
+
+def store_text(texts: dict[str, list[str]], language: str | None, stores: list[str], what: str = "",
+               history: list[dict] | None = None) -> str:
+    lang = language if language in _AND else "en"
+    named = ", ".join(stores[:-1]) + _AND[lang] + stores[-1] if len(stores) > 1 else "".join(stores)
+    return _pick([t.format(stores=named, what=what) for t in texts[lang]], history)
+
+
+def store_empty_metadata(language: str | None) -> dict:
+    """The answer of a search that found nothing at the named store: "yes" or a tap searches all stores."""
+    return {"guidance": "store_empty", "quick_replies": [ALL_STORES_QUICK.get(language or "en", ALL_STORES_QUICK["en"])]}
+
+
 def _pick(options: list[str], history: list[dict] | None) -> str:
     from app.core import writer  # lazy: writer imports this module
 

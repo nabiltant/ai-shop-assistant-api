@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 
 from app.config import get_settings
 from app.core import intent as intent_mod
-from app.core import writer
+from app.core import store_names, writer
 from app.core.schemas import Intent
 from app.db import repo
 from app.db.postgrest import db, eq
@@ -70,20 +70,21 @@ async def accept(msg: dict, user_id: str, enqueue: Callable[..., Awaitable[None]
 
     intent = offer_intent(meta.get("offer") or {}, profile.get("currency") or "EUR")
     intent.country = profile.get("country")
+    limit = store_names.limit(intent, await repo.providers(), profile) if intent.stores else {}
     search = (await db.insert("searches", {
         "user_id": user_id, "conversation_id": conversation_id, "query": intent.query,
         "normalized_query": intent_mod.cache_key(intent, profile.get("country")),
-        "intent": intent.model_dump(mode="json"), "source": "chat",
+        "intent": intent.model_dump(mode="json") | limit, "source": "chat",
     }))[0]
     await writer.set_message(msg["id"], metadata={**meta, "state": "accepted", "search_id": search["id"]})
     if answer_message_id:
         await writer.set_message(answer_message_id, status="streaming", content="Researching…",
-                                 search_id=search["id"], metadata={"type": "search_answer"})
+                                 search_id=search["id"], metadata={"type": "search_answer", **limit})
         answer_id = answer_message_id
     else:
         answer_id = (await db.insert("messages", {
             "conversation_id": conversation_id, "user_id": user_id, "role": "assistant", "status": "streaming",
-            "content": "Researching…", "search_id": search["id"], "metadata": {"type": "search_answer"},
+            "content": "Researching…", "search_id": search["id"], "metadata": {"type": "search_answer", **limit},
         }))[0]["id"]
     await enqueue("run_research_offer", search_id=search["id"], assistant_message_id=answer_id)
     return answer_id, search["id"]

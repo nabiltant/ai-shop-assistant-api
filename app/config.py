@@ -61,6 +61,15 @@ class Settings(BaseSettings):
     hermes_model: str = "hermes-agent"
     hermes_max_concurrency: int = 8
     hermes_timeout_s: float = 45.0
+    # Photo search (app/core/photo_search.py): one Hermes call says which product a photo shows. A photo is untrusted
+    # and Hermes has tools, so it only works with a second Hermes profile without tools: its own address and its own key
+    image_search: bool = False
+    hermes_vision_url: str = ""  # must be another address (host or port) than HERMES_URL
+    hermes_vision_api_key: str = ""  # never HERMES_API_KEY
+    hermes_vision_model: str = ""  # empty = HERMES_MODEL
+    image_search_timeout_s: float = 60.0
+    image_search_per_day: int = 20  # photos per user in 24 h (counted in the API process)
+    image_search_total_per_day: int = 500  # photos of all users together in 24 h
     # One-time setup (see app/setup.py): where Hermes creates the project folder on its server
     agent_workspace_dir: str = "~/ai-shop-assistant"
     api_anything_repo: str = "https://github.com/goodnight000/api-anything"
@@ -239,6 +248,18 @@ class Settings(BaseSettings):
         return (_address(self.llm_base_url) in (None, _address(self.hermes_url))
                 or bool(self.hermes_api_key and self.llm_api_key == self.hermes_api_key)
                 or self.llm_model == self.hermes_model)
+
+    @property
+    def vision_endpoint(self) -> tuple[str, str, str]:
+        """(url, key, model) of the Hermes that looks at photos."""
+        return self.hermes_vision_url, self.hermes_vision_api_key, self.hermes_vision_model or self.hermes_model
+
+    @property
+    def image_search_enabled(self) -> bool:
+        """On only with a separate vision Hermes: the main one has tools, and its key is never sent anywhere else."""
+        address, key = _address(self.hermes_vision_url), self.hermes_vision_api_key
+        return bool(self.image_search and address and address != _address(self.hermes_url)
+                    and key and key != self.hermes_api_key)
 
     @property
     def api_anything_enabled(self) -> bool:

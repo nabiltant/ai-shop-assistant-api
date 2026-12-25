@@ -42,6 +42,9 @@ def _match(row: dict, filters: dict[str, str]) -> bool:
     for col, expr in (filters or {}).items():
         op, _, val = expr.partition(".")
         cur = row.get(col)
+        if "->>" in col:  # a key of a jsonb column
+            col, _, key = col.partition("->>")
+            cur = (row.get(col) or {}).get(key)
         if op == "eq" and str(cur).lower() != val.lower() and not (isinstance(cur, bool) and str(cur).lower() == val):
             return False
         if op == "neq" and str(cur) == val:

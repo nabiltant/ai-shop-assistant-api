@@ -378,6 +378,8 @@ def cache_key(intent: Intent, country: str | None) -> str:
              for name, vals in (("b", intent.brands), ("m", intent.must_have), ("x", intent.exclude_brands)) if vals]
     if intent.location and (intent.location.country or intent.location.city):
         extra.append("loc=" + (intent.location.city or intent.location.country or "").lower())
+    if intent.stores:
+        extra.append("s=" + ",".join(sorted(s.lower() for s in intent.stores)))
     return "|".join([key, *extra])  # refinements ("other brands", "in black") never reuse the plain search
 
 

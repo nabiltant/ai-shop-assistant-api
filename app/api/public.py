@@ -1,4 +1,5 @@
-"""Products everybody may see without login (app/core/storefront.py). Only product and offer fields leave this file."""
+"""What everybody may see without login: products (app/core/storefront.py, only product and offer fields leave this
+file) and which optional features are on."""
 
 import uuid
 from typing import Annotated, Literal
@@ -6,6 +7,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel
 
+from app.config import get_settings
 from app.core import storefront
 from app.core.rate_limit import limit_public
 
@@ -55,6 +57,16 @@ class PublicProduct(BaseModel):
     rating: float | None
     review_count: int | None
     offers: list[PublicOffer]
+
+
+class Features(BaseModel):
+    image_search: bool
+
+
+@router.get("/features")
+async def features() -> Features:
+    """What the app may show: optional parts that are turned on here."""
+    return Features(image_search=get_settings().image_search_enabled)
 
 
 @router.get("/products")

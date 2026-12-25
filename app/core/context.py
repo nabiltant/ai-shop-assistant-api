@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 from pydantic import ValidationError
 
-from app.core import fx, ranking
+from app.core import fx, ranking, store_names
 from app.core.schemas import Intent
 from app.db import repo
 from app.db.postgrest import db, eq, in_
@@ -102,6 +102,10 @@ class ConversationContext:
     offer_intent: Intent | None = None
     last_compare: dict | None = None  # metadata.compare of the latest assistant answer (when it was a comparison)
     last_answer: str | None = None  # text of the latest completed assistant message
+    # words that came from a photo or a shop page can be in this conversation (a photo was sent, or an old search with
+    # such words is asked again)
+    untrusted_words: bool = False
+    store_limit: dict = field(default_factory=dict)  # {stores, store_ids} of the search when the user named stores
     loaded: bool = True  # False = loading failed half-way: what the history holds is not known
 
     @property
@@ -116,8 +120,9 @@ class ConversationContext:
     @property
     def has_shop_text(self) -> bool:
         """Text of shop pages (titles, brands, specs ...) may be in this conversation: a search was run in it, so its
-        results, comparisons and every later answer can hold some. Never sent to Hermes (Settings.llm_is_hermes)."""
-        return bool(not self.loaded or self.search or self.results or self.last_compare
+        results, comparisons and every later answer can hold some. The same goes for words read from a photo. Never sent
+        to Hermes (Settings.llm_is_hermes)."""
+        return bool(not self.loaded or self.untrusted_words or self.search or self.results or self.last_compare
                     or any(h.get("type") == "search_answer" or h.get("search_id") for h in self.history))
 
     def prices(self) -> list[float]:
@@ -199,7 +204,8 @@ def _intent(data: dict | None, query: str | None = None) -> Intent | None:
         return None
 
 
-async def _results(search_id: str, currency: str | None = None) -> list[ResultItem]:
+async def _results(search_id: str, currency: str | None = None, named_store: bool = False) -> list[ResultItem]:
+    """`named_store`: the user limited the search to a store, so another store's offer is never shown instead."""
     rows = await db.select("search_results", columns="product_id,best_offer_id,rank,badge,reason",
                            filters={"search_id": eq(search_id)}, order="rank.asc", limit=MAX_RESULTS)
     if not rows:
@@ -213,7 +219,7 @@ async def _results(search_id: str, currency: str | None = None) -> list[ResultIt
             continue
         prod_offers = offers.get(p["id"], [])
         best = next((o for o in prod_offers if o["id"] == r.get("best_offer_id")), None) or \
-            ranking.best_offer(prod_offers) or {}
+            (None if named_store else ranking.best_offer(prod_offers)) or {}
         specs = {str(k): str(v) for k, v in (p.get("specs") or {}).items()}
         out.append(ResultItem(
             rank=int(r.get("rank") or len(out) + 1), product_id=p["id"], title=p.get("title") or "Product",
@@ -239,6 +245,10 @@ async def load(conversation_id: str, *, current: str | None = None, history_limi
         msgs = await db.select("messages", columns="id,role,content,metadata,status,created_at,search_id",
                                filters={"conversation_id": eq(conversation_id)}, order="created_at.desc",
                                limit=40)
+        ctx.untrusted_words = any((m.get("metadata") or {}).get("image") for m in msgs)
+        if not ctx.untrusted_words and len(msgs) >= 40:  # an older one
+            ctx.untrusted_words = bool(await db.select("messages", columns="id", limit=1, filters={
+                "conversation_id": eq(conversation_id), "metadata->>image": eq(True)}))
         complete = [m for m in msgs if m.get("status") == "complete" and m.get("content")]
         hist = list(reversed(complete[:history_limit]))
         if current is not None:  # the message being answered right now
@@ -258,7 +268,9 @@ async def load(conversation_id: str, *, current: str | None = None, history_limi
             ctx.search_intent = _intent(s.get("intent"), s.get("query"))
             if ctx.search_intent:
                 ctx.search_intent.query = s.get("query") or ctx.search_intent.query
-            ctx.results = await _results(s["id"], currency)
+            ctx.store_limit = store_names.saved_limit(s.get("intent"))
+            ctx.results = await _results(s["id"], currency,
+                                         bool(ctx.search_intent and ctx.search_intent.stores))
 
         last = next((m for m in msgs if m.get("role") == "assistant" and m.get("status") == "complete"
                      and m.get("content")), None)
@@ -277,6 +289,9 @@ async def load(conversation_id: str, *, current: str | None = None, history_limi
                 ctx.offer = {"message_id": offer_msg["id"], "state": meta.get("state", "pending"), **offer}
                 ctx.offer_intent = _intent(offer.get("intent") or {k: offer.get(k) for k in (
                     "query", "budget_max", "currency", "category", "must_have", "brands") if offer.get(k) is not None})
+        # "I can't search that store": the product waits for the user's answer ("yes, all stores", "under 50 then")
+        if last and (last.get("metadata") or {}).get("guidance") == "store_unavailable":
+            ctx.offer_intent = _intent(last["metadata"].get("draft")) or ctx.offer_intent
         ctx.loaded = True
     except Exception:  # noqa: BLE001 - memory is best effort
         log.exception("loading conversation context failed")

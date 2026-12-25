@@ -1,6 +1,7 @@
 """Writes assistant messages, streaming into messages.content (batched ~250 ms -> realtime updates).
 
-White-label rule: no assistant text ever names a store, provider or shop domain. The app shows products as
+White-label rule: no assistant text ever names a store, provider or shop domain, except the stores the user named.
+The app shows products as
 "from trusted stores"; offer URLs stay in the offers table.
 """
 
@@ -167,7 +168,8 @@ def no_match_quick_replies(query: str, country: str | None = None) -> list[str]:
 
 
 def template_answer(query: str, ranked: list[Ranked], providers: dict[str, dict] | None = None,
-                    where: str | None = None, currency: str | None = None, tried: dict | None = None) -> str:
+                    where: str | None = None, currency: str | None = None, tried: dict | None = None,
+                    stores_named: list[str] | None = None) -> str:
     """The rule-based research answer. The count is always the REAL number of matches: nothing is padded, and
     a thin result set is reported honestly (the relevance gate drops products that don't match the query).
     When only CLOSE matches exist for a named model, the text says so ("I couldn't find an exact ...")."""
@@ -177,10 +179,11 @@ def template_answer(query: str, ranked: list[Ranked], providers: dict[str, dict]
               "fastest_delivery": "🚚 Fastest delivery", "top_rated": "⭐ Top rated"}
     offers, stores = _coverage(ranked)
     store_word = "trusted store" if stores == 1 else "trusted stores"
+    store_part = f"on **{', '.join(stores_named)}** only" if stores_named else f"from {stores} {store_word}"
     for_you = f" for you in {where}" if where else ""
     close = [r for r in ranked if getattr(r, "tier", 1) == 2]
     exact = len(ranked) - len(close)
-    coverage = f"{_plural(len(ranked), 'product')}, {_plural(offers, 'offer')} from {stores} {store_word}"
+    coverage = f"{_plural(len(ranked), 'product')}, {_plural(offers, 'offer')} {store_part}"
     if close and not exact:
         from app.core import relevance
 
@@ -193,8 +196,8 @@ def template_answer(query: str, ranked: list[Ranked], providers: dict[str, dict]
                  "alternatives."]
     elif len(ranked) < 3:
         match_word = "good match" if len(ranked) == 1 else "good matches"
-        lines = [f"I found {len(ranked)} {match_word} for “{query}”{for_you}: {_plural(offers, 'offer')} from "
-                 f"{stores} {store_word}."]
+        lines = [f"I found {len(ranked)} {match_word} for “{query}”{for_you}: {_plural(offers, 'offer')} "
+                 f"{store_part}."]
     else:
         lines = [f"Here are my top picks for “{query}”{for_you}: {coverage}."]
     for item, r in zip(ranked_payload(ranked, currency=currency)[:4], ranked[:4], strict=False):
@@ -209,13 +212,19 @@ def template_answer(query: str, ranked: list[Ranked], providers: dict[str, dict]
 
 async def stream_answer(message_id: str, query: str, ranked: list[Ranked], providers: dict[str, dict], *,
                         where: str | None = None, language: str | None = None, currency: str | None = None,
-                        tried: dict | None = None) -> str:
-    """`where` = the user's country name ("Morocco"), only ever mentioned generically; never a store."""
+                        tried: dict | None = None, stores_named: list[str] | None = None,
+                        searchable: bool = True) -> str:
+    """`where` = the user's country name ("Morocco"), only ever mentioned generically; never a store. `stores_named`
+    = the stores the user named: the only ones a text may name. `searchable` False = we can not search them at all."""
     s = get_settings()
+    if stores_named and not ranked:
+        text = convo.store_text(convo.STORE_NOTHING if searchable else convo.STORE_UNAVAILABLE, language,
+                                stores_named, query)
+        return await _pump(message_id, _fake_stream(text))
     has_close = any(getattr(r, "tier", 1) == 2 for r in ranked)
     # close matches are worded by the template: the "exact model not found" statement must never be skipped
     # Hermes has tools: titles from shop pages are never sent to it, the template answers
-    if s.llm_enabled and not s.llm_is_hermes and ranked and not has_close:
+    if s.llm_enabled and not s.llm_is_hermes and ranked and not has_close and not stores_named:
         try:
             offers, stores = _coverage(ranked)
             data = json.dumps(ranked_payload(ranked, currency=currency), ensure_ascii=False)
@@ -233,7 +242,7 @@ async def stream_answer(message_id: str, query: str, ranked: list[Ranked], provi
         except Exception as e:  # noqa: BLE001
             log.warning("LLM answer failed, using template: %s", e)
     return await _pump(message_id, _fake_stream(template_answer(query, ranked, where=where, currency=currency,
-                                                                 tried=tried)))
+                                                                 tried=tried, stores_named=stores_named)))
 
 
 # ------------------------------------------------------------------ chat replies
@@ -520,6 +529,13 @@ def research_offer(intent: Intent, title: str, what: str | None = None, content:
     if intent.location and not content:
         what += convo.in_place(intent.location, language)  # "phone case for Pixel 9 Pro in Morocco"
     budget = _BUDGET_WORD[language].format(m=money(intent.budget_max, intent.currency)) if intent.budget_max else ""
+    if intent.stores:  # the text must say where the search is limited to, whoever wrote `content`
+        extras = [m for m in intent.must_have if m.lower() not in what.lower()]
+        full = " ".join([*(b for b in intent.brands if b.lower() not in what.lower()), what]) \
+            + (f" ({', '.join(extras)})" if extras else "")
+        if intent.location and content:
+            full += convo.in_place(intent.location, language)
+        content = convo.store_text(convo.STORE_OFFER, language, intent.stores, full + budget, history)
     if not content:
         options = [t.format(what=what, budget=budget) for t in _OFFER_TEXTS[language]]
         content = pick_variant(options, history)
@@ -529,6 +545,8 @@ def research_offer(intent: Intent, title: str, what: str | None = None, content:
         "exclude_brands": intent.exclude_brands, "intent": intent.model_dump(mode="json"),
         "constraints": convo.constraints_of(intent),  # additive: the app can show chips (budget, colour, place...)
     }
+    if intent.stores:
+        offer["stores"] = list(intent.stores)
     if intent.location:
         offer["location"] = intent.location.model_dump()
     if intent.followup and intent.followup.type == "refine":

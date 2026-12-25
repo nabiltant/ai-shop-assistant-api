@@ -37,14 +37,13 @@ class HermesBusy(HermesError):
     pass
 
 
-def _http() -> httpx.AsyncClient:
-    s = get_settings()
-    return client("hermes", base_url=s.hermes_url.rstrip("/"))
+def _http(url: str | None = None) -> httpx.AsyncClient:
+    base = (url or get_settings().hermes_url).rstrip("/")
+    return client(f"hermes:{base}" if url else "hermes", base_url=base)
 
 
-def _headers(extra: dict | None = None) -> dict:
-    s = get_settings()
-    h = {"Authorization": f"Bearer {s.hermes_api_key}", "Content-Type": "application/json"}
+def _headers(extra: dict | None = None, key: str | None = None) -> dict:
+    h = {"Authorization": f"Bearer {key or get_settings().hermes_api_key}", "Content-Type": "application/json"}
     return h | (extra or {})
 
 
@@ -69,15 +68,17 @@ async def chat(
     session_key: str | None = None,
     idempotency_key: str | None = None,
     on_text: Callable[[str], None] | None = None,
+    endpoint: tuple[str, str, str] | None = None,
 ) -> tuple[str, int]:
-    """Stream one completion. Returns (full text, total tokens)."""
+    """Stream one completion. Returns (full text, total tokens). `endpoint`: (url, key, model) of another Hermes."""
     s = get_settings()
+    url, key, model = endpoint or (s.hermes_url, s.hermes_api_key, s.hermes_model)
     extra = {}
     if session_key:
         extra["X-Hermes-Session-Key"] = session_key[:256]
     if idempotency_key:
         extra["Idempotency-Key"] = idempotency_key[:255]
-    body = {"model": s.hermes_model, "messages": messages, "stream": True,
+    body = {"model": model, "messages": messages, "stream": True,
             "stream_options": {"include_usage": True}}
     parts: list[str] = []
     tokens = 0
@@ -85,8 +86,9 @@ async def chat(
     req_timeout = httpx.Timeout(connect=15, read=120, write=30, pool=30)
     try:
         async with asyncio.timeout(timeout):
-            async with _http().stream("POST", "/v1/chat/completions", json=body, headers=_headers(extra),
-                                      timeout=req_timeout) as r:
+            async with (_http(url) if endpoint else _http()).stream(
+                    "POST", "/v1/chat/completions", json=body, headers=_headers(extra, key),
+                    timeout=req_timeout) as r:
                 if r.status_code == 401:
                     raise HermesAuthError("Hermes rejected HERMES_API_KEY")
                 if r.status_code == 429:

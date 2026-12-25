@@ -32,7 +32,7 @@ and use `src/lib/api.ts`.
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/chat` | `{message, conversation_id?}` → `202 {conversation_id, user_message_id, assistant_message_id}` (never rate-limited). The assistant row always gets `created_at` = user row + 1 ms, so sorting by `created_at` never shows the reply above the message |
+| POST | `/v1/chat` | `{message?, conversation_id?, image?: {data: <base64>, mime}}` (a message or a photo is needed) → `202 {conversation_id, user_message_id, assistant_message_id}` (text is never rate-limited). Errors have one easy sentence in `detail`: 413 photo over 2 MB · 422 bad photo / empty request · 429 too many photos · 503 photo search off (see "Photo search"). The assistant row always gets `created_at` = user row + 1 ms, so sorting by `created_at` never shows the reply above the message |
 | POST | `/v1/messages/{id}/research` | answer a research offer: `{accept: bool}` → `202 {conversation_id, assistant_message_id, search_id \| null}`. 404 not your pending offer · 409 already answered · 429 `daily search limit reached` (free plan, on accept only) |
 | POST | `/v1/messages/{id}/schedule` | answer a schedule proposal: `{accept: bool}` → `200 {schedule_id \| null}` (accept creates the schedule, computes `next_run_at`; 402 free plan limit) |
 | POST | `/v1/searches/{id}/cancel` | stop a running search |
@@ -44,6 +44,7 @@ and use `src/lib/api.ts`.
 | POST | `/v1/admin/providers/{id}/learn` | `X-Admin-Key`: learn / repair one store |
 | GET | `/v1/admin/stats` | `X-Admin-Key`: executor mix (cache / api_anything / hermes), latency, tokens |
 | GET | `/v1/go?url=<offer url>` | JWT. `{"url": <link for the user's country>, "country": "MA" \| null}` (see "Links per country") |
+| GET | `/v1/public/features` | No login. `{"image_search": bool}`: which optional parts are on |
 | GET | `/v1/public/products?country=MA&q=&page=1` | No login. `{items, page, page_size: 12, has_more}` (see "Public products"). 422 bad `country` / `q` / `page` · 429 too many requests |
 | GET | `/v1/public/products/{id}?country=MA` | No login. One product with its offers. 404 unknown or not shown in this country |
 | POST | `/v1/device/heartbeat` | JWT. Smart browsing: `{platform, network, app_version}` → `{ok, active, extractor_version}`; sets `profiles.device_seen_at` (cleared when Wi-Fi-only and `network=cellular`) |
@@ -64,7 +65,8 @@ Simple CRUD (saved products, tracking, notifications, profile) goes **directly f
 | `{"type": "chat", "guidance": "clarify", "clarify": {"term", "question", "options": [{"label", "query"}], "skip": {"label", "query"}, "step", "max_steps": 2, "kind": "options" \| "budget", "lang", "original", "collected": {"budget"?, "currency"?, "query"?, "must_have"?, "recipient"?}, "parent", "repeats"}, "quick_replies": [...]}` | a vague word ("oil", "charger", "case", "cable"...), a broad category ("laptop", "phone", "shoes", "headphones", "tv") or a gift request: ONE clarifying question with tappable options that are real product phrases (the last quick reply is "Just search") | none: the user's next message / quick-reply tap is resolved against the pending clarification (option, free text like "for my toyota diesel", "any", "you decide", "why?", a budget) and becomes a `research_offer` for the refined phrase (max 2 clarifying turns, see `app/core/dialogue.py`, `app/core/ambiguity.py`) |
 | `{"type": "chat", "action": {"kind": "track", "product_id": "<uuid>"}, "quick_replies": [...]}` | "Track price" / "alert me when it drops" after a research: the app can highlight / open the Track button of that product (text: "Tap **Track** on …") | optional: the app tracks `product_id` like the card's Track button |
 | `{"type": "chat", "compare": {...}, "quick_replies": [...]}` | "Compare top 2 / top 3 / 1 and 3" after a research: a short text + **structured data for a comparison table with images** (shape below) | the app renders `compare`; the text is the intro + verdict |
-| `{"type": "research_offer", "state": "pending", "offer": {"query", "title", "budget_max", "currency", "category", "must_have": [], "brands": [], "exclude_brands": [], "refines"?: "cheaper", "intent": {...}}}` | the message is about a product, or refines the previous research ("cheaper options", "other brands", …) | `POST /v1/messages/{id}/research` → `state` becomes `accepted` (+ `search_id`) or `declined` |
+| `{"type": "research_offer", "state": "pending", "offer": {"query", "title", "budget_max", "currency", "category", "must_have": [], "brands": [], "exclude_brands": [], "stores"?: ["Amazon"], "refines"?: "cheaper", "intent": {...}}}` | the message is about a product, or refines the previous research ("cheaper options", "other brands", …) | `POST /v1/messages/{id}/research` → `state` becomes `accepted` (+ `search_id`) or `declined` |
+| `{"type": "chat", "guidance": "store_unavailable", "stores": ["Best Buy"], "draft": {...}, "quick_replies": ["Search all stores"]}` | the user named only stores we can not search (see "Named stores") | "yes" or the quick reply → an offer for all stores |
 | `{"type": "schedule_confirm", "state": "pending", "schedule": {title, prompt, frequency, time_of_day, days_of_week, cron_expression, timezone}}` | recurring request | `POST /v1/messages/{id}/schedule` → `state` `accepted` (+ `schedule_id`) or `declined` |
 | `{"type": "search_answer", "quick_replies"?: ["Which is best?", "Compare top 2", "Cheaper options", "Track price"]}` | the NEW assistant message inserted when a research offer is accepted (has `search_id`, starts `streaming` with "Researching…") | live research (below); every quick reply is understood as a follow-up |
 
@@ -99,7 +101,7 @@ Declining a research offer inserts a short `chat` reply. White-label: no assista
 progress line ever names a store or domain ("Scanning 4 trusted stores…", "Comparing 12 offers…").
 New, optional fields (old apps can ignore them): the follow-up types `feedback` and `rated` (LLM `followup.type`; no new metadata keys),
 `chat.action`, `offer.exclude_brands`, `offer.refines`
-(`cheaper | budget | brands | exclude | must_have | more | premium`, only on refinement offers),
+(`cheaper | budget | brands | exclude | must_have | more | premium | location | stores`, only on refinement offers),
 `offer.intent.language` (ISO 639-1 of the user's message; the answer is written in it). With an LLM configured,
 `chat.quick_replies` are written by the model in the user's language, and `research_offer` / `schedule_confirm`
 texts are the model's own words (same metadata).
@@ -164,6 +166,34 @@ delivery, rating, reviews, key specs and badge) and the latest research offer th
 Refinements keep `query` / `title` = the original product; the store agents search for
 `brands + query + must_have` and the search cache key includes brands / must-have / excluded brands.
 
+### Named stores ("the phone with the best camera in Amazon")
+`app/core/store_names.py` reads the store from the user's own message (the chat model returns the product phrase only).
+- `offer.stores` / `intent.stores` hold the display names. Only these stores are searched and shown: no other shops, no
+  exploring, no Shopify, no wider search with others, and offers of other stores in the shared catalog are left out.
+- "cheaper" and other follow-ups keep the store, "what about ebay?" changes it, "search all stores" removes it. A new
+  product starts free again. A store named before a clarifying question is remembered.
+- A store we can not search ("Best Buy" when it is not in `providers`, "noon.com") is said plainly, nothing is searched.
+  Nothing found there: said plainly too (`guidance: "store_empty"`), with "Search all stores".
+- **For the app:** the `search_answer` message of such a search has `metadata.stores` (names) and `metadata.store_ids`
+  (= `offers.provider_id`) from its insert on; a `compare` answer about it has them too. Show only offers of these stores.
+- Names on no list only count as a web address or as "the X store / website" ("a hoodie from Stranger Things" is no store).
+  "amazon echo dot", "made in China" or "shoes from Nike" are not stores. "Not on amazon" does not exclude Amazon yet.
+
+### Photo search
+Off by default (`IMAGE_SEARCH`). `app/core/photo_search.py`: one Hermes call turns the photo into a short product phrase,
+the user's note adds a store, place, budget or colour, and the result is a normal `research_offer`.
+- **The photo is not kept:** it lives in the memory of the API process until the call ends. It never goes to the database,
+  the queue (Redis keeps jobs on disk, arq logs arguments) or the logs. The user's row only has `metadata.image: true`.
+  Hermes itself may keep its sessions: turn that off, or clean them, on the Hermes server.
+- **The answer is untrusted:** only 1-10 words of letters, digits, spaces and `.+-` are accepted, never a link. The search
+  is marked `intent.shop_text`, so Hermes never gets these words, and a conversation that had a photo is answered by the
+  rules, not by Hermes. The same when the user sends the words of such a search again in another chat or a schedule.
+- **Needs a second Hermes profile without tools:** the photo itself can hold text that tells the model to use its terminal.
+  Photo search stays off until `HERMES_VISION_URL` and `HERMES_VISION_API_KEY` are set and differ from the main ones.
+- **Limits:** a request without a Bearer token is refused before its body is read, a body above about 2.8 MB before it is
+  parsed. 2 MB per photo, the first bytes must fit the type, 2 open photos per user, `IMAGE_SEARCH_PER_DAY` (20) per user
+  and `IMAGE_SEARCH_TOTAL_PER_DAY` (500) for all users (counted in the API process, start again after a restart).
+
 ### What the app subscribes to after accepting a research offer
 1. `messages` where `conversation_id=eq.<id>`: the new `search_answer` message goes `streaming → complete`.
 2. `searches` where `id=eq.<search_id>`: `status`, `progress` (0–100), `providers`.
@@ -183,6 +213,9 @@ app/
   core/
     agent.py         LLM conversational agent: one JSON call per chat turn (chat | research | schedule | answer)
     intent.py        intent: chat | research | schedule | answer (rule-based classifier, the fallback)
+    store_names.py   stores the user names in a message
+    photo_search.py  a photo -> a product phrase (one Hermes call), limits
+    body_limit.py    refuses a too big chat request early
     smalltalk.py     rule-based small talk + user memory (name, country, likes), steers back to shopping
     lang.py          rough language detection for rule-based replies + country names
     regions.py       which stores a user gets (country -> ordered store regions)

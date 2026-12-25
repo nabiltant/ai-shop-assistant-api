@@ -245,7 +245,8 @@ class FollowUp(BaseModel):
     type: FollowUpType
     refs: list[int] = Field(default_factory=list)
     feature: str | None = None
-    change: str | None = None  # refine: cheaper | budget | brands | exclude | must_have | more | premium | location
+    change: str | None = None  # refine: cheaper | budget | brands | exclude | must_have | more | premium |
+    # location | stores
 
 
 class Location(BaseModel):
@@ -269,6 +270,8 @@ class Intent(BaseModel):
     country: str | None = None
     language: str | None = None  # user's language ("en", "fr", "ar", ...): answers are written in it
     location: Location | None = None  # additive: where the product must be available (a constraint, not a product)
+    stores: list[str] = Field(default_factory=list)  # stores the user named: only these are searched (store_names.py)
+    shop_text: bool = False  # the search words come from a shop page or a photo: never sent to Hermes
     mode: QueryMode = "broad"  # additive: set by app/core/relevance.query_mode (see app/core/ranking)
     schedule: ScheduleDraft | None = None
     followup: FollowUp | None = Field(default=None, exclude=True)  # never stored with the intent
@@ -392,9 +395,15 @@ RESULT_MODELS: dict[str, type[BaseModel]] = {
 
 
 # ---------------------------------------------------------------- API bodies
+class ChatImage(BaseModel):
+    data: str  # base64, no "data:" prefix
+    mime: Literal["image/jpeg", "image/png", "image/webp"]
+
+
 class ChatRequest(BaseModel):
     conversation_id: UUID | None = None
-    message: str = Field(min_length=1, max_length=2000)
+    message: str = Field(default="", max_length=2000)
+    image: ChatImage | None = None
 
 
 class ChatResponse(BaseModel):

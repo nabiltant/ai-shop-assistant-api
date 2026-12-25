@@ -3,12 +3,15 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api import admin, chat, device, health, links, messages, public, schedules, searches
 from app.config import get_settings
-from app.core import fx
+from app.core import fx, photo_search
+from app.core.body_limit import ChatBodyLimit
 from app.core.http import close_all
 from app.db.postgrest import DBError
 from app.workers import queue
@@ -27,14 +30,20 @@ async def lifespan(app: FastAPI):
     if not s.supabase_url or not s.supabase_service_role_key:
         log.warning("SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY missing: database calls will fail")
     loops.append(asyncio.create_task(fx.ensure_fresh()))  # live exchange rates, without delaying startup
+    if s.image_search and not s.image_search_enabled:
+        log.warning("photo search stays off: HERMES_VISION_URL and HERMES_VISION_API_KEY must be set, and be different "
+                    "from HERMES_URL and HERMES_API_KEY")
     yield
     for t in loops:
         t.cancel()
+    await photo_search.close()
     await queue.close()
     await close_all()
 
 
 app = FastAPI(title="AI Shop Assistant API", version="0.1.0", lifespan=lifespan)
+
+app.add_middleware(ChatBodyLimit)  # before CORS: its answers get the CORS headers too
 
 _settings = get_settings()
 if _settings.cors_origins:
@@ -44,6 +53,21 @@ if _settings.cors_origins:
         allow_methods=["GET", "POST", "PATCH", "DELETE"],
         allow_headers=["Authorization", "Content-Type"],
     )
+
+
+@app.exception_handler(RequestValidationError)
+async def bad_request(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """The chat shows `detail` to the user: one easy sentence. The default answer also repeats the input (the photo)."""
+    if request.url.path != "/v1/chat":
+        return await request_validation_exception_handler(request, exc)
+    where = {str(part) for e in exc.errors() for part in e.get("loc", ())}
+    if "image" in where:
+        detail = photo_search.BAD_IMAGE
+    elif "message" in where:
+        detail = "The message must be text with 2000 characters or less."
+    else:
+        detail = "The request is not valid."
+    return JSONResponse(status_code=422, content={"detail": detail})
 
 
 @app.exception_handler(DBError)

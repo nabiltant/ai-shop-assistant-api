@@ -5,12 +5,26 @@ Every job has the arq signature `async def job(ctx, **kwargs)`.
 
 import asyncio
 import logging
+import re
 from datetime import UTC, datetime, timedelta
 
 from app.agent import hermes_budget, onboard
 from app.agent import setup as agent_setup
 from app.config import get_settings
-from app.core import agent, convo, dialogue, followup, fx, matching, offers, ranking, smalltalk, writer
+from app.core import (
+    agent,
+    convo,
+    dialogue,
+    followup,
+    fx,
+    matching,
+    offers,
+    photo_search,
+    ranking,
+    smalltalk,
+    store_names,
+    writer,
+)
 from app.core import context as context_mod
 from app.core import intent as intent_mod
 from app.core import lang as lang_mod
@@ -47,6 +61,12 @@ async def process_chat_turn(
         await _maybe_onboard(profile, currency)
         ctx = await context_mod.load(conversation_id, current=message, history_limit=24, currency=currency)
 
+        # "Search again" sends the words of an old search: when they come from a photo or a shop page, Hermes must not
+        # get them (not now, and not from the history in a later turn)
+        said = [message, *(str(h["content"]) for h in ctx.history if h.get("role") == "user")]
+        if not ctx.untrusted_words and await _repeats_untrusted_search(user_id, said):
+            ctx.untrusted_words = True
+
         # user memory: what the user tells us (name, country, likes) is remembered across conversations
         stored = profile.get("memory") if isinstance(profile.get("memory"), dict) else {}
         facts = smalltalk.extract_facts(message)
@@ -58,6 +78,16 @@ async def process_chat_turn(
         if lex.is_refresh_request(message) and ctx.search_intent:  # "Refresh results": a forced new research offer
             await _write_refresh_offer(ctx, country, assistant_message_id)
             return
+
+        # a store named in the user's own words ("... in Amazon"): it is read here, because the chat model returns the
+        # product phrase only; everything after this sees the message without the store words
+        ask = await _read_stores(message, ctx)
+        if ask.alone and await _write_store_turn(ask, ctx, country, currency, smalltalk.reply_language(message),
+                                                 assistant_message_id):
+            return
+        stores = _StoreWish.of(ask, ctx, await _providers())
+        if ask.text.strip():
+            message = ask.text
 
         # the whole conversation decides what this message is (app/core/convo.py): a typed yes / no to the pending
         # offer, a place with no product ("In Morocco"), a bare "yes" with nothing pending ...
@@ -85,7 +115,7 @@ async def process_chat_turn(
                     new = smalltalk.merge_memory(memory, turn.memory)
                     if new != memory:
                         await repo.save_memory(user_id, new)
-                await _write_agent_turn(turn, ctx, profile, message, assistant_message_id, conversation_id)
+                await _write_agent_turn(turn, ctx, profile, message, assistant_message_id, conversation_id, stores)
                 return
             except Exception as e:  # noqa: BLE001 - the rules always answer
                 log.warning("LLM agent failed, using rules: %s", e)
@@ -120,12 +150,16 @@ async def process_chat_turn(
             intent = _resolved_intent(intent, resolved, request, currency, country, language)
 
         if intent.kind == "schedule" and intent.schedule:
-            await _write_schedule(intent.schedule, profile, assistant_message_id)
+            await _write_schedule(intent.schedule, profile, assistant_message_id, stores=stores.asked)
             return
 
         if intent.kind == "answer" and ctx.results:
+            if stores.differs(ctx.base_intent):  # "is it cheaper on amazon?": the results are from other stores
+                await _write_store_offer(stores.asked, ctx, country, language, assistant_message_id)
+                return
             # a question about the previous research: answered from the stored results, no new research
             content, metadata = followup.answer(intent, ctx, currency)
+            metadata = _with_store_limit(metadata, ctx)
             await writer.set_message(assistant_message_id, status="complete", content=content, metadata=metadata)
             return
 
@@ -161,6 +195,9 @@ async def process_chat_turn(
         intent.kind = "research"
         intent.language = language
         _attach_location(intent, route.location or resolved_location(resolved), state)
+        left_out = await _limit_to_stores(intent, stores, ctx, country, assistant_message_id)
+        if left_out is None:
+            return
         if intent.followup and intent.followup.type == "refine" and base:
             # refinement of the previous research / offer: same product, changed budget / brands / features
             intent.query = intent.query or base.query
@@ -183,11 +220,213 @@ async def process_chat_turn(
                     content = _corrected_note(title, corrected) + content
                     metadata["offer"]["corrected_from"] = corrected
                 content += dialogue.budget_note(intent.query, message, bool(intent.budget_max), currency, language)
+        content += left_out
         await writer.set_message(assistant_message_id, status="complete", content=content, metadata=metadata)
     except Exception:
         log.exception("chat turn failed")
         await writer.set_message(assistant_message_id, status="error",
                                  content="Sorry, I couldn't process that. Please try again.")
+
+
+# ------------------------------------------------------------------ stores the user named (app/core/store_names.py)
+async def _providers() -> list[dict]:
+    try:
+        return await repo.providers()
+    except Exception:  # noqa: BLE001 - the well-known names still work
+        log.exception("loading the stores failed")
+        return []
+
+
+def _with_store_limit(metadata: dict, ctx: context_mod.ConversationContext) -> dict:
+    """A comparison of store-limited results: the app must not show offers of other stores in it either."""
+    return {**metadata, **ctx.store_limit} if metadata.get("compare") else metadata
+
+
+async def _read_stores(message: str, ctx: context_mod.ConversationContext) -> store_names.Ask:
+    last = ctx.history[-1] if ctx.history else {}
+    # "yes" to "Do you want me to search all stores?"
+    if last.get("guidance") in ("store_unavailable", "store_empty") and convo.typed_reply(message) == "accept":
+        return store_names.Ask("", clear=True, alone=True)
+    return store_names.read(message, await _providers(),
+                            bare=ctx.base_intent is not None or bool(last.get("clarify")))
+
+
+class _StoreWish:
+    """The stores of this turn. `asked`: named in this message ([] = "all stores"), None = nothing said.
+    `carried`: named while the assistant was still asking about the product ("a phone on amazon" -> "Which one?")."""
+
+    def __init__(self, asked: list[str] | None = None, carried: list[str] | None = None):
+        self.asked, self.carried = asked, carried or []
+
+    @classmethod
+    def of(cls, ask: store_names.Ask, ctx: context_mod.ConversationContext, providers: list[dict]) -> "_StoreWish":
+        if ask.clear or ask.stores:
+            return cls(ask.stores)
+        turns = 0
+        for h in reversed(ctx.history):
+            if h.get("role") == "assistant":
+                if h.get("type") not in (None, "chat") or h.get("guidance") == "store_unavailable":
+                    break  # an offer or an answer ended that request
+            elif h.get("role") == "user":
+                said = store_names.read(str(h.get("content") or ""), providers)
+                turns += 1
+                if said.clear or said.stores or turns >= 3:
+                    return cls(None, said.stores)
+        return cls()
+
+    def differs(self, base: Intent | None) -> bool:
+        before = {s.lower() for s in base.stores} if base else set()
+        return bool(self.asked) and {s.lower() for s in self.asked} != before
+
+
+async def _limit_to_stores(intent: Intent, wish: _StoreWish, ctx: context_mod.ConversationContext,
+                           country: str | None, assistant_message_id: str) -> str | None:
+    """Puts the stores of this request into the intent. Returns a sentence about stores we can not search ("" = none),
+    or None when there is no other one: then the message that says so is already written."""
+    if ctx.untrusted_words:  # any words here can come from the photo, through our earlier answers
+        intent.shop_text = True
+    base = ctx.base_intent
+    same = bool(base and ((intent.followup and intent.followup.type == "refine")
+                          or lex.same_product(intent.query, base.query)))
+    if wish.asked is not None:
+        intent.stores = list(wish.asked)
+    else:  # "cheaper" after a search on Amazon stays on Amazon; a new product is free again
+        intent.stores = wish.carried or (list(base.stores) if same else [])
+    if not intent.stores:
+        return ""
+    place = intent.location.country if intent.location and intent.location.country else country
+    ids, missing = store_names.resolve(intent.stores, await _providers(), place)
+    if ids:
+        intent.stores = [s for s in intent.stores if s not in missing]
+        return " " + convo.store_text(convo.STORE_LEFT_OUT, intent.language, missing) if missing else ""
+    what = intent_mod.pretty(intent.query)
+    await writer.set_message(
+        assistant_message_id, status="complete",
+        content=convo.store_text(convo.STORE_UNAVAILABLE, intent.language, intent.stores, what),
+        metadata={**writer.chat_metadata(intent.currency), **convo.store_empty_metadata(intent.language),
+                  "guidance": "store_unavailable", "stores": intent.stores, "draft": intent.model_dump(mode="json")})
+    await _supersede_pending(convo.build_state(ctx, country), assistant_message_id)
+    return None
+
+
+async def _write_store_offer(stores: list[str], ctx: context_mod.ConversationContext, country: str | None,
+                             language: str, assistant_message_id: str) -> None:
+    """The current product again, now only at `stores` ([] = at all stores)."""
+    intent = ctx.base_intent.model_copy(deep=True)
+    intent.kind, intent.country = "research", country
+    if language != "en":  # a short text like "ebay?" looks English: then the language of the request stays
+        intent.language = "fr" if language == "ary" else language
+    else:
+        language = intent.language or "en"
+    intent.followup = FollowUp(type="refine", change="stores")
+    left_out = await _limit_to_stores(intent, _StoreWish(stores), ctx, country, assistant_message_id)
+    if left_out is None:
+        return
+    what = intent_mod.pretty(intent.query)
+    text = None if intent.stores else convo.store_text(convo.ALL_STORES_OFFER, language, [], what)
+    content, metadata = writer.research_offer(intent, intent_mod.offer_title(intent.query), what, content=text,
+                                              history=ctx.history)
+    await writer.set_message(assistant_message_id, status="complete", content=content + left_out, metadata=metadata)
+    await _supersede_pending(convo.build_state(ctx, country), assistant_message_id)
+
+
+async def _write_store_turn(ask: store_names.Ask, ctx: context_mod.ConversationContext, country: str | None,
+                            currency: str, language: str, assistant_message_id: str) -> bool:
+    """A message that is only about the store ("only on Amazon", "search all stores"): never a product. False = it says
+    nothing we can use (all stores, and no product yet)."""
+    last = ctx.history[-1] if ctx.history and ctx.history[-1].get("role") == "assistant" else {}
+    asking = isinstance(last.get("clarify"), dict) or last.get("guidance") == "need_product"
+    if not asking and ctx.base_intent is not None and ctx.base_intent.query.strip():
+        await _write_store_offer(ask.stores, ctx, country, language, assistant_message_id)
+        return True
+    if not ask.stores:
+        return False
+    if isinstance(last.get("clarify"), dict):  # our question about the product is still open: ask it again
+        c = last["clarify"]
+        quick = [o["label"] for o in c.get("options") or []] + [(c.get("skip") or {}).get("label")]
+        await writer.set_message(
+            assistant_message_id, status="complete",
+            content=convo.store_text(convo.STORE_NOTED, language, ask.stores)
+            + str(c.get("question") or last.get("content") or ""),
+            metadata={"type": "chat", "guidance": "clarify", "clarify": c,
+                      "quick_replies": [q for q in quick if q][:10]})
+        return True
+    meta = {**writer.chat_metadata(currency), "guidance": "need_product"}
+    if isinstance(last.get("location"), dict):
+        meta["location"] = last["location"]
+    await writer.set_message(assistant_message_id, status="complete", metadata=meta,
+                             content=convo.store_text(convo.STORE_NEED_PRODUCT, language, ask.stores))
+    return True
+
+
+# ------------------------------------------------------------------ photo search
+async def _repeats_untrusted_search(user_id: str, texts: list[str]) -> bool:
+    """Does a text repeat the words of a search of this user that came from a photo or a shop page? A phrase of 3+ words
+    also counts inside a longer text ("Find black leather backpack")."""
+    def norm(text: object) -> str:
+        return " ".join(re.findall(r"\w+", str(text or "").casefold()))
+
+    try:
+        rows = await db.select("searches", columns="query", order="created_at.desc", limit=1000,
+                               filters={"user_id": eq(user_id), "intent->>shop_text": eq(True)})
+    except Exception as e:  # noqa: BLE001 - not known: then the rules answer
+        log.warning("reading the photo searches failed: %s", type(e).__name__)
+        return True
+    mine = [norm(t) for t in texts]
+    return any(q and any(q == t or (len(q.split()) >= 3 and f" {q} " in f" {t} ") for t in mine)
+               for q in {norm(r.get("query")) for r in rows})
+
+
+async def process_photo_turn(image: bytes, mime: str, *, conversation_id: str, user_id: str, note: str,
+                             assistant_message_id: str) -> None:
+    """A photo -> a research offer for the product it shows. Runs in the API process (app/core/photo_search.py), not in
+    the queue. Built by rules: what was read from a photo never goes to a chat model."""
+    try:
+        phrase = await photo_search.describe(image, mime)
+        del image
+        if phrase and lex.extract_product(phrase).verdict in ("no", "empty"):  # "girls", "Morocco"
+            phrase = None
+        if not phrase:
+            await writer.set_message(assistant_message_id, status="complete", content=photo_search.NO_PRODUCT,
+                                     metadata={"type": "chat", "guidance": "no_product", "quick_replies": []})
+            return
+        await fx.ensure_fresh()
+        profile = await repo.get_profile(user_id)
+        currency, country = profile.get("currency") or "EUR", profile.get("country")
+        ctx = await context_mod.load(conversation_id, current=note or None, history_limit=24, currency=currency)
+        state = convo.build_state(ctx, country)
+        sig = intent_mod.Signals(phrase)
+        intent = Intent(kind="research", query=phrase, category=sig.category, brands=sig.brands, currency=currency,
+                        country=country, language=lang_mod.detect(note), shop_text=True)
+        # the note is the user's own text: a store, a place, a budget, a colour ...
+        ask = store_names.read(note, await _providers(), bare=True)
+        rest = ask.text
+        place = lex.extract_location(rest) if rest else None
+        if place:
+            intent.location = Location.model_validate(place)
+            rest = lex.strip_location(rest)
+        change = followup.detect(rest, context_mod.ConversationContext(offer_intent=intent)) if rest else None
+        if change and change.kind == "research":
+            intent = change
+            intent.followup = None
+        intent_mod.set_mode(intent)
+        left_out = await _limit_to_stores(intent, _StoreWish.of(ask, ctx, await _providers()), ctx, country,
+                                          assistant_message_id)
+        if left_out is None:
+            return
+        content, metadata = writer.research_offer(intent, intent_mod.offer_title(phrase), intent_mod.pretty(phrase),
+                                                  history=ctx.history)
+        await writer.set_message(assistant_message_id, status="complete", content=content + left_out, metadata=metadata)
+        await _supersede_pending(state, assistant_message_id)
+    except asyncio.CancelledError:  # the API is stopping
+        await writer.set_message(assistant_message_id, status="error", content=photo_search.FAILED)
+        raise
+    except photo_search.DescribeError as e:
+        log.warning("photo search: %s", e)
+        await writer.set_message(assistant_message_id, status="error", content=photo_search.FAILED)
+    except Exception as e:  # noqa: BLE001 - no traceback: it could show the call with the photo
+        log.error("photo turn failed: %s", type(e).__name__)
+        await writer.set_message(assistant_message_id, status="error", content=photo_search.FAILED)
 
 
 def resolved_location(turn: "dialogue.Turn | None") -> dict | None:
@@ -369,7 +608,8 @@ async def _already_researched(conversation_id: str, intent) -> dict | None:
         if (old.get("budget_max") or None) != (intent.budget_max or None):
             continue
         if norm(old.get("must_have")) != norm(intent.must_have) or \
-                norm(old.get("exclude_brands")) != norm(intent.exclude_brands):
+                norm(old.get("exclude_brands")) != norm(intent.exclude_brands) or \
+                norm(old.get("stores")) != norm(intent.stores):
             continue
         if intent.brands and old.get("brands") and norm(old.get("brands")) != norm(intent.brands):
             continue
@@ -392,7 +632,8 @@ async def _reuse_research(conversation_id: str | None, intent, assistant_message
             assistant_message_id, status="complete", search_id=old["id"],
             content=(f"You already looked at **{title}** {_ago(old.get('completed_at') or old.get('created_at'))}: "
                      "here are those results again. Want me to refresh them?"),
-            metadata={"type": "search_answer", "reused": True, "quick_replies": list(_REUSE_QUICK)})
+            metadata={"type": "search_answer", "reused": True, "quick_replies": list(_REUSE_QUICK),
+                      **store_names.saved_limit(old.get("intent"))})
         return True
     except Exception:  # noqa: BLE001 - never block the chat on the dedupe
         log.exception("research reuse check failed")
@@ -407,7 +648,7 @@ async def _write_refresh_offer(ctx: context_mod.ConversationContext, country: st
     ex = lex.extract_product(intent.query)
     title = ex.title if ex.verdict == "yes" and ex.title else intent_mod.offer_title(intent.query)
     content = f"Sure, I'll look again for **{title}** with fresh prices. Shall I start the research?"
-    _, metadata = writer.research_offer(intent, title, title, content=content)
+    content, metadata = writer.research_offer(intent, title, title, content=content)
     metadata["offer"]["force"] = True
     await writer.set_message(assistant_message_id, status="complete", content=content, metadata=metadata)
 
@@ -432,7 +673,21 @@ async def _write_smalltalk(reply: smalltalk.Reply, ctx: context_mod.Conversation
                              metadata={"type": "chat", "quick_replies": quick})
 
 
-async def _write_schedule(d, profile: dict, assistant_message_id: str, content: str | None = None) -> None:
+async def _write_schedule(d, profile: dict, assistant_message_id: str, content: str | None = None,
+                          stores: list[str] | None = None) -> None:
+    providers = await _providers() if stores else []
+    if stores and not store_names.resolve(stores, providers)[0]:  # it could never find anything
+        language = lang_mod.detect(d.prompt)
+        draft = Intent(query=d.title, stores=stores, language=language, currency=profile.get("currency") or "EUR")
+        await writer.set_message(
+            assistant_message_id, status="complete",
+            content=convo.store_text(convo.STORE_UNAVAILABLE, language, stores, d.title),
+            metadata={"type": "chat", **convo.store_empty_metadata(language), "guidance": "store_unavailable",
+                      "stores": stores, "draft": draft.model_dump(mode="json")})
+        return
+    if stores and not store_names.read(d.prompt, providers).stores:
+        d.prompt = f"{d.prompt} (only on {' and '.join(stores)})"  # run_schedule reads the store from the prompt
+        content = None  # the model's text may say something else
     when = "every day" if d.frequency == "daily" else "every " + ", ".join(_WEEKDAYS[i] for i in d.days_of_week)
     await writer.set_message(
         assistant_message_id, status="complete",
@@ -443,13 +698,15 @@ async def _write_schedule(d, profile: dict, assistant_message_id: str, content: 
 
 
 async def _write_agent_turn(turn: agent.AgentTurn, ctx: context_mod.ConversationContext, profile: dict,
-                            message: str, assistant_message_id: str, conversation_id: str | None = None) -> None:
+                            message: str, assistant_message_id: str, conversation_id: str | None = None,
+                            stores: "_StoreWish | None" = None) -> None:
     """Same message shapes as the rule-based path; the text is the agent's own reply."""
     currency = profile.get("currency") or "EUR"
     reply = writer.scrub_stores(turn.reply)
     intent = turn.intent
+    stores = stores or _StoreWish()
     if turn.kind == "schedule" and intent and intent.schedule:
-        await _write_schedule(intent.schedule, profile, assistant_message_id, content=reply)
+        await _write_schedule(intent.schedule, profile, assistant_message_id, content=reply, stores=stores.asked)
         return
     if turn.clarify:  # the model asks a clarifying question (same message shape as the rule-based dialogue)
         await writer.set_message(assistant_message_id, status="complete", content=reply,
@@ -486,11 +743,15 @@ async def _write_agent_turn(turn: agent.AgentTurn, ctx: context_mod.Conversation
             return
         if ex.verdict == "yes" and ex.phrase:
             intent.query = ex.phrase
+        left_out = await _limit_to_stores(intent, stores, ctx, intent.country, assistant_message_id)
+        if left_out is None:
+            return
         if not (intent.followup and intent.followup.type == "refine") and conversation_id and \
-                await _reuse_research(conversation_id, intent, assistant_message_id):
+                await _reuse_research(conversation_id, intent, assistant_message_id):  # compares the stores too
             return
         title = turn.title or (ex.title if ex.verdict == "yes" and ex.title else intent_mod.offer_title(intent.query))
-        _, metadata = writer.research_offer(intent, title, intent_mod.pretty(intent.query), content=reply)
+        reply, metadata = writer.research_offer(intent, title, intent_mod.pretty(intent.query), content=reply)
+        reply += left_out
         if turn.corrected_from:
             metadata["offer"]["corrected_from"] = turn.corrected_from
         await writer.set_message(assistant_message_id, status="complete", content=reply, metadata=metadata)
@@ -498,11 +759,15 @@ async def _write_agent_turn(turn: agent.AgentTurn, ctx: context_mod.Conversation
             await _supersede_pending(state, assistant_message_id)
         return
     if turn.kind == "answer" and intent and ctx.results:
+        if stores.differs(ctx.base_intent):
+            await _write_store_offer(stores.asked, ctx, profile.get("country"), turn.language, assistant_message_id)
+            return
         _, metadata = followup.answer(intent, ctx, currency)  # keeps e.g. the track action of the rule path
         if metadata.get("type") != "chat":  # the agent answered itself (the rules would have offered research)
             metadata = {"type": "chat", "quick_replies": followup.followup_quick_replies()}
         if turn.quick_replies:
             metadata = {**metadata, "quick_replies": turn.quick_replies}
+        metadata = _with_store_limit(metadata, ctx)
         await writer.set_message(assistant_message_id, status="complete", content=reply, metadata=metadata)
         return
     quick = turn.quick_replies or (followup.followup_quick_replies() if ctx.has_results
@@ -541,20 +806,30 @@ async def run_schedule(ctx, *, schedule_id: str, manual: bool = False) -> None:
         conv_id = await _conversation_for_schedule(schedule)
         # the saved text can hold a shop title or anything else: it never goes to Hermes, which has tools
         use_llm = not get_settings().llm_is_hermes
-        intent = await intent_mod.parse(schedule["prompt"], currency=profile.get("currency") or "EUR",
+        prompt = schedule["prompt"]
+        ask = store_names.Ask(prompt)
+        if not schedule.get("product_id"):  # else the prompt holds a shop's title
+            ask = store_names.read(prompt, await _providers())
+        intent = await intent_mod.parse(ask.text or prompt, currency=profile.get("currency") or "EUR",
                                         country=profile.get("country"), use_llm=use_llm)
         intent.kind = "research"
+        intent.stores = ask.stores
         if schedule.get("product_id") and not intent.query:
             p = await db.select_one("products", columns="title", filters={"id": eq(schedule["product_id"])})
             intent.query = p["title"] if p else schedule["title"]
-        # made from a product: the search words are its shop title, so no store may be asked through Hermes
-        stored = intent.model_dump(mode="json") | ({"shop_text": True} if schedule.get("product_id") else {})
+        # made from a product: the search words are its shop title, so no store may be asked through Hermes. The same
+        # for the words of a photo
+        stored = intent.model_dump(mode="json") | ({"shop_text": True} if (
+            schedule.get("product_id")
+            or await _repeats_untrusted_search(schedule["user_id"], [prompt, intent.query])) else {})
+        limit = store_names.limit(intent, await _providers(), profile)
+        stored |= limit
 
         _, msg = await repo.insert_pair(  # assistant row strictly after the system row (created_at + 1 ms)
             {"conversation_id": conv_id, "user_id": schedule["user_id"], "role": "system",
              "content": f"Scheduled run: {schedule['prompt']}"},
             {"conversation_id": conv_id, "user_id": schedule["user_id"], "role": "assistant", "status": "pending",
-             "content": ""},
+             "content": "", **({"metadata": {"type": "search_answer", **limit}} if limit else {})},
         )
         search = (await db.insert("searches", {
             "user_id": schedule["user_id"], "conversation_id": conv_id, "query": intent.query,

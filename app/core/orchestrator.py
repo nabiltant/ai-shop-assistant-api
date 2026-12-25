@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from app.config import get_settings
 from app.core import (
     categories,
+    convo,
     device_fetch,
     fx,
     matching,
@@ -163,11 +164,13 @@ class SearchRun:
         self.providers_by_id = {p["id"]: p for p in self.providers}
         self.message_id = assistant_message_id
         self.intent = Intent.model_validate({**(search.get("intent") or {}), "query": search["query"]})
-        # a store named in the request ("hybrid book from amazon"): only that store is searched, its words leave the
-        # query (app/core/store_names.py)
-        clean_q, self.named_stores = store_names.detect(self.intent.query, providers, profile.get("country"))
-        if self.named_stores:
-            self.intent.query = clean_q
+        # stores the user named: only these are searched and shown. The chat turn puts them in the intent; the query is
+        # read too (searches stored before that, scheduled ones), but never one that comes from a photo or a shop page
+        self.stores: list[str] = list(self.intent.stores)
+        if not self.stores and not self.intent.shop_text:
+            ask = store_names.read(self.intent.query, providers, unlisted=False)
+            if ask.stores and ask.text:
+                self.stores, self.intent.query = ask.stores, ask.text
         # 'specific' (one named product, compared across stores) | 'broad' (a variety of products). Recomputed
         # here so searches stored before the field existed get it too.
         intent_mod.set_mode(self.intent)
@@ -180,6 +183,10 @@ class SearchRun:
         self.foreign_location = bool(self.location and self.location["country"] != cc(self.country))
         if self.location:
             self.country = self.location["country"]
+        # provider ids of `stores`; empty while `stores` is not = we can not search them, and nothing else is searched
+        saved = store_names.saved_limit(search.get("intent"))  # what the app was told when the search was accepted
+        self.named_stores = saved["store_ids"] if saved else store_names.resolve(self.stores, providers,
+                                                                                 self._store_country())[0]
         self.product_ids: list[str] = []
         self._rank_lock = asyncio.Lock()
         self._rank_scheduled = False
@@ -283,10 +290,8 @@ class SearchRun:
         """Stores for this search: the world core (app/core/world_core.py) first, then a few other shops as a bonus,
         from the market rows of the user's country when there are any, else from regions.py."""
         lang = device_fetch.user_language(self.profile)  # CH / BE: the language picks the affinity order
-        if self.named_stores:  # the user chose the store(s)
-            named = [self.providers_by_id[i] for i in self.named_stores if i in self.providers_by_id]
-            if named:
-                return named[:limit]
+        if self.stores:  # the user chose the store(s): never another one, also when none can be used
+            return [self.providers_by_id[i] for i in self.named_stores if i in self.providers_by_id][:limit]
         if self.location:
             country = self.location["country"]  # the place the user asked for, not the profile country
         core = world_core.pick(providers, self.market_rows, country, currency, self.device, lang)
@@ -330,12 +335,22 @@ class SearchRun:
                           self.settings.max_providers_per_search)
 
     # ---- ranking / results
+    async def _products_with_offers(self, product_ids: list[str]) -> tuple[list[dict], dict[str, list[dict]]]:
+        """Like repo.products_with_offers. The catalog is shared: a product found at the named store can also have
+        offers of other stores from older searches, so only the offers of the named stores are kept."""
+        products, offers = await repo.products_with_offers(product_ids)
+        if self.stores:
+            offers = {pid: mine for pid, all_ in offers.items()
+                      if (mine := [o for o in all_ if o.get("provider_id") in self.named_stores])}
+            products = [p for p in products if p["id"] in offers]
+        return products, offers
+
     async def write_results(self) -> list[ranking.Ranked]:
         """Rank what we have and write the result rows. Irrelevant products are dropped by the relevance gate
         (app/core/relevance.py) and never written; at most `ranking.result_cap()` (<= 10) rows exist per search,
         so a product that an earlier, thinner wave put in the top 10 is removed again when better ones arrive."""
         async with self._rank_lock:
-            products, offers = await repo.products_with_offers(self.product_ids)
+            products, offers = await self._products_with_offers(self.product_ids)
             ranked = ranking.rank(products, offers, self.providers_by_id, self.intent, self.currency, self.country,
                                   location=self.location)
             ranked = ranked[: ranking.result_cap()]  # belt and braces: never more than 10 cards
@@ -602,7 +617,7 @@ class SearchRun:
         """Up to LOCAL_DEVICE_PROBES local markets of the user's own country that were never tried on a phone
         (blocked / dead / unproven on the server) and are due: the user's phone is a real local IP, the server's is
         not. Never from a phone of another country (a foreign location disables the phone path)."""
-        if self.named_stores or not (self.device and not self.foreign_location and self.market_rows
+        if self.stores or not (self.device and not self.foreign_location and self.market_rows
                                      and self.settings.markets_explore):
             return []
         skip = set(self._used_ids)
@@ -845,7 +860,7 @@ class SearchRun:
             provs = self.pick_providers()
         await self._set_search(providers=[p["id"] for p in provs])
         self._used_ids = {p["id"] for p in provs}
-        if not self.named_stores:
+        if not self.stores:
             await self._request_setup(provs)
         for p in provs:
             if self._api_ready(p):
@@ -917,7 +932,7 @@ class SearchRun:
             wait_s = max(wait_s, self.settings.device_fetch_wait_s + 2)
         tasks = [self._track(asyncio.create_task(one(sp)), self._discover_tasks) for sp in specs]
         sel = self.selection
-        if sel and sel.explore and sel.explore_row and self.settings.markets_explore and not self.named_stores:
+        if sel and sel.explore and sel.explore_row and self.settings.markets_explore and not self.stores:
             # not part of `tasks`: the exploration probe never extends the wait window below
             prov = self.providers_by_id.get(sel.explore["id"], sel.explore)
             self._track(asyncio.create_task(self._explore(prov, sel.explore_row, terms)), self._bg)
@@ -928,7 +943,7 @@ class SearchRun:
                         self._bg)
         core_tasks = {t for t, sp in zip(tasks, specs, strict=True) if sp.provider["id"] not in self._bonus_ids}
         shopify = None
-        if shopify_catalog.enabled() and not self.named_stores:
+        if shopify_catalog.enabled() and not self.stores:
             shopify = self._track(asyncio.create_task(self._shopify(terms)), self._discover_tasks)
         # Quorum: wait (up to wait_s) for the first store that brought a product - a store that failed fast does not
         # count - then give the other CORE stores a short grace period. Everybody else keeps running and keeps streaming
@@ -946,7 +961,7 @@ class SearchRun:
     # ---- progressive widening: a second wave keeps filling the SAME search until 10 relevant products exist
     def _more_providers(self) -> list[dict]:
         """Stores of the user's market list the first wave did not use, best first (same local / global rules)."""
-        if self.named_stores:
+        if self.stores:
             return []  # the user asked for these stores only
         limit = max(len(self.providers), 1)
         if self.market_rows:
@@ -1146,7 +1161,7 @@ class SearchRun:
         s = self.settings
         try:
             ranked = await self.write_results()
-            _, offers = await repo.products_with_offers([r.product["id"] for r in ranked[:s.device_fetch_product_top]])
+            _, offers = await self._products_with_offers([r.product["id"] for r in ranked[:s.device_fetch_product_top]])
         except Exception:
             log.exception("device details: ranking failed")
             return []
@@ -1270,7 +1285,7 @@ class SearchRun:
         t0 = time.monotonic()
         try:
             ranked = ranked or await self.write_results()
-            _, offers = await repo.products_with_offers([r.product["id"] for r in ranked])
+            _, offers = await self._products_with_offers([r.product["id"] for r in ranked])
         except Exception:  # noqa: BLE001
             log.exception("price verification: loading offers failed")
             return 0
@@ -1335,7 +1350,7 @@ class SearchRun:
             ranked = await self.write_results()
             ids = [r.product["id"] for r in ranked] or list(product_ids or [])
             ids = ids[: max(s.images_direct_max, s.images_fill_top)]
-            products, offers = await repo.products_with_offers(ids)
+            products, offers = await self._products_with_offers(ids)
         except Exception:
             log.exception("image fill: loading products failed")
             return
@@ -1407,8 +1422,9 @@ class SearchRun:
         if not rows:
             return False
         self.product_ids = [r["product_id"] for r in rows]
+        if not await self.write_results() and self.stores:
+            return False  # nothing of the named store is left in it: ask the store itself
         await self._set_search(from_cache=True, progress=40)
-        await self.write_results()
         return True
 
     def _tried(self, ranked: list[ranking.Ranked]) -> dict:
@@ -1426,7 +1442,7 @@ class SearchRun:
         self._answered_ids = {r.product["id"] for r in ranked}
         await writer.stream_answer(self.message_id, self.search["query"], ranked, self.providers_by_id,
                                    where=self.where, language=self.intent.language, currency=self.currency,
-                                   tried=tried)
+                                   tried=tried, stores_named=self.stores, searchable=bool(self.named_stores))
         close = sum(1 for r in ranked if r.tier == 2)
         await writer.set_message(self.message_id, metadata={
             "type": "search_answer",
@@ -1441,12 +1457,18 @@ class SearchRun:
             "widened": self._widened,
             "tried": tried,
             "mode": self.intent.mode,
+            **({"stores": self.stores, "store_ids": self.named_stores} if self.stores else {}),
+            **(convo.store_empty_metadata(self.intent.language) if self.stores and not ranked else {}),
         })
 
     # ---- main
     async def run(self) -> None:
         await fx.ensure_fresh()
         await self._set_search(status="running", started_at=repo.now_iso(), progress=2)
+        if self.stores and not self.named_stores:  # said plainly, no other store is used instead
+            await self._answer([])
+            await self._set_search(status="completed", progress=100, completed_at=repo.now_iso())
+            return
         await self._load_markets()
         if await self.from_cache():
             ranked = await self.write_results()
@@ -1466,7 +1488,7 @@ class SearchRun:
         # photos for the top cards that have none / only a thumbnail (e.g. search ops that return image: null)
         self._track(asyncio.create_task(self.fill_images(list(self.product_ids))), self._enrich_tasks)
         if self.message_id and self.product_ids:
-            prods, offers = await repo.products_with_offers(self.product_ids)
+            prods, offers = await self._products_with_offers(self.product_ids)
             _, offers = ranking.drop_unshippable(prods, offers, self.providers_by_id, self.country)
             n = sum(len(v) for v in offers.values())  # offers that don't ship to the user are not counted
             await writer.set_message(self.message_id, content=f"Comparing {n} offer{'s' if n != 1 else ''}…")
