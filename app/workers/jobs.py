@@ -382,7 +382,7 @@ async def process_photo_turn(image: bytes, mime: str, *, conversation_id: str, u
     """A photo -> a research offer for the product it shows. Runs in the API process (app/core/photo_search.py), not in
     the queue. Built by rules: what was read from a photo never goes to a chat model."""
     try:
-        phrase = await photo_search.describe(image, mime)
+        phrase = await photo_search.describe(image, mime, note)
         del image
         if phrase and lex.extract_product(phrase).verdict in ("no", "empty"):  # "girls", "Morocco"
             phrase = None

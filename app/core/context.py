@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pydantic import ValidationError
 
 from app.core import fx, ranking, store_names
+from app.core.photo_search import FAILED as PHOTO_FAILED
 from app.core.schemas import Intent
 from app.db import repo
 from app.db.postgrest import db, eq, in_
@@ -245,7 +246,12 @@ async def load(conversation_id: str, *, current: str | None = None, history_limi
         msgs = await db.select("messages", columns="id,role,content,metadata,status,created_at,search_id",
                                filters={"conversation_id": eq(conversation_id)}, order="created_at.desc",
                                limit=40)
-        ctx.untrusted_words = any((m.get("metadata") or {}).get("image") for m in msgs)
+        # a photo that gave no product (or failed) left no words from it: the chat model can go on
+        photos = sum(1 for m in msgs if (m.get("metadata") or {}).get("image"))
+        empty = sum(1 for m in msgs if m.get("role") == "assistant"
+                    and ((m.get("metadata") or {}).get("guidance") == "no_product"
+                         or (m.get("status") == "error" and m.get("content") == PHOTO_FAILED)))
+        ctx.untrusted_words = photos > empty
         if not ctx.untrusted_words and len(msgs) >= 40:  # an older one
             ctx.untrusted_words = bool(await db.select("messages", columns="id", limit=1, filters={
                 "conversation_id": eq(conversation_id), "metadata->>image": eq(True)}))

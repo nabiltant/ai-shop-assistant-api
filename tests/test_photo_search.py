@@ -159,7 +159,7 @@ async def test_the_note_adds_store_budget_and_colour(sees, on):
     offer = msg["metadata"]["offer"]
     assert (offer["query"], offer["stores"], offer["budget_max"], offer["must_have"]) == (
         "leather backpack", ["Amazon"], 100, ["red"])
-    assert "only on **Amazon**" in msg["content"] and note not in json.dumps(calls[0][0])
+    assert "only on **Amazon**" in msg["content"]
 
     msg = await _reply(on, await _post({"message": "find it on noon.com", "image": _image()}))
     assert msg["metadata"]["guidance"] == "store_unavailable" and "Noon" in msg["content"]
@@ -413,3 +413,13 @@ def test_main_hermes_only_when_the_owner_accepts_it(on, monkeypatch):
     get_settings.cache_clear()
     assert get_settings().image_search_enabled is True
     assert get_settings().vision_endpoint[:2] == ("https://main.example", "main-key")
+
+
+async def test_the_note_helps_and_a_photo_without_product_keeps_the_chat_model(sees, on):
+    from app.core import context
+
+    calls = sees({"product": None})
+    r = await _post({"message": "it looks like a tablet", "image": _image()})
+    assert "it looks like a tablet" in calls[0][0][0]["content"][0]["text"]
+    ctx = await context.load(r.json()["conversation_id"])
+    assert ctx.has_shop_text is False
