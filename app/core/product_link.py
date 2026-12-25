@@ -28,8 +28,10 @@ def _name(link: str) -> str:
     return " ".join(best[:MAX_WORDS])
 
 
-def read(message: str) -> str | None:
-    """None: no link. Else the message with each link replaced by the product name in it ("" when nothing is left)."""
-    if not _LINK.search(message):
+def read(message: str) -> tuple[str, str] | None:
+    """None: no link. Else (product name from the first link that has one or "", the user's words around the links)."""
+    links = _LINK.findall(message)
+    if not links:
         return None
-    return " ".join(_LINK.sub(lambda m: _name(m.group(0)), message).split())
+    name = next((n for link in links if (n := _name(link))), "")
+    return name, " ".join(_LINK.sub(" ", message).split())

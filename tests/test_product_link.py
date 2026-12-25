@@ -7,14 +7,12 @@ TEMU = ("https://www.temu.com/ma-en/8pcs-hard-minnow-floating-lure-minnow-bait-w
 
 
 def test_the_name_is_read_from_the_link():
-    text = product_link.read(TEMU)
-    assert text == "hard minnow floating lure bait wobbler"
-    assert "http" not in text
-    assert product_link.read(f"find this {TEMU}").startswith("find this ")
+    assert product_link.read(TEMU) == ("hard minnow floating lure bait wobbler", "")
+    assert product_link.read(f"find this {TEMU}")[1] == "find this"
 
 
 def test_links_without_a_name_and_plain_messages():
-    assert product_link.read("https://www.aliexpress.com/item/1005006.html") == ""
+    assert product_link.read("https://www.aliexpress.com/item/1005006.html") == ("", "")
     assert product_link.read("bass lures on temu") is None
 
 

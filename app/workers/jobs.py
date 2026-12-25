@@ -71,12 +71,13 @@ async def process_chat_turn(
 
         # a pasted shop link: search the product named in it, never the address itself
         linked = product_link.read(message)
-        if linked == "":
+        if linked and not linked[0]:
             await writer.set_message(assistant_message_id, status="complete", content=product_link.UNREADABLE,
                                      metadata={"type": "chat", "quick_replies": []})
             return
-        if linked:
-            message, ctx.untrusted_words = linked, True  # words from a link: rules only, not the chat model
+        if linked:  # an offer for the named product, built without the chat model
+            await _write_link_offer(*linked, ctx, country, currency, assistant_message_id)
+            return
 
         # user memory: what the user tells us (name, country, likes) is remembered across conversations
         stored = profile.get("memory") if isinstance(profile.get("memory"), dict) else {}
@@ -445,6 +446,23 @@ async def process_photo_turn(image: bytes, mime: str, *, conversation_id: str, u
     except Exception as e:  # noqa: BLE001 - no traceback: it could show the call with the photo
         log.error("photo turn failed: %s", type(e).__name__)
         await writer.set_message(assistant_message_id, status="error", content=photo_search.FAILED)
+
+
+async def _write_link_offer(name: str, words: str, ctx, country, currency: str, assistant_message_id: str) -> None:
+    """`name` comes from a link (not trusted as an instruction: `shop_text`), `words` are the user's own."""
+    sig = intent_mod.Signals(name)
+    intent = Intent(kind="research", query=name, category=sig.category, brands=sig.brands, currency=currency,
+                    country=country, language=lang_mod.detect(words or name), shop_text=True)
+    intent_mod.set_mode(intent)
+    ask = store_names.read(words, await _providers(), bare=True)
+    left_out = await _limit_to_stores(intent, _StoreWish.of(ask, ctx, await _providers()), ctx, country,
+                                      assistant_message_id)
+    if left_out is None:
+        return
+    content, metadata = writer.research_offer(intent, intent_mod.offer_title(name), intent_mod.pretty(name),
+                                              history=ctx.history)
+    await writer.set_message(assistant_message_id, status="complete", content=content + left_out, metadata=metadata)
+    await _supersede_pending(convo.build_state(ctx, country), assistant_message_id)
 
 
 def resolved_location(turn: "dialogue.Turn | None") -> dict | None:
