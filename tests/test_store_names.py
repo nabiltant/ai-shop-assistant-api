@@ -1,6 +1,6 @@
 import pytest
 
-from app.core import convo, store_names
+from app.core import store_names, suggest
 from tests.test_local_stores import fake  # noqa: F401,F811  (fixture)
 
 P = [{"id": "amazon_com", "name": "Amazon.com", "country": "US", "domain": "amazon.com"},
@@ -94,7 +94,7 @@ def test_all_stores_clears_the_limit(text):
     assert ask.clear and ask.stores == []
 
 
-@pytest.mark.parametrize("label", convo.ALL_STORES_QUICK.values())
+@pytest.mark.parametrize("label", suggest.ALL_STORES.values())
 def test_every_all_stores_button_works(label):
     ask = store_names.read(label, P)
     assert ask.clear and ask.alone and ask.stores == []
@@ -125,7 +125,7 @@ async def test_search_run_only_uses_the_named_store(fake):  # noqa: F811
         assert r.intent.query == "hybrid book"
         assert [p["id"] for p in r.pick_providers()] == ["jumia_ma"]
         assert r._more_providers() == []
-    unknown = run("hybrid book", stores=["Offshop"])
+    unknown = run("hybrid book", stores=["Off Shop"])
     assert unknown.pick_providers() == [] and unknown._more_providers() == []
     # words read from a photo never choose the store
     assert run("hybrid book from jumia", shop_text=True).stores == []

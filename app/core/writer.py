@@ -440,10 +440,6 @@ def chat_metadata(currency: str = "EUR") -> dict:
     return {"type": "chat", "quick_replies": quick_replies(currency)}
 
 
-# quick replies under a finished research answer; every one of them is understood as a follow-up
-SEARCH_QUICK_REPLIES = ["Which is best?", "Compare top 2", "Cheaper options", "Track price"]
-
-
 def context_fallback(what: str, has_results: bool, history: list[dict] | None = None) -> str:
     """Fallback reply when the conversation is about a product but the message wasn't understood."""
     if has_results:

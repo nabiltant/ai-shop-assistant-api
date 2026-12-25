@@ -96,7 +96,7 @@ async def test_a_clarifying_question_does_not_lose_the_store(fake):  # noqa: F81
 
     conv = await _conv(fake)
     await _say(fake, conv, "oil on the Kilishop website")  # also a store on no list
-    assert (await _say(fake, conv, "argan oil"))["metadata"]["stores"] == ["Kilishop"]
+    assert (await _say(fake, conv, "argan oil"))["metadata"]["offer"]["stores"] == ["Kilishop"]
 
     conv = await _conv(fake)
     await _say(fake, conv, "oil")
@@ -113,9 +113,10 @@ async def test_store_before_any_product(fake):  # noqa: F811
 
 
 @pytest.mark.parametrize("text, store, words", [
-    ("argan oil on kilishop.com", "kilishop.com", "can't search **kilishop.com**"),
-    ("argan oil from Kroger", "Kroger", "can't search **Kroger**"),
-    ("je cherche une huile d'argan sur Conforama", "Conforama", "Je ne peux pas encore chercher sur **Conforama**"),
+    ("argan oil on the Kili Corner website", "Kili Corner", "can't search **Kili Corner**"),
+    ("argan oil from Micro Center", "Micro Center", "can't search **Micro Center**"),
+    ("je cherche une huile d'argan sur Rue du Commerce", "Rue du Commerce",
+     "Je ne peux pas encore chercher sur **Rue du Commerce**"),
 ])
 async def test_a_store_we_can_not_search_is_said_plainly(fake, text, store, words):  # noqa: F811
     conv = await _conv(fake)
@@ -137,16 +138,16 @@ async def test_arabic_store_with_the_model(fake, llm_on, monkeypatch):  # noqa: 
 
 async def test_yes_searches_all_stores_and_refining_stays_at_the_store(fake):  # noqa: F811
     conv = await _conv(fake)
-    await _say(fake, conv, "argan oil on kilishop.com")
+    await _say(fake, conv, "argan oil from Micro Center")
     m = await _say(fake, conv, "under 20 euro")
-    assert m["metadata"]["guidance"] == "store_unavailable" and "kilishop" in m["content"]
+    assert m["metadata"]["guidance"] == "store_unavailable" and "Micro Center" in m["content"]
     m = await _say(fake, conv, "yes")
     assert _offer(m)["query"] == "argan oil" and _offer(m)["budget_max"] == 20 and "stores" not in _offer(m)
 
 
 async def test_known_and_unknown_store_together(fake):  # noqa: F811
-    m = await _say(fake, await _conv(fake), "argan oil from amazon and Kroger")
-    assert _offer(m)["stores"] == ["Amazon"] and "can't search **Kroger**" in m["content"]
+    m = await _say(fake, await _conv(fake), "argan oil from amazon and Micro Center")
+    assert _offer(m)["stores"] == ["Amazon"] and "can't search **Micro Center**" in m["content"]
 
 
 async def test_nothing_found_at_the_store(fake, monkeypatch):  # noqa: F811
@@ -161,7 +162,7 @@ async def test_nothing_found_at_the_store(fake, monkeypatch):  # noqa: F811
     monkeypatch.setattr(hermes, "run", nothing)
     out = await _accept(fake, offer, monkeypatch)
     msg = out["msg"]
-    assert "only on **Amazon**" in msg["content"] and msg["metadata"]["quick_replies"] == ["Search all stores"]
+    assert "only on **Amazon**" in msg["content"] and msg["metadata"]["quick_replies"][0] == "Search all stores"
     assert {t["provider_id"] for t in fake.t("agent_tasks")} == {"amazon_de"}
     m = await _say(fake, conv, "yes")
     assert _offer(m)["query"] == "argan oil" and "stores" not in _offer(m)

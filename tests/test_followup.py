@@ -206,7 +206,7 @@ async def test_search_answer_quick_replies_are_followups(researched):
     f, _, _ = researched
     answer = next(m for m in f.t("messages") if (m.get("metadata") or {}).get("type") == "search_answer")
     assert answer["metadata"]["quick_replies"] == ["Which is best?", "Compare top 2", "Cheaper options",
-                                                   "Track price"]
+                                                   "Track price", "Try on Amazon"]
 
 
 # ------------------------------------------------------------------ rule-based detection (no DB)

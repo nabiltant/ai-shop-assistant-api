@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 
 from app.config import get_settings
 from app.core import intent as intent_mod
-from app.core import store_names, writer
+from app.core import store_names, suggest, writer
 from app.core.schemas import Intent
 from app.db import repo
 from app.db.postgrest import db, eq
@@ -30,6 +30,13 @@ def offer_intent(offer: dict, currency: str) -> Intent:
     return intent
 
 
+def _offered(meta: dict, currency: str) -> Intent | None:
+    try:
+        return offer_intent(meta.get("offer") or {}, currency)
+    except (OfferError, ValueError):
+        return None
+
+
 async def pending_offer_message(message_id: str, user_id: str) -> dict | None:
     """The assistant message `message_id` of this user while it is still an unanswered research offer, else None."""
     msg = await db.select_one("messages", filters={"id": eq(message_id), "user_id": eq(user_id),
@@ -45,7 +52,8 @@ async def decline(msg: dict, user_id: str, *, reply_message_id: str | None = Non
     meta = msg.get("metadata") or {}
     await writer.set_message(msg["id"], metadata={**meta, "state": "declined"})
     profile = await repo.get_profile(user_id)
-    metadata = writer.chat_metadata(profile.get("currency") or "EUR")
+    currency = profile.get("currency") or "EUR"
+    metadata = {"type": "chat", "quick_replies": suggest.for_product(_offered(meta, currency), currency)}
     if reply_message_id:
         await writer.set_message(reply_message_id, status="complete", content=writer.DECLINE_TEXT, metadata=metadata)
         return reply_message_id

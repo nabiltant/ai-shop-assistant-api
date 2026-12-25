@@ -1,5 +1,6 @@
 """Product dedupe across stores + catalog upserts."""
 
+import hashlib
 import logging
 import re
 from datetime import UTC, datetime, timedelta
@@ -56,6 +57,8 @@ async def upsert_item(item: DiscoverItem, provider: dict, currency: str,
     `writer`: who read the listing. A phone that is not trusted changes nothing on a product others know, and the first
     trusted writer replaces what such a phone said about a product (app/core/provenance.py)."""
     fp = fingerprint(item)
+    if provider.get("private_to"):  # a shop only this user typed: never joined with a product other users see
+        fp = f"u:{hashlib.sha256(str(provider['private_to']).encode()).hexdigest()[:16]}:{fp}"
     new_product = {
         "fingerprint": fp,
         "title": item.title[:300],

@@ -187,7 +187,8 @@ _CATEGORIES: dict[str, list[str]] = {
 _PHRASES: dict[str, str] = {
     "washing machine": "home", "coffee machine": "home", "coffee maker": "home", "espresso machine": "home",
     "sewing machine": "home", "rowing machine": "sports", "exercise bike": "sports", "yoga mat": "sports",
-    "sleeping bag": "sports", "golf club": "sports", "fishing rod": "sports", "board game": "toys",
+    "sleeping bag": "sports", "golf club": "sports", "fishing rod": "sports", "soft bait": "sports",
+    "board game": "toys",
     "video game": "electronics", "graphics card": "electronics", "hard drive": "electronics",
     "memory card": "electronics", "sd card": "electronics", "power bank": "electronics", "smart watch": "electronics",
     "fitness tracker": "electronics", "air conditioner": "home", "air fryer": "home", "robot vacuum": "home",

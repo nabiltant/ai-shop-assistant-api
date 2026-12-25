@@ -161,8 +161,8 @@ async def test_the_note_adds_store_budget_and_colour(sees, on):
         "leather backpack", ["Amazon"], 100, ["red"])
     assert "only on **Amazon**" in msg["content"]
 
-    msg = await _reply(on, await _post({"message": "find it on kilishop.com", "image": _image()}))
-    assert msg["metadata"]["guidance"] == "store_unavailable" and "kilishop" in msg["content"]
+    msg = await _reply(on, await _post({"message": "find it at Micro Center", "image": _image()}))
+    assert msg["metadata"]["guidance"] == "store_unavailable" and "Micro Center" in msg["content"]
     # a store printed in the photo is not the user's wish
     sees({"product": "backpack from amazon"})
     msg = await _reply(on, await _post({"message": "", "image": _image()}))

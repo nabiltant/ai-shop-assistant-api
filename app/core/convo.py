@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from app.core import intent as intent_mod
 from app.core import lang as lang_mod
 from app.core import product_lexicon as lex
-from app.core import relevance
+from app.core import relevance, suggest
 from app.core.schemas import Intent, Location
 
 LANGS = ("en", "fr", "ary", "ar")
@@ -465,6 +465,48 @@ for _why, _de, _es in (
      "Encontré productos en **{stores}** para «{what}», pero sin foto no los muestro. ¿Busco en todas las tiendas?"),
 ):
     STORE_TROUBLE[_why]["de"], STORE_TROUBLE[_why]["es"] = [_de], [_es]
+# what the phone met at the shop -> texts in en, fr, ary, ar, de, es
+for _why, *_said in (
+    ("unreadable",
+     "I opened **{stores}** on your phone, but it showed no product I can read. Some shops ask visitors to sign in or "
+     "do a robot check first. Do you want me to search all stores for “{what}”?",
+     "J'ai ouvert **{stores}** sur votre téléphone, mais aucun produit lisible n'est apparu. Certaines boutiques "
+     "demandent d'abord une connexion ou un contrôle anti-robot. Je cherche « {what} » dans toutes les boutiques ?",
+     "7ellit **{stores}** f tilifoun dyalk, walakin ma ban 7ta produit n9der n9rah. Chi stores kaytlbo login wla "
+     "contrôle dyal robot. Bghiti n9leb 3la “{what}” f ga3 les stores?",
+     "فتحت **{stores}** على هاتفك، لكن لم يظهر أي منتج أستطيع قراءته. بعض المتاجر تطلب تسجيل الدخول أو فحص الروبوت "
+     "أولاً. هل تريد أن أبحث عن «{what}» في كل المتاجر؟",
+     "Ich habe **{stores}** auf deinem Handy geöffnet, aber kein lesbares Produkt gesehen. Manche Shops verlangen erst "
+     "eine Anmeldung oder Roboter-Prüfung. Soll ich „{what}“ in allen Shops suchen?",
+     "Abrí **{stores}** en tu teléfono, pero no mostró ningún producto legible. Algunas tiendas piden antes iniciar "
+     "sesión o un control de robots. ¿Busco «{what}» en todas las tiendas?"),
+    ("unreachable",
+     "I tried **{stores}**, but its page did not open. Please check the name or send me the web address. Or do you want "
+     "me to search all stores for “{what}”?",
+     "J'ai essayé **{stores}**, mais la page ne s'ouvre pas. Vérifiez le nom ou envoyez-moi l'adresse du site. Ou je "
+     "cherche « {what} » dans toutes les boutiques ?",
+     "Jerrebt **{stores}**, walakin la page ma t7ellatch. Chouf smiya wla sifet lia l'adresse dyal site. Wla n9leb 3la "
+     "“{what}” f ga3 les stores?",
+     "جربت **{stores}** لكن الصفحة لم تفتح. تأكد من الاسم أو أرسل لي عنوان الموقع. أو هل أبحث عن «{what}» في كل المتاجر؟",
+     "Ich habe **{stores}** versucht, aber die Seite öffnet sich nicht. Prüfe den Namen oder schick mir die "
+     "Web-Adresse. Oder soll ich „{what}“ in allen Shops suchen?",
+     "Probé **{stores}**, pero su página no se abre. Revisa el nombre o envíame la dirección web. ¿O busco «{what}» en "
+     "todas las tiendas?"),
+    ("no_phone",
+     "I can open **{stores}** only through your phone, and smart browsing is not active now. Turn it on in the app "
+     "settings and try again. Or do you want me to search all stores for “{what}”?",
+     "Je peux ouvrir **{stores}** seulement avec votre téléphone, et la navigation intelligente n'est pas active. "
+     "Activez-la dans les réglages et réessayez. Ou je cherche « {what} » dans toutes les boutiques ?",
+     "N9der n7ell **{stores}** ghir b tilifoun dyalk, w smart browsing mamfe3elch daba. Fe3lou f les réglages w 3awd "
+     "jereb. Wla n9leb 3la “{what}” f ga3 les stores?",
+     "أستطيع فتح **{stores}** فقط عبر هاتفك، والتصفح الذكي غير مفعّل الآن. فعّله في الإعدادات وحاول مجدداً. أو هل أبحث "
+     "عن «{what}» في كل المتاجر؟",
+     "**{stores}** kann ich nur über dein Handy öffnen, und Smart Browsing ist nicht aktiv. Schalte es in den "
+     "Einstellungen ein und versuche es erneut. Oder soll ich „{what}“ in allen Shops suchen?",
+     "Solo puedo abrir **{stores}** con tu teléfono, y la navegación inteligente no está activa. Actívala en los "
+     "ajustes e inténtalo de nuevo. ¿O busco «{what}» en todas las tiendas?"),
+):
+    STORE_TROUBLE[_why] = {k: [t] for k, t in zip(("en", "fr", "ary", "ar", "de", "es"), _said, strict=True)}
 STORE_NEED_PRODUCT = _t(["Sure, I'll look only on **{stores}**. Which product do you want?"],
                         ["D'accord, je chercherai uniquement sur **{stores}**. Quel produit voulez-vous ?"],
                         ["Wakha, ghadi n9leb ghir f **{stores}**. Ina produit bghiti?"],
@@ -489,9 +531,6 @@ for _texts, _de, _es in (  # research offers exist in German and Spanish too (wr
     (STORE_NOTED, "Notiert, nur bei **{stores}**. ", "Anotado, solo en **{stores}**. "),
 ):
     _texts["de"], _texts["es"] = [_de], [_es]
-ALL_STORES_QUICK = {"en": "Search all stores", "fr": "Chercher dans toutes les boutiques",
-                    "ary": "9elleb f ga3 les stores", "ar": "ابحث في كل المتاجر", "de": "In allen Shops suchen",
-                    "es": "Buscar en todas las tiendas"}
 _AND = {"en": " and ", "fr": " et ", "ary": " w ", "ar": " و ", "de": " und ", "es": " y "}
 
 
@@ -502,9 +541,9 @@ def store_text(texts: dict[str, list[str]], language: str | None, stores: list[s
     return _pick([t.format(stores=named, what=what) for t in texts[lang]], history)
 
 
-def store_empty_metadata(language: str | None) -> dict:
+def store_empty_metadata(language: str | None, stores: list[str] | None = None, query: str = "") -> dict:
     """The answer of a search that found nothing at the named store: "yes" or a tap searches all stores."""
-    return {"guidance": "store_empty", "quick_replies": [ALL_STORES_QUICK.get(language or "en", ALL_STORES_QUICK["en"])]}
+    return {"guidance": "store_empty", "quick_replies": suggest.store_failed(language, stores, query)}
 
 
 def _pick(options: list[str], history: list[dict] | None) -> str:

@@ -28,6 +28,8 @@
   var MAX_ITEMS = 60;
   var WAIT_MS = 8000;
   var SEARCH_BUDGET_MS = 9500;  // total waiting for one search page of a local shop
+  var PATIENT_MS = 16000;  // a shop that shows nothing yet; the phone stops a page after 28 s
+  var STILL_ROUNDS = 6;
   var MAX_HTML = 1500000;
 
   // ------------------------------------------------------------------ small helpers
@@ -263,8 +265,19 @@
 
   // The store sends visitors to its sign-in page (Temu): reported, never filled in or gone around.
   var LOGIN_URL = /\/(?:[a-z-]{2,5}\/)?(?:user\/|account\/|customer\/account\/|auth\/)?(?:log-?in|sign-?in|connexion)(?:\.html?|\.php)?\/?$/i;
+  var LOGIN_TITLE = /(?:^|[|\-\u2013\u2014:\u00b7])\s*(?:sign[ -]?in|log[ -]?in|login|connexion|se connecter|identifiez-vous|anmelden|einloggen|iniciar sesi[o\u00f3]n|accedi|\u062a\u0633\u062c\u064a\u0644 \u0627\u0644\u062f\u062e\u0648\u0644)\s*(?:$|[|\-\u2013\u2014:\u00b7])/i;
   function loginWall() {
-    try { return LOGIN_URL.test(location.pathname); } catch (e) { return false; }
+    try { return LOGIN_URL.test(location.pathname) || LOGIN_TITLE.test(clean(document.title)); } catch (e) { return false; }
+  }
+  // A sign-in form shown over the page while its address stays the search page. Only asked when no product was read:
+  // a "Sign in" link in the header is no wall, a visible password field or "Continue with Google" is.
+  var LOGIN_TEXT = /(?:continue|sign in|log in) with (?:google|facebook|apple)|trouble signing in|(?:sign|log) in to (?:continue|see|view)|please (?:sign|log) in|continuer avec (?:google|facebook|apple)|connectez-vous pour|(?:weiter|anmelden) mit (?:google|facebook|apple)|(?:continuar|iniciar sesi[o\u00f3]n) con (?:google|facebook|apple)|\u0627\u0644\u0645\u062a\u0627\u0628\u0639\u0629 (?:\u0628\u0627\u0633\u062a\u062e\u062f\u0627\u0645|\u0639\u0628\u0631) (?:google|facebook|apple)/i;
+  function loginForm() {
+    try {
+      if (qa('input[type="password"]').some(visible)) return true;
+      return qa('button, h1, h2, h3, [role="button"], [role="dialog"], [class*="login" i], [class*="signin" i], [class*="sign-in" i]')
+        .slice(0, 200).some(function (el) { return visible(el) && LOGIN_TEXT.test(txt(el).slice(0, 600)); });
+    } catch (e) { return false; }
   }
 
   function pageLanguage() {
@@ -1591,7 +1604,24 @@
     }, timeLeft(6000));
     if (empty) return { error: 'no_results' };
     await nudgeLazy();
-    var searchLike = isSearchPage(job);
+    var searchLike = isSearchPage(job), items = genericRead(searchLike);
+    // Big shops (Temu) show many pictures long before the first product, so the wait above ends too early: scroll and
+    // read again until products come, the page stops changing, or the time is over
+    var until = (root.__SA_T0 || Date.now()) + PATIENT_MS, last = '', same = 0;
+    while (items.length < 2 && (searchLike || !items.length) && Date.now() < until && !isBlocked() && !loginWall() && !loginForm()) {
+      var key = qa('a[href]').length + ':' + qa('img').length;
+      same = key === last && pageLoaded() ? same + 1 : 0;
+      if (same >= STILL_ROUNDS) break;
+      last = key;
+      try { window.scrollBy(0, Math.max(600, window.innerHeight || 800)); } catch (e) { /* ignore */ }
+      await sleep(600);
+      if (none(items.length > 0)) return { error: 'no_results' };
+      var next = genericRead(searchLike);
+      if (next.length > items.length) items = next;
+    }
+    return items;
+  }
+  function genericRead(searchLike) {
     var items = listing(finalize(platformItems()), searchLike);
     if (items.length < 2) items = listing(finalize(items.concat(fromLD())), searchLike);
     if (items.length < 2) items = listing(finalize(items.concat(stateItems())), searchLike);
@@ -1621,6 +1651,7 @@
       it.image = it.images[0] || null;
     }
     if (!it.url) it.url = location.href;
+    if (isSearchUrl(it.url) || isSearchUrl(location.href)) return [];  // the shop's search page is not a product
     return [it];
   }
 
@@ -1697,7 +1728,7 @@
             items = finalize(more);
           }
           res.blocked = !items.length && isBlocked();
-          if (!items.length && !res.blocked && loginWall()) res.error = 'login_required';
+          if (!items.length && !res.blocked && (loginWall() || (res.error !== 'no_results' && loginForm()))) res.error = 'login_required';
           if (!items.length && !res.blocked && !res.error && FAMILY_IDS[extractorId] && saysNoResults()) res.error = 'no_results';
           // the page's own currency first; only then the currency the items agree on
           var sig = pageCurrency();

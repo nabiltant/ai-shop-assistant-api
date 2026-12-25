@@ -23,6 +23,7 @@ from app.core import (
     ranking,
     smalltalk,
     store_names,
+    suggest,
     writer,
 )
 from app.core import context as context_mod
@@ -95,11 +96,12 @@ async def process_chat_turn(
         route = convo.classify(message, state)
         reply_lang = smalltalk.reply_language(message)
         if route.role in ("accept", "decline"):
-            await _typed_offer_reply(route.role, state, user_id, assistant_message_id, reply_lang)
+            await _typed_offer_reply(route.role, state, user_id, assistant_message_id, reply_lang,
+                                     _buttons(ctx, currency, reply_lang))
             return
         if route.role == "orphan_accept":
             text = convo.orphan_yes_reply(reply_lang, ctx.history)
-            quick = followup.followup_quick_replies() if ctx.has_results else writer.quick_replies(currency)
+            quick = _buttons(ctx, currency, reply_lang)
             await writer.set_message(assistant_message_id, status="complete", content=text,
                                      metadata={"type": "chat", "quick_replies": quick})
             return
@@ -187,7 +189,7 @@ async def process_chat_turn(
                 context_block=ctx.llm_block(),
                 fallback=writer.context_fallback(followup.plural(what), ctx.has_results, ctx.history)
                 if base else None,
-                quick=followup.followup_quick_replies() if ctx.has_results else None,
+                quick=_buttons(ctx, currency, language),
                 language=language, use_llm=False,
             )
             return
@@ -226,6 +228,11 @@ async def process_chat_turn(
         log.exception("chat turn failed")
         await writer.set_message(assistant_message_id, status="error",
                                  content="Sorry, I couldn't process that. Please try again.")
+
+
+def _buttons(ctx: context_mod.ConversationContext, currency: str, language: str | None = None) -> list[str]:
+    """About the product of this conversation; the general examples only when there is none."""
+    return suggest.for_product(ctx.base_intent, currency, language, has_results=ctx.has_results)
 
 
 # ------------------------------------------------------------------ stores the user named (app/core/store_names.py)
@@ -295,7 +302,7 @@ async def _limit_to_stores(intent: Intent, wish: _StoreWish, ctx: context_mod.Co
     if not intent.stores:
         return ""
     place = intent.location.country if intent.location and intent.location.country else country
-    ids, missing = store_names.resolve(intent.stores, await _providers(), place)
+    ids, missing = store_names.resolve(intent.stores, await _providers(), place, typed=True)
     if ids:
         intent.stores = [s for s in intent.stores if s not in missing]
         return " " + convo.store_text(convo.STORE_LEFT_OUT, intent.language, missing) if missing else ""
@@ -303,7 +310,7 @@ async def _limit_to_stores(intent: Intent, wish: _StoreWish, ctx: context_mod.Co
     await writer.set_message(
         assistant_message_id, status="complete",
         content=convo.store_text(convo.STORE_UNAVAILABLE, intent.language, intent.stores, what),
-        metadata={**writer.chat_metadata(intent.currency), **convo.store_empty_metadata(intent.language),
+        metadata={"type": "chat", **convo.store_empty_metadata(intent.language, intent.stores, intent.query),
                   "guidance": "store_unavailable", "stores": intent.stores, "draft": intent.model_dump(mode="json")})
     await _supersede_pending(convo.build_state(ctx, country), assistant_message_id)
     return None
@@ -351,7 +358,8 @@ async def _write_store_turn(ask: store_names.Ask, ctx: context_mod.ConversationC
             metadata={"type": "chat", "guidance": "clarify", "clarify": c,
                       "quick_replies": [q for q in quick if q][:10]})
         return True
-    meta = {**writer.chat_metadata(currency), "guidance": "need_product"}
+    meta = {"type": "chat", "guidance": "need_product",
+            "quick_replies": list(convo.NEED_PRODUCT_QUICK.get(language) or convo.NEED_PRODUCT_QUICK["en"])}
     if isinstance(last.get("location"), dict):
         meta["location"] = last["location"]
     await writer.set_message(assistant_message_id, status="complete", metadata=meta,
@@ -453,7 +461,7 @@ async def _supersede_pending(state: convo.ConversationState, new_message_id: str
 
 
 async def _typed_offer_reply(role: str, state: convo.ConversationState, user_id: str, assistant_message_id: str,
-                             language: str) -> None:
+                             language: str, quick: list[str]) -> None:
     """The user typed "yes" / "yalla" / "search now" (or "no" / "not now") under a pending research offer: same effect
     as tapping the button (app/core/offers.py), and the offer can never be started twice."""
     lang = language if language in convo.LANGS else "en"
@@ -462,7 +470,7 @@ async def _typed_offer_reply(role: str, state: convo.ConversationState, user_id:
             if state.pending_offer else None
         if msg is None:  # answered meanwhile (button, other device): never start it twice
             await writer.set_message(assistant_message_id, status="complete", content=convo.NOT_PENDING[lang][0],
-                                     metadata={"type": "chat", "quick_replies": writer.quick_replies("EUR")})
+                                     metadata={"type": "chat", "quick_replies": quick})
             return
         if role == "accept":
             await offers.accept(msg, user_id, queue_mod.enqueue, answer_message_id=assistant_message_id)
@@ -673,7 +681,7 @@ async def _write_guidance(an: lex.Analysis, ctx: context_mod.ConversationContext
 
 async def _write_smalltalk(reply: smalltalk.Reply, ctx: context_mod.ConversationContext, currency: str,
                            assistant_message_id: str) -> None:
-    quick = followup.followup_quick_replies() if ctx.has_results else writer.quick_replies(currency)
+    quick = _buttons(ctx, currency)
     await writer.set_message(assistant_message_id, status="complete", content=reply.text,
                              metadata={"type": "chat", "quick_replies": quick})
 
@@ -687,8 +695,8 @@ async def _write_schedule(d, profile: dict, assistant_message_id: str, content: 
         await writer.set_message(
             assistant_message_id, status="complete",
             content=convo.store_text(convo.STORE_UNAVAILABLE, language, stores, d.title),
-            metadata={"type": "chat", **convo.store_empty_metadata(language), "guidance": "store_unavailable",
-                      "stores": stores, "draft": draft.model_dump(mode="json")})
+            metadata={"type": "chat", **convo.store_empty_metadata(language, stores, d.title),
+                      "guidance": "store_unavailable", "stores": stores, "draft": draft.model_dump(mode="json")})
         return
     if stores and not store_names.read(d.prompt, providers).stores:
         d.prompt = f"{d.prompt} (only on {' and '.join(stores)})"  # run_schedule reads the store from the prompt
@@ -769,20 +777,20 @@ async def _write_agent_turn(turn: agent.AgentTurn, ctx: context_mod.Conversation
         if intent.followup and intent.followup.type == "refine":
             await _supersede_pending(state, assistant_message_id)
         return
+    turn.quick_replies = suggest.keep(turn.quick_replies, ctx.base_intent)
     if turn.kind == "answer" and intent and ctx.results:
         if stores.differs(ctx.base_intent):
             await _write_store_offer(stores.asked, ctx, profile.get("country"), turn.language, assistant_message_id)
             return
         _, metadata = followup.answer(intent, ctx, currency)  # keeps e.g. the track action of the rule path
         if metadata.get("type") != "chat":  # the agent answered itself (the rules would have offered research)
-            metadata = {"type": "chat", "quick_replies": followup.followup_quick_replies()}
+            metadata = {"type": "chat", "quick_replies": _buttons(ctx, currency, turn.language)}
         if turn.quick_replies:
             metadata = {**metadata, "quick_replies": turn.quick_replies}
         metadata = _with_store_limit(metadata, ctx)
         await writer.set_message(assistant_message_id, status="complete", content=reply, metadata=metadata)
         return
-    quick = turn.quick_replies or (followup.followup_quick_replies() if ctx.has_results
-                                   else writer.quick_replies(currency))
+    quick = turn.quick_replies or _buttons(ctx, currency, turn.language)
     await writer.set_message(assistant_message_id, status="complete", content=reply,
                              metadata={"type": "chat", "quick_replies": quick})
 

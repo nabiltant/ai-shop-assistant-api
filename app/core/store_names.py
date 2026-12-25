@@ -52,6 +52,17 @@ _PREP = (r"(?:from|on|in|at|via|using|through|within|sur|chez|depuis|dans|de|en|
 _ARTICLE = r"(?:(?:the|le|la|site|website|store|boutique|magasin|موقع|متجر)\s+(?:de\s+|d['’]\s*)?|d['’]\s*|l['’]\s*)"
 _VERB = (r"(?:search|check|try|use|browse|visit|look\s+up|cherche[rz]?|regarde[rz]?|essaye[rz]?|essaie|utilise[rz]?|"
          r"suche|busca|chouf|qelleb|9elleb|n9leb)")
+# how people write or dictate the big shops; only used when the message names no shop as it is written
+_MISSPELLED = {
+    "temu": r"t[eé]m[oô]|t[eé]muu|temou|teemu|timu", "amazon": r"ama[sz]one|amazn|amzon|amazan|amason|ammazon|amazom|amozon|amazonn",
+    "aliexpress": r"ali[\s-]+expres+|alli?[\s-]*expres+|aliexpres|ali[\s-]*exprese|aliexperss|aliexprss|aliexprees",
+    "alibaba": r"ali[\s-]+baba|alibab|allibaba", "ebay": r"e[\s-]+bay|ebey|ebayy", "walmart": r"wall[\s-]*mart|wal[\s-]+mart|walmat",
+    "shein": r"shien|sheinn", "jumia": r"jumya|joumia|jumiya|jumai", "etsy": r"etsi|esty", "banggood": r"bang[\s-]+good|bangood"}
+_MISSPELLED_RX = [(re.compile(rf"(?<![\w.-])(?:{rx})(?![\w-]|\.\w)", re.IGNORECASE), name)
+                  for name, rx in _MISSPELLED.items()]
+# "Timo" is also a first name: only right after on / from ..., or as the whole message
+_MISSPELLED_RX.append((re.compile(r"(?:(?<=\bon )|(?<=\bin )|(?<=\bfrom )|(?<=\bsur )|(?<=\bf ))timo(?!\w)|"
+                                  r"(?<=^)timo(?=(?:\s+(?:store|shop|app|site|website))?\W*$)", re.IGNORECASE), "temu"))
 _KIND = r"(?:(?:official\s+|online\s+)?(?:store|shop|site|website|web\s?site|app|marketplace|boutique|magasin)|prime)"
 _LEAD = (rf"(?:(?:{_ONLY}\s+)?(?:{_VERB}\s+)?(?:{_ONLY}\s+)?{_PREP}\s+{_ARTICLE}?|{_VERB}\s+(?:{_ONLY}\s+)?{_ARTICLE}?|"
          rf"{_ONLY}\s+{_ARTICLE}?|(?:what|how)\s+about\s+(?:{_PREP}\s+)?)")
@@ -60,7 +71,7 @@ _TAIL = rf"(?:\s+{_KIND}(?!\w))?(?:\s+{_ONLY}(?!\w))?(?:\s+(?:please|plz|pls|svp
 _NEXT = (r"(?=\s*$|\s*[,.;:!?()؟،\"/&+-]|\s+(?:\d|[€$£]|(?:"
          r"and|or|under|below|less|max|maximum|up|over|above|between|around|about|for|with|without|that|which|who|in|on|"
          r"from|at|to|near|if|but|then|now|today|not|cheaper|cheapest|because|since|so|there|where|when|i|is|are|it|my|"
-         r"me|the|an|what|which|whats|what's|any|some|best|good|find|show|get|first|instead|too|also|directly|again|right|by|as|than|how|only|please|"
+         r"me|the|an|what|which|whats|what's|any|some|best|good|find|show|get|give|search|look|want|need|buy|i['’]m|i['’]d|suchen?|donne|donnez|montre|cherche|trouve|bghit|first|instead|too|also|directly|again|right|by|as|than|how|only|please|"
          r"le|la|les|un|une|des|quel|quelle|quels|quelles|der|die|das|den|ein|eine|einen|el|los|las|una|"
          r"et|ou|à|a|moins|sous|pour|avec|sans|qui|du|de|entre|pas|si|mais|au|aux|dans|par|en|seulement|uniquement|svp|"
          r"und|oder|unter|für|mit|bis|nur|bitte|y|o|menos|con|para|sin|hasta|por|solo|w|b|m3a|li|l|3afak|ghir|"
@@ -228,6 +239,18 @@ def _plausible(store: str, lead: str) -> bool:
 
 
 def read(message: str, providers: list[dict], *, unlisted: bool = True, bare: bool = False) -> Ask:
+    """`_read`, and once more with the usual misspellings of the big shops corrected ("on temo", "ali express")."""
+    fixed = message or ""
+    for rx, name in _MISSPELLED_RX:
+        fixed = rx.sub(name, fixed)
+    if fixed != (message or ""):
+        ask = _read(fixed, providers, unlisted=unlisted, bare=bare)
+        if ask.stores or ask.clear:
+            return ask
+    return _read(message, providers, unlisted=unlisted, bare=bare)
+
+
+def _read(message: str, providers: list[dict], *, unlisted: bool, bare: bool) -> Ask:
     """What `message` says about stores.
     `unlisted`: also names on no list ("on the Foo website"). `bare`: a message that is just a store name counts (there
     is a product it can be about)."""
@@ -311,6 +334,9 @@ def _only_filler(text: str) -> bool:
 
 def _tidy(text: str) -> str:
     text = re.sub(r"\(\s*\)", " ", text)
+    text = re.sub(r"\b([^\W\d_]+(?:\s+[^\W\d_]+)?)(?:\s+\1\b)+", r"\1", text, flags=re.IGNORECASE)  # "give me give me"
+    text = re.sub(r"^\W*(?:ok|okay|yes|yeah|so|well)\b[\s,]+(?=[^\W\d_]+\s+[^\W\d_]+)", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"^\W*(?:give|show)\s+me\s+(?=\w)", "", text, flags=re.IGNORECASE)  # the product is left
     text = re.sub(r"\s+([,.;:!?])", r"\1", re.sub(r"\s+", " ", text)).strip(" ,;:-")
     return re.sub(rf"\s+(?:{_PREP}|and|et|or|ou|و)\s*$", "", text, flags=re.IGNORECASE).strip()
 
@@ -323,7 +349,7 @@ def limit(intent, providers: list[dict], profile: dict) -> dict:
     if not intent.stores:
         return {}
     place = intent_location(intent)
-    ids, _ = resolve(intent.stores, providers, place["country"] if place else profile.get("country"))
+    ids, _ = resolve(intent.stores, providers, place["country"] if place else profile.get("country"), typed=True)
     return {"stores": list(intent.stores), "store_ids": ids}
 
 
@@ -335,9 +361,11 @@ def saved_limit(intent: dict | None) -> dict:
     return {"stores": intent["stores"], "store_ids": intent["store_ids"]}
 
 
-def resolve(names: list[str], providers: list[dict], country: str | None = None) -> tuple[list[str], list[str]]:
+def resolve(names: list[str], providers: list[dict], country: str | None = None, *,
+            typed: bool = False) -> tuple[list[str], list[str]]:
     """(provider ids, names we can not search). The best store of each family for `country` (Jumia -> jumia_ma for
-    Morocco, Amazon -> amazon_com when the country has no Amazon of its own); "Amazon.de" is that very store."""
+    Morocco, Amazon -> amazon_com when the country has no Amazon of its own); "Amazon.de" is that very store.
+    `typed`: the user wrote these names, so a shop on no list may be tried on the phone (world_stores.typed)."""
     families: dict[str, list[dict]] = {}
     for p in providers:
         if p.get("is_enabled", True):
@@ -347,6 +375,8 @@ def resolve(names: list[str], providers: list[dict], country: str | None = None)
     missing: list[str] = []
     for name in names:
         shops = families.get(_key(name)) or world_stores.named(_key(name))  # not set up yet: added when searched
+        if not shops and typed and (web := world_stores.typed(name)):
+            shops = [web]
         if not shops:
             missing.append(name)
             continue

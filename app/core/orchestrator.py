@@ -26,6 +26,7 @@ from app.core import (
     ranking,
     relevance,
     store_names,
+    suggest,
     world_core,
     world_stores,
     writer,
@@ -82,7 +83,7 @@ def _gsem() -> asyncio.Semaphore:
 # --------------------------------------------------------------------------- single task
 async def execute(spec: TaskSpec) -> dict | None:
     """Run one task through the executor ladder (cache -> api-anything -> Hermes). Returns validated data."""
-    if spec.provider["id"] == shopify_catalog.PROVIDER_ID:
+    if spec.provider["id"] == shopify_catalog.PROVIDER_ID or world_stores.is_typed(spec.provider["id"]):
         return None  # unknown shops, untrusted links: no Hermes, no page loads from our server
     s = get_settings()
     timeout = s.discover_timeout_s if spec.task_type == "discover" else s.enrich_timeout_s
@@ -188,14 +189,19 @@ class SearchRun:
             self.country = self.location["country"]
         # provider ids of `stores`; empty while `stores` is not = we can not search them, and nothing else is searched
         saved = store_names.saved_limit(search.get("intent"))  # what the app was told when the search was accepted
-        self.named_stores = saved["store_ids"] if saved else store_names.resolve(self.stores, providers,
-                                                                                 self._store_country())[0]
+        self.named_stores = saved["store_ids"] if saved else store_names.resolve(
+            self.stores, providers, self._store_country(), typed=bool(self.intent.stores))[0]
+        self._trouble: str | None = None  # known before any page was loaded, see `trouble`
         self._new_stores: list[str] = []  # named shops without a `providers` row yet (added in `run`)
         if self.stores:
             known = {p["id"] for p in providers}
-            self._new_stores = [i for i in self.named_stores if i not in known and i in world_stores.catalog()]
+            shops = {i: p for i in self.named_stores if i not in known and (p := world_stores.by_id(i))}
+            for p in shops.values():
+                if p.get("typed"):
+                    p["private_to"] = self.user_id
+            self._new_stores = list(shops)
             self.providers = [world_stores.on_demand(p) if p["id"] in self.named_stores else p for p in
-                              [*self.providers, *(world_stores.catalog()[i] for i in self._new_stores)]]
+                              [*self.providers, *shops.values()]]
             self.providers_by_id = {p["id"]: p for p in self.providers}
         self.product_ids: list[str] = []
         self._rank_lock = asyncio.Lock()
@@ -457,7 +463,8 @@ class SearchRun:
     def _start_enrich(self, product: dict, offer: dict, provider: dict) -> None:
         """One small task per field (price / images / specs / reviews), all in parallel. Fields that are already
         fresh (e.g. price + rating straight from the search result) are answered by the cache in ~10 ms."""
-        if product["id"] in self._enriching or provider["id"] == shopify_catalog.PROVIDER_ID:
+        if (product["id"] in self._enriching or provider["id"] == shopify_catalog.PROVIDER_ID
+                or world_stores.is_typed(provider["id"])):
             return
         self._enriching.add(product["id"])
         if self.settings.enrich_mode == "combined" and not self.settings.api_anything_enabled:
@@ -805,6 +812,23 @@ class SearchRun:
             runner.cancel()
             await asyncio.gather(runner, return_exceptions=True)
 
+    async def _other_search_pages(self, spec: TaskSpec, terms: str, on_item) -> bool:
+        """A shop on no list whose usual search address gave no fitting product: the other usual ones, together."""
+        pid = spec.provider["id"]
+        more = spec.provider.get("more_search_urls") or []
+        first = self._device_errors.get(pid, "")
+        stop = any(k in first.lower() for k in ("login", "block", "captcha", "timeout", "name_not_resolved"))
+        if (self._store_counts.get(pid) or {}).get("ok") or stop or device_fetch.family_of(spec.provider) != "generic":
+            return False
+        specs = [replace(spec, provider={**spec.provider, "search_url_template": url}) for url in more]
+        got = [g is True for g in await asyncio.gather(*(self._phone_now(sp, terms, on_item) for sp in specs),
+                                                       return_exceptions=True)]
+        if any(got):
+            self._device_errors.pop(pid, None)
+        elif first == "no items":  # that page did open: more useful to know than "404" of the others
+            self._device_errors[pid] = first
+        return any(got)
+
     async def _request_setup(self, provs: list[dict]) -> None:
         """Ask for the ONE-TIME Hermes / api-anything setup of a local store this search uses (one per search, in the
         background; app/agent/onboard.py decides whether it is possible and affordable)."""
@@ -948,7 +972,7 @@ class SearchRun:
                 on_phone = self.device and (ready or spec.provider["id"] in jobs)
                 budget = markets_mod.store_wait_budget(row, device=on_phone)
                 if on_phone and self.stores:
-                    budget = max(budget, self.phone_wait_s + 2)
+                    budget = max(budget, self.phone_wait_s * (2 if spec.provider.get("typed") else 1) + 2)
                 async with asyncio.timeout(budget + extra_s):
                     if ready:
                         if await self._api_discover(self._local_spec(spec), on_item):
@@ -957,9 +981,12 @@ class SearchRun:
                             via = "device"
                         return
                     job_id = jobs.get(spec.provider["id"])
-                    if job_id and waiter and await self._device_discover(spec, job_id, waiter, on_item):
-                        via = "device"
-                        return
+                    if job_id and waiter:
+                        got = await self._device_discover(spec, job_id, waiter, on_item)
+                        got = await self._other_search_pages(spec, terms, on_item) or got
+                        if got:
+                            via = "device"
+                            return
                     if job_id and self._no_browse(spec.provider):
                         return  # the server can't do better than the phone did
                     data = await execute(spec)
@@ -983,7 +1010,8 @@ class SearchRun:
         wait_s = (self.settings.hermes_timeout_s if hermes_only and self.settings.hermes_mode == "http"
                   else self.settings.discover_timeout_s + 2)
         if jobs:  # the phone needs a few seconds per page: never answer before it had its chance
-            wait_s = max(wait_s, self.phone_wait_s + 2)
+            typed = any(p.get("typed") for p in provs)
+            wait_s = max(wait_s, self.phone_wait_s * (2 if typed else 1) + 2)
         tasks = [self._track(asyncio.create_task(one(sp)), self._discover_tasks) for sp in specs]
         sel = self.selection
         if sel and sel.explore and sel.explore_row and self.settings.markets_explore and not self.stores:
@@ -1184,7 +1212,7 @@ class SearchRun:
             self._device_errors[pid] = "timeout" if reason in ("queued", "claimed", "expired") else str(reason)
             if (row or {}).get("status") == "done" or any(k in str(reason).lower() for k in SETTLED_ERRORS):
                 self._settled.add(pid)
-            cards = (payload or {}).get("cards") or []
+            cards = [] if world_stores.is_typed(pid) else (payload or {}).get("cards") or []  # they go to Hermes
             job = device_fetch.build_job(spec.provider, self.profile, "search", query=spec.query) if cards else None
             if job and await self._may_read_snapshot(job, cards) and not self._snapshot_used:
                 self._snapshot_used = True
@@ -1436,7 +1464,8 @@ class SearchRun:
             self._images_planned.add(product["id"])
             prod_offers = sorted(offers.get(product["id"], []), key=lambda o: o.get("id") != best.get(product["id"]))
             prod_offers = [o for o in prod_offers if o.get("url") and o.get("provider_id") in self.providers_by_id
-                           and o["provider_id"] != shopify_catalog.PROVIDER_ID]
+                           and o["provider_id"] != shopify_catalog.PROVIDER_ID
+                           and not world_stores.is_typed(o["provider_id"])]
             # a link of an unknown phone may show another product: its photos never join a product others know
             prod_offers = [o for o in prod_offers if provenance.was_public(o.get("meta"))] or prod_offers
             if page_images.enabled():
@@ -1471,7 +1500,7 @@ class SearchRun:
 
     async def from_cache(self) -> bool:
         key = self.search.get("normalized_query")
-        if not key:
+        if not key or any(world_stores.is_typed(i) for i in self.named_stores):  # those results are one user's own
             return False
         since = (datetime.now(UTC) - timedelta(hours=self.settings.search_cache_hours)).isoformat()
         prev = await db.select_one("searches", columns="id", filters={
@@ -1493,12 +1522,17 @@ class SearchRun:
         return True
 
     def trouble(self) -> str | None:
-        """Why there is nothing to show, when we know it: "no_photo"; for a named store "login" | "blocked" | "slow"."""
+        """Why there is nothing to show, when we know it: "no_photo"; for a named store "login" | "blocked" | "slow" |
+        "unreadable" (it opened, without products) | "unreachable" (it did not open) | "no_phone"."""
+        if self._trouble:
+            return self._trouble
         if self._no_photo:
             return "no_photo"
         errors = " ".join(self._device_errors.get(i, "") for i in self.named_stores).lower() if self.stores else ""
         return next((why for key, why in (("login", "login"), ("block", "blocked"), ("captcha", "blocked"),
-                                          ("timeout", "slow")) if key in errors), None)
+                                          ("timeout", "slow"), ("no items", "unreadable"), ("redirected", "unreadable"),
+                                          ("host", "unreachable"), ("name_not", "unreachable"), ("http", "unreachable"),
+                                          ("load_error", "unreachable")) if key in errors), None)
 
     def _tried(self, ranked: list[ranking.Ranked]) -> dict:
         """What the search tried (never a store name): used by the "nothing matched" text and the metadata."""
@@ -1516,11 +1550,14 @@ class SearchRun:
         self._answered_ids = {r.product["id"] for r in ranked}
         await writer.stream_answer(self.message_id, self.search["query"], ranked, self.providers_by_id,
                                    where=self.where, language=self.intent.language, currency=self.currency,
-                                   tried=tried, stores_named=self.stores, searchable=bool(self.named_stores))
+                                   tried=tried, stores_named=self.stores,
+                                   searchable=bool(self.named_stores or self._trouble))
         close = sum(1 for r in ranked if r.tier == 2)
         await writer.set_message(self.message_id, metadata={
             "type": "search_answer",
-            "quick_replies": writer.SEARCH_QUICK_REPLIES if ranked else writer.no_match_quick_replies(
+            "quick_replies": suggest.for_product(
+                self.intent.model_copy(update={"stores": self.stores}), self.currency,
+                has_results=True) if ranked else writer.no_match_quick_replies(
                 self.search["query"], getattr(self.intent, "country", None)),
             # additive fields (older apps ignore them): how many cards there really are and how they were picked
             "result_count": len(ranked),
@@ -1532,7 +1569,8 @@ class SearchRun:
             "tried": tried,
             "mode": self.intent.mode,
             **({"stores": self.stores, "store_ids": self.named_stores} if self.stores else {}),
-            **(convo.store_empty_metadata(self.intent.language) if self.stores and not ranked else {}),
+            **(convo.store_empty_metadata(self.intent.language, self.stores, self.search["query"])
+               if self.stores and not ranked else {}),
         })
 
     async def _wait_for_photos(self, tasks: set[asyncio.Task]) -> list[ranking.Ranked]:
@@ -1557,7 +1595,13 @@ class SearchRun:
             await self._set_search(status="completed", progress=100, completed_at=repo.now_iso())
             return
         for pid in self._new_stores:
-            if not await world_stores.ensure(pid):
+            usable = True
+            if world_stores.is_typed(pid):  # only the user's phone may open it
+                if not self.device:
+                    self._trouble, usable = "no_phone", False
+                elif not await world_stores.public_address(self.providers_by_id[pid]["domain"]):
+                    self._trouble, usable = "unreachable", False
+            if not usable or not await world_stores.ensure(pid):
                 self.named_stores = [i for i in self.named_stores if i != pid]
         if self.stores and not self.named_stores:
             await self._answer([])

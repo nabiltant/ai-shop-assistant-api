@@ -564,7 +564,7 @@ def _product_job(fam: str, provider: dict, profile: dict, url: str | None) -> di
         u = urlparse(url.strip())
     except ValueError:
         return None
-    if u.scheme not in ("http", "https") or not u.hostname:
+    if u.scheme not in ("http", "https") or not u.hostname or is_search_url(url):
         return None
     if fam == "generic":
         dom = str(provider.get("domain") or "").lower().removeprefix("www.")
@@ -1034,7 +1034,7 @@ def clean_item(raw: Any, *, base: str, allowed_host: str, page_currency: str | N
     title = _str(clean_title(raw.get("title")), 300)
     if not title or len(title) < 2:
         return None
-    if search_url and re.sub(r"\W", "", title.lower()) in _site_names(allowed_host):
+    if re.sub(r"\W", "", title.lower()) in _site_names(allowed_host):
         return None  # "Temu": the page's own share card, not a product
     url = _abs(raw.get("url"), base)
     if not url or not host_matches(_host(url), allowed_host):
@@ -1104,6 +1104,8 @@ def validate_result(job: dict, body: dict, *, max_items: int = 60) -> tuple[dict
     raw_items = body.get("items") if isinstance(body.get("items"), list) else []
     html = body.get("html") if isinstance(body.get("html"), str) else None
     search_url = job.get("url") if job.get("kind") != "product" else None  # a search page is never a product
+    if not search_url and (is_search_url(job.get("url")) or is_search_url(base)):
+        raw_items, html = [], None  # a product job that landed on the shop's search page
     if ok and not blocked and not raw_items and html and len(html) <= MAX_HTML:
         raw_items = parse_html(html, base, search_url=search_url)
     items: list[dict] = []

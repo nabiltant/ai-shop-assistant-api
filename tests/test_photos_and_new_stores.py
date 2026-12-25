@@ -203,7 +203,7 @@ async def test_why_the_named_shop_gave_nothing(fake, phone, monkeypatch, items, 
     monkeypatch.setattr(orchestrator, "PHOTO_WAIT_S", 0.1)
     out = await _accept(fake, await _say(fake, await _conv(fake), "fishing lures on Temu"), monkeypatch)
     assert words in out["msg"]["content"] and out["msg"]["metadata"]["result_count"] == 0
-    assert out["msg"]["metadata"]["quick_replies"] == ["Search all stores"]
+    assert out["msg"]["metadata"]["quick_replies"][0] == "Search all stores"
     assert not fake.t("search_results")
 
 
