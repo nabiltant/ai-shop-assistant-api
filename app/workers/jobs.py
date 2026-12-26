@@ -134,7 +134,7 @@ async def process_chat_turn(
                 log.warning("LLM agent failed, using rules: %s", e)
 
         sig = intent_mod.Signals(message)
-        product_ask = bool(sig.shop_verb or sig.budget is not None or sig.brands or sig.models)
+        product_ask = bool(sig.shop_verb or sig.priced or sig.brands or sig.models)
         if smalltalk.is_personal(message) and not product_ask:  # "my name is X", "how are you", "and you?"...
             reply = smalltalk.respond(message, ctx.history, memory=known, facts=facts)
             if reply:
@@ -232,13 +232,30 @@ async def process_chat_turn(
                 if corrected:
                     content = _corrected_note(title, corrected) + content
                     metadata["offer"]["corrected_from"] = corrected
-                content += dialogue.budget_note(intent.query, message, bool(intent.budget_max), currency, language)
+                content += dialogue.budget_note(intent.query, message, bool(intent.budget_max or intent.budget_min),
+                                      currency, language)
         content += left_out
         await writer.set_message(assistant_message_id, status="complete", content=content, metadata=metadata)
     except Exception:
         log.exception("chat turn failed")
         await writer.set_message(assistant_message_id, status="error",
                                  content="Sorry, I couldn't process that. Please try again.")
+
+
+def _fix_limits(intent: Intent, message: str) -> bool:
+    """The price limits the user wrote win over the model's ("over $500" is a minimum). True = something changed."""
+    low, high, currency = intent_mod._limits(message)
+    before = (intent.budget_min, intent.budget_max)
+    if low is not None:
+        intent.budget_min = low
+        if high is not None or (intent.budget_max is not None and intent.budget_max <= low):
+            intent.budget_max = high
+    elif high is not None and intent.budget_min is not None and intent.budget_min >= high:
+        intent.budget_min, intent.budget_max = None, high  # "under 500" read as a minimum
+    if (intent.budget_min, intent.budget_max) == before:
+        return False
+    intent.currency = currency or intent.currency
+    return True
 
 
 def _buttons(ctx: context_mod.ConversationContext, currency: str, language: str | None = None) -> list[str]:
@@ -605,6 +622,8 @@ def _resolved_intent(intent: Intent, turn: dialogue.Turn, request: str, currency
         intent.currency = turn.currency
     if turn.budget_max and not intent.budget_max:
         intent.budget_max = turn.budget_max
+    if turn.budget_min and not intent.budget_min:
+        intent.budget_min = turn.budget_min
     intent.must_have = list(dict.fromkeys([*intent.must_have, *turn.must_have]))
     return intent
 
@@ -641,7 +660,8 @@ async def _already_researched(conversation_id: str, intent) -> dict | None:
         old = row.get("intent") or {}
         if not lex.same_product(row.get("query") or old.get("query") or "", intent.query):
             continue
-        if (old.get("budget_max") or None) != (intent.budget_max or None):
+        if (old.get("budget_max") or None, old.get("budget_min") or None) != (
+                intent.budget_max or None, intent.budget_min or None):
             continue
         if norm(old.get("must_have")) != norm(intent.must_have) or \
                 norm(old.get("exclude_brands")) != norm(intent.exclude_brands) or \
@@ -793,9 +813,12 @@ async def _write_agent_turn(turn: agent.AgentTurn, ctx: context_mod.Conversation
         left_out = await _limit_to_stores(intent, stores, ctx, intent.country, assistant_message_id)
         if left_out is None:
             return
+        wrong_limits = _fix_limits(intent, message)
         if not (intent.followup and intent.followup.type == "refine") and conversation_id and \
                 await _reuse_research(conversation_id, intent, assistant_message_id):  # compares the stores too
             return
+        if wrong_limits:
+            reply = None  # the model's text can say it the wrong way round
         title = turn.title or (ex.title if ex.verdict == "yes" and ex.title else intent_mod.offer_title(intent.query))
         reply, metadata = writer.research_offer(intent, title, intent_mod.pretty(intent.query), content=reply)
         reply += left_out

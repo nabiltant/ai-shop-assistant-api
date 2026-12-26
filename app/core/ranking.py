@@ -75,6 +75,7 @@ class Ranked:
     tier: int = 1                   # 1 = exact match, 2 = close match (same base model, other variant)
     relevance_reason: str = ""      # why it matched / what was missing (logged, useful in tests)
     compat: str | None = None       # "fit" | "spam": accessory-for-a-device queries (relevance.compat_check)
+    local: bool = False             # sold by a shop of the user's own country: shown before the world shops
     loc: int = 0                    # location constraint: 2 local store, 1 verified shipping, 0 unknown
 
     @property
@@ -274,18 +275,25 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
 
     # Relevance gate: junk never reaches the ranking (nothing is padded back in - a short, honest list is better)
     verdicts = judge_products(products, intent, offers_by_product)
+    limits = (getattr(intent, "budget_min", None), intent.budget_max)
+    low, high = (to_eur(b, intent.currency) if b else None for b in limits)
     for p in products:
         v = verdicts[p["id"]]
         if not v.ok:
             log.debug("relevance: dropped %r (%.2f, %s)", (p.get("title") or "")[:80], v.score, v.reason)
             continue
         offers = offers_by_product.get(p["id"], [])
+        if (low or high) and any(_price_eur(o) is not None for o in offers):
+            offers = [o for o in offers if (e := _price_eur(o)) is not None and (low or 0) <= e <= (high or math.inf)]
+            if not offers:
+                continue  # "under 290" shows nothing above it, "over 500" nothing below
         best = (best_offer_near(offers, country, providers) if loc else best_offer(offers)) or unpriced_offer(offers)
         rows.append(Ranked(product=p, best_offer=best, score=0,
                            offer_count=len(offers),
                            store_ids={o.get("provider_id") for o in offers},
                            relevance=v.score, relevance_reason=v.reason, tier=v.tier or 1))
         rows[-1].compat = v.compat
+        rows[-1].local = is_local_shop(best, country, providers)
     if any(r.compat == "fit" and r.tier == 1 for r in rows):
         # "case for pixel 9 pro": universal keyword-stuffed listings (many models / brands) only fill when no clean
         # listing of the exact model exists
@@ -335,7 +343,7 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
     # Relevance band first, score second: a weak match can never outrank a strong one. In 'specific' mode the
     # product offered by the most stores comes first, so the user compares the SAME product's prices.
     specific = intent_mode(intent) == "specific"
-    rows.sort(key=lambda x: (x.tier == 1, _band(x.relevance), _has_price(x), x.loc,
+    rows.sort(key=lambda x: (x.tier == 1, x.local and _has_price(x), _band(x.relevance), _has_price(x), x.loc,
                              x.store_count if specific else 0, x.score), reverse=True)
     if not specific:
         rows = _spread_over_stores(rows)
@@ -347,6 +355,18 @@ def rank(products: list[dict], offers_by_product: dict[str, list[dict]], provide
     for r in rows:
         r.reason = _reason(r, providers, currency)
     return rows
+
+
+def _price_eur(offer: dict) -> float | None:
+    return to_eur(offer["price"], offer.get("currency")) if offer.get("price") is not None else None
+
+
+def is_local_shop(offer: dict | None, country: str | None, providers: dict[str, dict]) -> bool:
+    """An offer of a shop of the user's own country (the world shops, amazon.de for Germany, do not count)."""
+    from app.core import world_core
+
+    shop = providers.get((offer or {}).get("provider_id"))
+    return loc_rank(offer, country, shop) == 2 and world_core.family(shop) is None
 
 
 def _has_price(r: Ranked) -> bool:
@@ -366,7 +386,7 @@ def _spread_over_stores(rows: list[Ranked], penalty: float = 6.0, store_cap: int
     left, out, used = list(rows), [], Counter()
     while left:
         best = max(left, key=lambda r: (r.tier == 1, _has_price(r), used[_store_of(r)] < store_cap,
-                                        _band(r.relevance), r.loc, r.score - penalty * used[_store_of(r)]))
+                                        r.local, _band(r.relevance), r.loc, r.score - penalty * used[_store_of(r)]))
         left.remove(best)
         used[_store_of(best)] += 1
         out.append(best)
@@ -385,7 +405,7 @@ def _trust_top(rows: list[Ranked]) -> None:
     if not is_unrated(top.product.get("rating"), top.product.get("review_count")):
         return
     for i, r in enumerate(rows[1:], start=1):
-        if _band(r.relevance) < _band(top.relevance) or r.tier != top.tier:
+        if _band(r.relevance) < _band(top.relevance) or r.tier != top.tier or r.local != top.local:
             return
         if _has_price(top) and not _has_price(r):
             continue

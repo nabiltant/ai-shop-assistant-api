@@ -587,6 +587,6 @@ def test_cheaper_budget_is_in_the_intent_currency():
 
     mad = fx.convert(100.0, "EUR", "MAD")
     assert followup.cheaper_budget(ctx, Intent(query="x", currency="MAD")) == pytest.approx(
-        followup._nice_floor(mad * 0.7), rel=0.01)
+        followup._nice_floor(mad * 0.9), rel=0.01)
     eur = followup.cheaper_budget(ctx, Intent(query="x", currency="EUR"))
-    assert 60 <= eur <= 70
+    assert 85 <= eur <= 90

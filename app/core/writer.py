@@ -12,7 +12,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 
 from app.config import get_settings
-from app.core import convo, fx, llm
+from app.core import budget, convo, fx, llm
 from app.core.ranking import Ranked, money, user_money
 from app.core.schemas import Intent
 from app.db.postgrest import db, eq
@@ -138,6 +138,9 @@ def no_match_text(query: str, tried: dict | None = None) -> str:
     if tried.get("trouble") == "no_photo":
         return (f"I found products for “{query}”, but I could not load their photos, so I don't show them. "
                 "Please try again in a moment, or use other words.")
+    if tried.get("off_budget"):
+        return (f"I found products for “{query}”, but none{tried['off_budget']['limits']}: "
+                f"{tried['off_budget']['nearest']}. Do you want to change the budget?")
     unreadable_most = bool(listings and unreadable >= 2 and unreadable * 2 >= listings)
     if _is_specific_query(query) and not unreadable_most:
         return specific_not_found_text(query, tried)
@@ -516,9 +519,6 @@ _OFFER_TEXTS: dict[str, list[str]] = {
            "precios, fotos, especificaciones y opiniones?",
            "**{what}**{budget}, ¡buena elección! ¿Busco las mejores ofertas para ti?"],
 }
-_BUDGET_WORD = {"en": " under {m}", "fr": " à moins de {m}", "ar": " بأقل من {m}", "de": " unter {m}",
-                "es": " por menos de {m}"}
-
 
 def research_offer(intent: Intent, title: str, what: str | None = None, content: str | None = None,
                    history: list[dict] | None = None) -> tuple[str, dict]:
@@ -529,19 +529,20 @@ def research_offer(intent: Intent, title: str, what: str | None = None, content:
     language = intent.language if intent.language in _OFFER_TEXTS else "en"
     if intent.location and not content:
         what += convo.in_place(intent.location, language)  # "phone case for Pixel 9 Pro in Morocco"
-    budget = _BUDGET_WORD[language].format(m=money(intent.budget_max, intent.currency)) if intent.budget_max else ""
+    limits = budget.phrase(intent.budget_min, intent.budget_max, lambda v: money(v, intent.currency), language)
     if intent.stores:  # the text must say where the search is limited to, whoever wrote `content`
         extras = [m for m in intent.must_have if m.lower() not in what.lower()]
         full = " ".join([*(b for b in intent.brands if b.lower() not in what.lower()), what]) \
             + (f" ({', '.join(extras)})" if extras else "")
         if intent.location and content:
             full += convo.in_place(intent.location, language)
-        content = convo.store_text(convo.STORE_OFFER, language, intent.stores, full + budget, history)
+        content = convo.store_text(convo.STORE_OFFER, language, intent.stores, full + limits, history)
     if not content:
-        options = [t.format(what=what, budget=budget) for t in _OFFER_TEXTS[language]]
+        options = [t.format(what=what, budget=limits) for t in _OFFER_TEXTS[language]]
         content = pick_variant(options, history)
     offer = {
-        "query": intent.query, "title": title, "budget_max": intent.budget_max, "currency": intent.currency,
+        "query": intent.query, "title": title, "budget_max": intent.budget_max, "budget_min": intent.budget_min,
+        "currency": intent.currency,
         "category": intent.category, "must_have": intent.must_have, "brands": intent.brands,
         "exclude_brands": intent.exclude_brands, "intent": intent.model_dump(mode="json"),
         "constraints": convo.constraints_of(intent),  # additive: the app can show chips (budget, colour, place...)

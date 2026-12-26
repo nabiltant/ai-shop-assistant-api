@@ -538,7 +538,7 @@ def extract_product(message: str, history: list[dict] | None = None, language: s
     text = join_split_brands(message.strip())
     if not text:
         return Extraction()
-    if intent_mod._budget(text)[0] is not None:
+    if intent_mod._limits(text)[:2] != (None, None):
         text = intent_mod._strip_budget(text)
     if is_location_only(text):  # "In Morocco", "pour le Maroc": a place, there is NO product in it
         return Extraction(reason="location only", requested=True)

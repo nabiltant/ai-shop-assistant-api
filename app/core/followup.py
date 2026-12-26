@@ -13,7 +13,7 @@ Reply text is white-label (never names a store) and uses **bold** for product na
 import math
 import re
 
-from app.core import fx
+from app.core import budget, fx
 from app.core import intent as intent_mod
 from app.core.context import ConversationContext, ResultItem
 from app.core.ranking import delivery_days, is_solid, is_unrated, money, much_cheaper
@@ -236,7 +236,7 @@ def _is_new_product(text: str, sig: intent_mod.Signals, base: Intent) -> bool:
 
 def _is_same_product_again(text: str, sig: intent_mod.Signals, base: Intent) -> bool:
     """The message just names the conversation's current product again (no budget / "cheaper" change)."""
-    if sig.budget is not None or _CHEAPER.search(text):
+    if sig.priced or _CHEAPER.search(text):
         return False
     from app.core import product_lexicon as lex
 
@@ -279,18 +279,16 @@ def _nice_floor(v: float) -> float:
 
 
 def cheaper_budget(ctx: ConversationContext, base: Intent) -> float | None:
-    """A bit below what was found: 70% of the median result price (never above 80% of the old budget)."""
-    cands = []
+    """A bit under the cheapest product shown (a stray one far below the others does not count). A limit already below
+    that, or no result: a bit under the limit."""
     med = ctx.median_price()  # in the user's currency
     if med:
         user_cur = next((r.currency_user for r in ctx.results if r.price is not None), None)
-        med = fx.convert(med, user_cur, base.currency)  # the budget is written in the intent's currency
-        cands.append(med * 0.7)
-    if base.budget_max:
-        cands.append(base.budget_max * 0.8)
-    if not cands:
-        return None
-    return max(1.0, _nice_floor(min(cands)))
+        low = min(p for p in ctx.prices() if p >= med * 0.4)
+        low = fx.convert(low, user_cur, base.currency) or low  # the budget is written in the intent's currency
+        if not base.budget_max or low <= base.budget_max:
+            return max(1.0, _nice_floor(low * 0.9))
+    return max(1.0, _nice_floor(base.budget_max * 0.8)) if base.budget_max else None
 
 
 def _refine(text: str, sig: intent_mod.Signals, base: Intent, ctx: ConversationContext) -> Intent | None:
@@ -299,11 +297,15 @@ def _refine(text: str, sig: intent_mod.Signals, base: Intent, ctx: ConversationC
     new.schedule = None
     changes: list[str] = []
 
-    if _CHEAPER.search(text) and sig.budget is None:
+    if _CHEAPER.search(text) and not sig.priced:
         new.budget_max = cheaper_budget(ctx, base)
+        if new.budget_min and new.budget_max and new.budget_min >= new.budget_max:
+            new.budget_min = None
         changes.append("cheaper")
-    if sig.budget is not None and (_BUDGET_WORDS.search(text) or sig.currency_code):
-        new.budget_max = sig.budget
+    if sig.priced and (_BUDGET_WORDS.search(text) or sig.currency_code or sig.budget_min):
+        same = not sig.currency_code or sig.currency_code == base.currency
+        new.budget_min, new.budget_max = budget.merge((base.budget_min, base.budget_max) if same else (None, None),
+                                                      (sig.budget_min, sig.budget))
         if sig.currency_code:
             new.currency = sig.currency_code
         changes.append("budget")
@@ -467,9 +469,9 @@ def detect(message: str, ctx: ConversationContext | None) -> Intent | None:
         if fu:
             return Intent(kind="answer", query=base.query, currency=base.currency, followup=fu)
     topic = intent_mod.chat_topic(text)
-    if topic and topic not in ("ack",) and not (sig.budget is not None or _CHEAPER.search(text)):
+    if topic and topic not in ("ack",) and not (sig.priced or _CHEAPER.search(text)):
         return None
-    if topic == "ack" and sig.budget is None:
+    if topic == "ack" and not sig.priced:
         return None
     return _refine(text, sig, base, ctx)
 
@@ -507,7 +509,7 @@ def refine_text(intent: Intent, what: str) -> str:
     """The research-offer sentence for a refinement: "Want me to look for cheaper **hydration bladders** under
     **€35**?" `what` is the in-sentence product ("hydration bladder")."""
     change = intent.followup.change if intent.followup else None
-    budget = f" under {_b(money(intent.budget_max, intent.currency))}" if intent.budget_max else ""
+    limits = budget.phrase(intent.budget_min, intent.budget_max, lambda v: _b(money(v, intent.currency)))
     extras = [m for m in intent.must_have if m != "premium"]
     with_ = ""
     if extras and change == "must_have":
@@ -520,20 +522,20 @@ def refine_text(intent: Intent, what: str) -> str:
             (f" without {_join([_b(m) for m in withouts])}" if withouts else "")
     product = _b(plural(what))
     if change == "cheaper":
-        head = f"Want me to look for cheaper {product}{budget}?"
+        head = f"Want me to look for cheaper {product}{limits}?"
     elif change == "budget":
-        head = f"Want me to look for {product}{budget}?"
+        head = f"Want me to look for {product}{limits}?"
     elif change == "brands":
-        head = f"Want me to look for {product} from {_join([_b(b) for b in intent.brands])}{budget}?"
+        head = f"Want me to look for {product} from {_join([_b(b) for b in intent.brands])}{limits}?"
     elif change == "exclude":
         nots = f" (not {_join([_b(b) for b in intent.exclude_brands])})" if intent.exclude_brands else ""
-        head = f"Want me to look for {product} from other brands{nots}{budget}?"
+        head = f"Want me to look for {product} from other brands{nots}{limits}?"
     elif change == "premium":
         head = f"Want me to look for higher-end {product}?"
     elif change == "more":
-        head = f"Want me to look for more {product} options{budget}?"
+        head = f"Want me to look for more {product} options{limits}?"
     else:
-        head = f"Want me to look for {product}{with_}{budget}?"
+        head = f"Want me to look for {product}{with_}{limits}?"
     if intent.location and intent.location.text and change != "location":
         head = head[:-1] + f" in {_b(intent.location.text)}?"
     return head + " I'll compare prices, specs and reviews across trusted stores."

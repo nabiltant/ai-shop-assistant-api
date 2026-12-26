@@ -16,6 +16,7 @@ from pydantic import ValidationError
 
 from app.config import get_settings
 from app.core import (
+    budget,
     categories,
     convo,
     device_fetch,
@@ -56,6 +57,7 @@ log = logging.getLogger(__name__)
 
 UNPRICED_READ_MAX = 6  # listings without a price that get a phone product job (first answer stays fast)
 UNPRICED_MIN_ITEMS = 3  # relevant items without a single price -> the market counts a failure
+LOCAL_WAIT_S = 8  # how long the first answer waits for the user's local shops after the world shops
 BONUS_EXTRA_WAIT_S = 10  # the phone loads the bonus shops after the core ones: they may answer this much later
 LOCAL_DEVICE_PROBES = 2  # never-tried local stores probed on the user's phone at the start of a search
 
@@ -219,6 +221,7 @@ class SearchRun:
         self.phone_wait_s = max(self.settings.device_fetch_wait_s, self.settings.device_fetch_wait_slow_s) \
             if self.stores else self.settings.device_fetch_wait_s
         self._dirty: dict[str, dict] = {}  # product id -> cleaned title / photos to save
+        self._off_budget: dict = {}  # products were found, all outside the price limits
         self._no_photo = 0  # good matches held back because they have no photo
         # smart browsing: the user's phone loads the pages (not for a place the phone is not in: it would be localized
         # for the wrong country)
@@ -235,6 +238,7 @@ class SearchRun:
         self._used_ids: set[str] = set()  # stores of the first wave
         self._store_hit = False  # a store page (not the Shopify catalog) brought a product
         self._shop_text = bool((search.get("intent") or {}).get("shop_text"))  # set by jobs.run_schedule
+        self._local_ids: set[str] = set()  # the bonus shops of the user's own country
         self._bonus_ids: set[str] = set()  # shops outside the world core: they never hold up the answer
         self._fetched: set[tuple[str, int]] = set()  # (store, page) already asked by the widening wave
         self._widen_tasks: set[asyncio.Task] = set()
@@ -330,7 +334,14 @@ class SearchRun:
         homes = home_countries(country)
         local = [p for p in bonus if cc(p.get("country")) in homes
                  or (sel.rows.get(p["id"]) or {}).get("kind") == "local"]
+        if self.device and self.market_rows:  # always asked, also when earlier loads mostly failed: best ones first
+            more = [(p, r) for p, r in world_core.local_shops(providers, self.market_rows, homes, self.accepts)
+                    if p not in local]
+            more = more[:max(0, world_core.BONUS_MIN - len(local))]
+            local += [p for p, _ in more]
+            sel.rows = {**{p["id"]: r for p, r in more}, **sel.rows}
         bonus = (local + [p for p in bonus if p not in local])[:places]
+        self._local_ids = {p["id"] for p in local}
         chosen = [p for p, _ in core] + bonus
         self._bonus_ids = {p["id"] for p in bonus} if core else set()
         if self.location:  # "... in Morocco": the shops of that place lead and are waited for, then the world shops
@@ -397,6 +408,23 @@ class SearchRun:
             out.append({**p, **fix})
         return out
 
+    def _outside_budget(self, products: list[dict], offers: dict[str, list[dict]]) -> dict:
+        """For the text when only the price limits hid all: {limits: " under $290", nearest: "the cheapest one"}."""
+        i = self.intent
+        if not (i.budget_max or i.budget_min):
+            return {}
+        free = ranking.rank(products, offers, self.providers_by_id,
+                            i.model_copy(update={"budget_max": None, "budget_min": None}), self.currency, self.country,
+                            location=self.location)
+        prices = [v for r in free if r.best_offer and r.best_offer.get("price") is not None
+                  and (v := fx.convert(r.best_offer["price"], r.best_offer.get("currency"), i.currency)) is not None]
+        if not prices:
+            return {}
+        low = bool(i.budget_max and min(prices) > i.budget_max)
+        price = ranking.money(min(prices) if low else max(prices), i.currency)
+        return {"limits": budget.phrase(i.budget_min, i.budget_max, lambda v: ranking.money(v, i.currency)),
+                "nearest": f"the {'cheapest' if low else 'most expensive'} one costs {price}"}
+
     async def write_results(self) -> list[ranking.Ranked]:
         """Rank what we have and write the result rows. Irrelevant products are dropped by the relevance gate
         (app/core/relevance.py) and never written; at most `ranking.result_cap()` (<= 10) rows exist per search,
@@ -409,6 +437,7 @@ class SearchRun:
                                   location=self.location)
             ranked = ranked[: ranking.result_cap()]  # belt and braces: never more than 10 cards
             await self._repair(ranked)
+            self._off_budget = {} if ranked else self._outside_budget(shown, offers)
             if ranked:
                 await db.insert("search_results", [
                     {"search_id": self.search_id, "user_id": self.user_id, "product_id": r.product["id"],
@@ -1037,6 +1066,9 @@ class SearchRun:
         late = {t for t in core_tasks if not t.done()}
         if late and self._store_hit:
             await asyncio.wait(late, timeout=min(self.settings.discover_grace_s, max(0.0, end_at - time.monotonic())))
+        local = {t for t, sp in zip(tasks, specs, strict=True) if sp.provider["id"] in self._local_ids and not t.done()}
+        if local and self._store_hit:  # they lead the answer when they bring something
+            await asyncio.wait(local, timeout=min(LOCAL_WAIT_S, max(0.0, end_at - time.monotonic())))
         if shopify and not self.product_ids:  # no store helped: the catalog is what is left
             await asyncio.wait({shopify}, timeout=max(0.0, end_at - time.monotonic()))
 
@@ -1537,8 +1569,9 @@ class SearchRun:
     def _tried(self, ranked: list[ranking.Ranked]) -> dict:
         """What the search tried (never a store name): used by the "nothing matched" text and the metadata."""
         country = getattr(self.intent, "country", None)
+        off = {} if ranked or not self._off_budget else {"off_budget": self._off_budget}
         trouble = {} if ranked or not (why := self.trouble()) else {"trouble": why}
-        return {**trouble, "query": self._terms or self.search["query"], "listings": self._raw_total,
+        return {**trouble, **off, "query": self._terms or self.search["query"], "listings": self._raw_total,
                 "stores": len([p for p, c in self._store_counts.items() if c["items"]]) or len(self._used_ids),
                 "unreadable": self._unreadable, "recovered": self._recovered,
                 "suggestions": [] if ranked else relevance.suggest_queries(self.search["query"], country)}

@@ -21,8 +21,9 @@ class OfferError(Exception):
 
 
 def offer_intent(offer: dict, currency: str) -> Intent:
-    data = dict(offer.get("intent") or {k: offer.get(k) for k in ("query", "budget_max", "currency", "category",
-                                                                  "must_have", "brands") if offer.get(k) is not None})
+    data = dict(offer.get("intent") or {k: offer.get(k) for k in ("query", "budget_max", "budget_min", "currency",
+                                                                  "category", "must_have", "brands")
+                                        if offer.get(k) is not None})
     data.setdefault("currency", currency)
     intent = Intent.model_validate({**data, "kind": "research"})
     if not intent.query.strip():

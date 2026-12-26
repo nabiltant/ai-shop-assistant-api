@@ -295,7 +295,8 @@ async def load(conversation_id: str, *, current: str | None = None, history_limi
                 offer = meta.get("offer") or {}
                 ctx.offer = {"message_id": offer_msg["id"], "state": meta.get("state", "pending"), **offer}
                 ctx.offer_intent = _intent(offer.get("intent") or {k: offer.get(k) for k in (
-                    "query", "budget_max", "currency", "category", "must_have", "brands") if offer.get(k) is not None})
+                    "query", "budget_max", "budget_min", "currency", "category", "must_have",
+                    "brands") if offer.get(k) is not None})
         # "I can't search that store": the product waits for the user's answer ("yes, all stores", "under 50 then")
         if last and (last.get("metadata") or {}).get("guidance") == "store_unavailable":
             ctx.offer_intent = _intent(last["metadata"].get("draft")) or ctx.offer_intent

@@ -13,7 +13,7 @@ import re
 from typing import TYPE_CHECKING
 
 from app.config import get_settings
-from app.core import llm, relevance
+from app.core import budget, llm, relevance
 from app.core.schemas import Intent, ScheduleDraft, parse_price
 
 if TYPE_CHECKING:
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 # ------------------------------------------------------------------ budget / currency
-_CUR_WORDS = (r"€|\$|£|₹|eur(?:os?)?|usd|dollars?|bucks|gbp|pounds?|inr|rs\.?|rupees?|cad|ca\$|c\$|mad|dhs?|dirhams?")
+_CUR_WORDS = budget.CUR_WORDS
 _BUDGET = re.compile(
     r"(?P<kw>under|below|less than|cheaper than|max(?:imum)?|up to|upto|<|budget(?: of| is)?|for|around|about|"
     r"within|unter|bis|moins de)\s*"
@@ -326,7 +326,8 @@ Return ONLY a JSON object:
 {"kind": "chat" | "research" | "schedule" | "answer",
  "query": "<short product search terms, English, no budget words; empty string for chat>",
  "category": "<electronics|fashion|home|beauty|sports|toys|grocery|other or null>",
- "budget_max": <number or null>, "currency": "<ISO code>",
+"budget_max": <number or null>, "budget_min": <number or null; "over 500" is a minimum, never budget_max>,
+ "currency": "<ISO code>",
  "must_have": ["<feature>", ...], "brands": ["<brand>", ...], "exclude_brands": ["<brand>", ...],
  "followup": null | {"type": "refine"|"best"|"compare"|"cheapest"|"top_rated"|"fastest"|"detail"|"feature"|
                              "price"|"stock"|"delivery"|"track"|"rated"|"feedback",
@@ -373,12 +374,14 @@ def normalize_query(query: str) -> str:
 
 
 def cache_key(intent: Intent, country: str | None) -> str:
-    budget = int(intent.budget_max) if intent.budget_max else ""
-    key = f"{normalize_query(intent.query)}|max={budget}|{(country or '').upper()}"
+    highest = int(intent.budget_max) if intent.budget_max else ""
+    key = f"{normalize_query(intent.query)}|max={highest}|{(country or '').upper()}"
     extra = [f"{name}={','.join(sorted(v.lower() for v in vals))}"
              for name, vals in (("b", intent.brands), ("m", intent.must_have), ("x", intent.exclude_brands)) if vals]
     if intent.location and (intent.location.country or intent.location.city):
         extra.append("loc=" + (intent.location.city or intent.location.country or "").lower())
+    if intent.budget_min:
+        extra.append(f"min={int(intent.budget_min)}")
     if intent.stores:
         extra.append("s=" + ",".join(sorted(s.lower() for s in intent.stores)))
     return "|".join([key, *extra])  # refinements ("other brands", "in black") never reuse the plain search
@@ -464,7 +467,8 @@ class Signals:
                     continue
                 if brand not in self.brands:
                     self.brands.append(brand)
-        self.budget, self.currency_code = _budget(text)
+        self.budget_min, self.budget, self.currency_code = _limits(text)
+        self.priced = self.budget is not None or self.budget_min is not None  # the message names a price limit
         verbs = {m.group(0).lower() for m in _SHOP_VERBS.finditer(text)}
         if verbs and verbs <= {"need", "want"} and _WANT_TO_DO.search(text):
             verbs = set()  # "I want to talk", "I need to sleep": not shopping
@@ -480,7 +484,19 @@ class Signals:
         return self.categories[0] if self.categories else None
 
 
-def _budget(text: str) -> tuple[float | None, str | None]:
+def _limits(text: str) -> tuple[float | None, float | None, str | None]:
+    """(minimum, maximum, currency code) the message names: "over 500$" -> (500, None, "USD")."""
+    low, high, cur, rest = budget.read(text)
+    code = _CURRENCY.get((cur or "").lower().rstrip("."))
+    if high is None and (low is None or _BUDGET.search(rest)):
+        high, other = _max_budget(rest)
+        code = other or code
+    if low is not None and high is not None and low >= high:
+        high = None
+    return low, high, code
+
+
+def _max_budget(text: str) -> tuple[float | None, str | None]:
     m = _BUDGET.search(text)
     num = k = cur = None
     loose = m and m.group("kw").lower() in ("for", "around", "about", "within", "bis", "max", "maximum")
@@ -500,7 +516,7 @@ def _budget(text: str) -> tuple[float | None, str | None]:
 
 
 def _strip_budget(text: str) -> str:
-    t = _BUDGET.sub(" ", text)
+    t = _BUDGET.sub(" ", budget.read(text)[3])
     return _AMOUNT.sub(" ", t)
 
 
@@ -592,7 +608,7 @@ def is_sentence(text: str, sig: "Signals | None" = None) -> bool:
     signal (category / brand / model / unit / budget) and without an explicit request verb ("find", "buy", "looking
     for"...). Such a message is conversation, never a research offer built from its words."""
     sig = sig or Signals(text)
-    if sig.strong or sig.budget is not None:
+    if sig.strong or sig.priced:
         return False
     verbs = {m.group(0).lower() for m in _SHOP_VERBS.finditer(text)}
     if verbs - _WEAK_VERBS:
@@ -641,7 +657,8 @@ def _rule_based(message: str, default_currency: str = "EUR") -> Intent:
     language = lang_mod.detect(text)
     sig = Signals(text)
     currency = sig.currency_code or default_currency
-    base = {"currency": currency, "budget_max": sig.budget, "category": sig.category, "brands": sig.brands,
+    base = {"currency": currency, "budget_max": sig.budget, "budget_min": sig.budget_min,
+            "category": sig.category, "brands": sig.brands,
             "language": language}
 
     def chat() -> Intent:
@@ -650,9 +667,9 @@ def _rule_based(message: str, default_currency: str = "EUR") -> Intent:
     if not text:
         return chat()
 
-    query_src = _strip_budget(text) if sig.budget is not None else text
+    query_src = _strip_budget(text) if sig.priced else text
     sched = _SCHEDULE.search(text)
-    if sched and (sig.strong or sig.budget is not None or _SCHEDULE_ACTION.search(text)):
+    if sched and (sig.strong or sig.priced or _SCHEDULE_ACTION.search(text)):
         q = _SCHEDULE.sub(" ", query_src)
         q = re.sub(r"\b(on|at|and|tell me|if|whether|check|track|monitor|watch|notify me|alert me|remind me|"
                    r"price|prices|is|are|drops?|goes|gets|cheaper|morning|evening|night|\d{1,2}(:\d{2})?\s*(am|pm|h)?)"
@@ -671,7 +688,7 @@ def _rule_based(message: str, default_currency: str = "EUR") -> Intent:
     if topic and topic != "ack":
         # small talk wins unless the message clearly also asks for a product ("hi, I need a laptop")
         if topic not in ("meta", "confused", "bot") and sig.strong and (
-                sig.shop_verb or sig.budget is not None or sig.brands or sig.models):
+                sig.shop_verb or sig.priced or sig.brands or sig.models):
             return Intent(kind="research", query=query, **base)
         return chat()
     if sig.strong:
@@ -683,7 +700,7 @@ def _rule_based(message: str, default_currency: str = "EUR") -> Intent:
         if sig.strong_verb:
             return Intent(kind="research", query=query, **base)
         return chat()
-    if (sig.shop_verb or sig.budget is not None) and language != "ar":
+    if (sig.shop_verb or sig.priced) and language != "ar":
         return Intent(kind="research", query=query, **base)
     if looks_like_product(text, query, language):
         return Intent(kind="research", query=query, **base)

@@ -123,8 +123,9 @@ def constraints_of(intent: Intent | None) -> dict:
     if intent is None:
         return {}
     out: dict = {}
-    if intent.budget_max:
-        out["budget"] = {"max": intent.budget_max, "currency": intent.currency}
+    if intent.budget_max or intent.budget_min:
+        out["budget"] = {k: v for k, v in (("max", intent.budget_max), ("min", intent.budget_min)) if v} | {
+            "currency": intent.currency}
     rest = []
     for m in intent.must_have:
         low = m.lower().strip()

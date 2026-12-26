@@ -38,7 +38,7 @@ import re
 from dataclasses import dataclass, field
 
 from app.core import ambiguity as amb
-from app.core import fx
+from app.core import budget, fx
 from app.core import intent as intent_mod
 from app.core import product_lexicon as lex
 from app.core.schemas import parse_price
@@ -61,6 +61,7 @@ class Turn:
     metadata: dict = field(default_factory=dict)
     request: str = ""  # offer: the refined product phrase (goes through the normal pipeline)
     budget_max: float | None = None
+    budget_min: float | None = None
     currency: str | None = None
     must_have: list[str] = field(default_factory=list)
     mode: str = "exact"  # exact | skip | default | free (how the phrase was chosen)
@@ -75,8 +76,7 @@ class ConversationState:
     pending: dict | None = None  # `clarify` of the assistant message right before the user's message
     asked_terms: dict[str, int] = field(default_factory=dict)  # term -> highest step asked in this conversation
     asked_texts: set[str] = field(default_factory=set)  # every assistant text so far (never repeated)
-    budget: float | None = None  # a budget the user gave earlier in the conversation
-    currency: str | None = None
+    limits: dict = field(default_factory=dict)  # {budget, budget_min, currency} the user gave earlier
     recipient: str | None = None  # "wife"
 
 
@@ -94,9 +94,9 @@ def state_from_history(history: list[dict] | None) -> ConversationState:
                 st.asked_terms[c["term"]] = max(st.asked_terms.get(c["term"], 0), int(c.get("step") or 1))
         elif h.get("role") == "user":
             text = str(h.get("content") or "")
-            b, cur = intent_mod._budget(text)
-            if b is not None and not was_answer and _standalone_budget(text):
-                st.budget, st.currency = b, cur
+            limits = parse_limits(text)
+            if limits and not was_answer and _standalone_budget(text):
+                st.limits = limits
     if hist and hist[-1].get("role") == "assistant" and isinstance(hist[-1].get("clarify"), dict) \
             and hist[-1]["clarify"].get("term"):
         st.pending = hist[-1]["clarify"]
@@ -126,8 +126,9 @@ def llm_state_line(history: list[dict] | None) -> str:
                     f"research (collected so far: {c.get('collected') or {}}).")
     elif st.asked_terms:
         bits.append("Already clarified in this conversation: " + ", ".join(sorted(st.asked_terms)) + ".")
-    if st.budget:
-        bits.append(f"Budget the user mentioned earlier: {st.budget:g}{(' ' + st.currency) if st.currency else ''}.")
+    if st.limits:
+        said = budget.phrase(st.limits.get("budget_min"), st.limits.get("budget"), lambda v: f"{v:g}")
+        bits.append(f"Budget the user mentioned earlier:{said} {st.limits.get('currency') or ''}".rstrip() + ".")
     return " ".join(bits)
 
 
@@ -223,7 +224,7 @@ OFFER = {
         ["سأختار **{what}**{budget}، فهو الأكثر شيوعاً. هل أبدأ؟"]),
 }
 OFFER["free"] = OFFER["exact"]
-BUDGET_WORD = {"en": " under {m}", "fr": " à moins de {m}", "ary": " b budget {m}", "ar": " بأقل من {m}"}
+NOTED_LIMITS = {"en": "Noted, {m}.", "fr": "Noté, {m}.", "ary": "Wakha, {m}.", "ar": "حسناً، {m}."}
 
 GIFT_Q = {
     "ask_both": _t(
@@ -314,6 +315,8 @@ def _metadata(term: amb.Term, lang: str, step: int, kind: str, question: str, op
 
 def _collected_note(collected: dict, lang: str, currency: str | None, skip_budget: bool = False) -> str:
     b = collected.get("budget")
+    if collected.get("budget_min") and not skip_budget:
+        return NOTED_LIMITS[lang].format(m=_limits_text(collected, lang, currency).strip()) + " "
     if not b or skip_budget:
         return ""
     return NOTED_BUDGET[lang][0].format(m=fmt_money(b, collected.get("currency") or currency)) + " "
@@ -398,30 +401,37 @@ def _ask_budget(term: amb.Term, st: ConversationState, lang: str, *, query: str,
 
 def _offer(term_key: str, query: str, mode: str, collected: dict, lang: str, currency: str, st: ConversationState,
            must_have: list[str] | None = None) -> Turn:
-    budget = collected.get("budget")
-    cur = collected.get("currency") or currency
-    bstr = BUDGET_WORD[lang].format(m=fmt_money(budget, cur)) if budget else ""
+    bstr = _limits_text(collected, lang, currency)
     variants = [v.replace("{budget}", bstr) for v in OFFER[mode][lang]]
     text = variants[len(st.asked_texts) % len(variants)]  # {what} is filled by the caller (cleaned title)
-    return Turn(action="offer", content=text, request=query, budget_max=budget, currency=collected.get("currency"),
+    return Turn(action="offer", content=text, request=query, budget_max=collected.get("budget"),
+                budget_min=collected.get("budget_min"), currency=collected.get("currency"),
                 must_have=list(must_have or collected.get("must_have") or []), mode=mode, term=term_key, language=lang,
                 location=collected.get("location") if isinstance(collected.get("location"), dict) else None)
 
 
 # ------------------------------------------------------------------ parsing a reply
-def parse_budget(text: str, loose: bool = False) -> tuple[float | None, str | None]:
-    b, cur = intent_mod._budget(text)
-    if b is None and loose:
+def _limits_text(collected: dict, lang: str, currency: str | None) -> str:
+    cur = collected.get("currency") or currency
+    return budget.phrase(collected.get("budget_min"), collected.get("budget"), lambda v: fmt_money(v, cur), lang)
+
+
+def parse_limits(text: str, loose: bool = False) -> dict:
+    """{"budget": maximum, "budget_min": minimum, "currency"}, {} when the text names no price."""
+    low, b, cur = intent_mod._limits(text)
+    if b is None and low is None and loose:
         m = re.search(r"(?<![\w.])(\d[\d.,]*)\s*(k)?(?![\w])", text.lower())
         if m:
             v = parse_price(m.group(1))
             if v:
                 b = v * 1000 if m.group(2) else v
-    return b, cur
+    if b is None and low is None:
+        return {}
+    return {"budget": b, "currency": cur} | ({"budget_min": low} if low else {})
 
 
 def _strip_budget(text: str) -> str:
-    return intent_mod._strip_budget(text) if intent_mod._budget(text)[0] is not None else text
+    return intent_mod._strip_budget(text) if parse_limits(text) else text
 
 
 def _looks_unrelated(text: str, language: str, probe) -> bool:
@@ -474,10 +484,11 @@ def _resolve_pending(st: ConversationState, message: str, *, language: str, name
     kind = c.get("kind") or "options"
     group = c.get("group")
     text = message.strip()
-    b, cur = parse_budget(text, loose=(kind == "budget"))
-    if b is not None:
-        collected["budget"], collected["currency"] = b, cur or collected.get("currency")
-    rest = _strip_budget(text) if b is not None else text
+    limits = parse_limits(text, loose=(kind == "budget"))
+    if limits:
+        collected.pop("budget_min", None)
+        collected |= {**limits, "currency": limits["currency"] or collected.get("currency")}
+    rest = _strip_budget(text) if limits else text
     rest = rest.strip()
     meta = amb.meaning(rest) if rest else None
     gift = term.level == "gift"
@@ -488,7 +499,7 @@ def _resolve_pending(st: ConversationState, message: str, *, language: str, name
     # ---- budget step
     if kind == "budget":
         query = collected.get("query") or original
-        if b is not None or meta in ("skip", "idk", "choose"):
+        if limits or meta in ("skip", "idk", "choose"):
             return finish(query, "exact")
         if meta == "why":
             return _ask_budget(term, st, lang, query=query, label=query, collected=collected, currency=currency,
@@ -570,7 +581,7 @@ def _after_option(term: amb.Term, st: ConversationState, lang: str, query: str, 
     collected = {**collected}
     if must:
         collected["must_have"] = list(dict.fromkeys([*collected.get("must_have", []), *must]))
-    if term.level == "broad" and term.budget_eur and not collected.get("budget") and step < MAX_STEPS:
+    if term.level == "broad" and term.budget_eur and not (collected.get("budget") or collected.get("budget_min")) and step < MAX_STEPS:
         label = query
         return _ask_budget(term, st, lang, query=query, label=label, collected=collected, currency=currency,
                            original=original)
@@ -619,16 +630,12 @@ def _start_gift(message: str, st: ConversationState, lang: str, currency: str, n
         return None
     group = amb.GIFT_RECIPIENTS[recipient][0] if recipient else "neutral"
     term = amb.gift_term(group)
-    b, cur = parse_budget(message)
     collected: dict = {}
     if recipient:
         collected["recipient"] = recipient
     if occasion:
         collected["occasion"] = occasion
-    if b is not None:
-        collected["budget"], collected["currency"] = b, cur
-    elif st.budget:
-        collected["budget"], collected["currency"] = st.budget, st.currency
+    collected |= parse_limits(message) or st.limits
     if left:  # "gift watch for dad": the interest / product is already named
         hit = amb.match_option(term, " ".join(left))
         if not hit:
@@ -656,8 +663,8 @@ def _start(message: str, st: ConversationState, *, language: str, name: str | No
     gift = _start_gift(message, st, lang, currency, name)
     if gift is not None:
         return gift
-    b, cur = parse_budget(message)
-    text = _strip_budget(message) if b is not None else message
+    limits = parse_limits(message)
+    text = _strip_budget(message) if limits else message
     try:
         ex = lex.extract_product(text, None, "fr" if language in ("fr", "ary") else "en")
         phrase = ex.phrase if ex.verdict in ("yes", "uncertain") else ""
@@ -674,11 +681,7 @@ def _start(message: str, st: ConversationState, *, language: str, name: str | No
     modifier = any(t in amb._MODIFIERS for t in toks)
     if term.level == "broad" and (has_results or modifier or (probe and probe(message))):
         return None  # a searching sentence ("best laptop"), or the user is mid-research: offer it as usual
-    collected: dict = {}
-    if b is not None:
-        collected["budget"], collected["currency"] = b, cur
-    elif st.budget and term.level == "broad":
-        collected["budget"], collected["currency"] = st.budget, st.currency
+    collected: dict = dict(limits or (st.limits if term.level == "broad" else {}))
     if det.direct:
         query = " ".join([det.direct.query, *[e for e in det.extras if e not in det.direct.query.split()]])
         return _offer(term.key, query, "exact", collected, lang, currency, st)

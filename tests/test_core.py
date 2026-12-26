@@ -172,7 +172,7 @@ def test_ranking_badges_and_budget():
         "c": [{"id": "oc", "provider_id": "p1", "price": 400, "shipping_cost": 0}],
     }
     ranked = rank(products, offers, {"p1": {"name": "Store", "priority": 10}}, Intent(query="x", budget_max=200))
-    assert ranked[-1].product["id"] == "c"
+    assert "c" not in [r.product["id"] for r in ranked]  # above the maximum: not shown
     assert ranked[0].badge == "best_overall"
     badges = {r.product["id"]: r.badge for r in ranked}
     assert "best_price" in badges.values()

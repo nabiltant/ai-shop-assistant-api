@@ -306,6 +306,7 @@ class Intent(BaseModel):
     query: str
     category: str | None = None
     budget_max: float | None = None
+    budget_min: float | None = None  # "over 500": a minimum, see app/core/budget.py
     currency: str = "EUR"
     must_have: list[str] = Field(default_factory=list)
     brands: list[str] = Field(default_factory=list)

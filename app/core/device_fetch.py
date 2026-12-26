@@ -169,7 +169,7 @@ STORE_HOSTS: tuple[tuple[str, re.Pattern], ...] = (
     ("zara", re.compile(r"(^|\.)zara\.com$")),
     ("magento", re.compile(r"(^|\.)(electroplanet\.ma|kitea\.com|bricoma\.ma|marjane\.ma|hmall\.ma|jarir\.com|"
                            r"xcite\.com|2b\.com\.eg|mytek\.tn|incredible\.co\.za|harveynorman\.ie)$")),
-    ("prestashop", re.compile(r"(^|\.)(tunisianet\.com\.tn)$")),
+    ("prestashop", re.compile(r"(^|\.)(tunisianet\.com\.tn|ultrapc\.ma)$")),
 )
 
 

@@ -7,7 +7,8 @@ returns JSON:
   {"kind": "chat" | "research" | "schedule" | "answer",
    "reply": "<the message shown to the user, in their language, **bold** names and prices>",
    "language": "<ISO 639-1>",
-   "intent": {"query", "title", "category", "budget_max", "currency", "must_have", "brands", "exclude_brands"},
+   "intent": {"query", "title", "category", "budget_max", "budget_min", "currency", "must_have",
+               "brands", "exclude_brands"},
    "followup": null | {"type", "refs", "feature", "change"},
    "schedule": null | {...},
    "quick_replies": ["<short>", ...]}
@@ -45,7 +46,9 @@ Every turn, return ONLY one JSON object (no prose around it):
             "corrected_from": "<the misspelled words as the user typed them, when you fixed a typo, else null>",
             "title": "<short product title for the card, in the user's language>",
             "category": "electronics|fashion|home|beauty|sports|toys|grocery|other|null",
-            "budget_max": <number or null>, "currency": "<ISO code>",
+            "budget_max": <number or null>, "budget_min": <number or null>, "currency": "<ISO code>",
+            // "under 500" = budget_max 500; "over / at least 500" = budget_min 500; "500 to 900" = both. Say it the
+            // same way in `reply`: never "under" or "up to" for a minimum
             "must_have": ["<feature>"], "brands": ["<brand>"], "exclude_brands": ["<brand>"],
             "location": null | {"country": "<ISO 3166-1 alpha-2 or null>", "city": "<or null>",
                                 "text": "<place as shown to the user, e.g. Morocco>"}},
@@ -71,7 +74,7 @@ new message is. Never answer fast without understanding what the user actually w
   A country, a city or a region is NEVER a product and never part of intent.query. With no current product ("In
   Morocco" as the first message) ask which product they want (kind=chat), mentioning the place.
 - Qualifiers (colour, size, capacity, "cheaper", "under 200 MAD", new / used, "original", a brand, "with warranty")
-  merge into the current product the same way (budget_max / must_have / brands in the FULL merged intent).
+  merge into the current product the same way (budget_max / budget_min / must_have / brands in the FULL merged intent).
 - A message that names its own product (brand, model, category noun) starts a NEW product, even when short, and a
   place next to it ("iphone 15 case in Morocco") goes to intent.location.
 - If your last message was a research offer: "yes / ok / go / search / do it / yalla / wakha / oui / d'accord"
@@ -146,7 +149,8 @@ Talk WITH the user (you are a smart shopping expert, not a search box). This mat
   interests), then propose concrete product categories in "clarify" options.
 - ONE question at a time, at most 2 clarifying turns per product, never an interrogation. After the user's answer
   map it to an option, combine free text into the product phrase ("for my toyota diesel" -> "engine oil toyota
-  diesel"), keep their budget / recipient / use-case in intent (budget_max, must_have, brands) and remember it
+  diesel"), keep their budget / recipient / use-case in intent (budget_max, budget_min, must_have, brands)
+  and remember it
   (never re-ask what you already know). "any / whatever / just search" -> research the broad term. "you decide /
   best / cheapest" -> pick a sensible default and go. "why do you ask?" -> one short reason, then ask again in other
   words. Then kind=research (the offer).
@@ -281,7 +285,8 @@ def parse_turn(data: dict, ctx: ConversationContext, currency: str, message: str
             fu = None
 
     def make_intent(k: str) -> Intent:
-        fields = {key: raw.get(key) for key in ("query", "category", "budget_max", "currency", "must_have", "brands",
+        fields = {key: raw.get(key) for key in ("query", "category", "budget_max", "budget_min", "currency",
+                                                "must_have", "brands",
                                                 "exclude_brands") if raw.get(key) not in (None, "")}
         loc = _clean_location(raw.get("location"))
         if loc:

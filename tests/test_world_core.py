@@ -67,7 +67,7 @@ def test_every_country_gets_the_world_shops_first(country, currency, amazon, hos
 def test_local_shops_are_a_bonus_after_the_core():
     run = run_for()
     ids, _ = plan(run)
-    assert len(ids) == 7 and set(ids[5:]) <= {"jumia_ma", "shop_ma", "third_ma"} and run._bonus_ids == set(ids[5:])
+    assert len(ids) == 8 and set(ids[5:]) == {"jumia_ma", "shop_ma", "third_ma"} and run._bonus_ids == set(ids[5:])
     assert set(run.selection.rows) == set(ids) - {"amazon_com"}  # the health machine still learns from every shop
     run = run_for(location={"country": "Morocco", "text": "in Morocco"})
     ids, _ = plan(run)  # "... in Morocco": the shops of that place lead and are waited for
@@ -76,12 +76,12 @@ def test_local_shops_are_a_bonus_after_the_core():
 
 
 @pytest.mark.parametrize("rows", [ROWS, []])
-def test_two_local_places_also_without_a_phone(rows):
+def test_three_local_places_also_without_a_phone(rows):
     provs = [{**p, "setup_status": "active"} for p in WORLD + LOCAL]
     rows = [{**r, "status": "active", "via": "server"} for r in rows]
     run = run_for(online=False, providers=provs, rows=rows)
     ids = [p["id"] for p in run.pick_providers()]
-    assert len(ids) == 7 and set(ids[:5]) == CORE | {"amazon_com"} and all(i.endswith("_ma") for i in ids[5:])
+    assert len(ids) == 8 and set(ids[:5]) == CORE | {"amazon_com"} and all(i.endswith("_ma") for i in ids[5:])
     assert run._bonus_ids == set(ids[5:])
 
 

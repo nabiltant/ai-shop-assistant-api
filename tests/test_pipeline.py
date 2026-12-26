@@ -156,8 +156,9 @@ async def test_full_search_pipeline(fake, monkeypatch):
     assert max(len(v) for v in per_product.values()) >= 2
 
     # enrichment landed in the catalog
-    top = next(p for p in fake.t("products") if p["id"] == results[0]["product_id"])
-    assert top["specs"] and len(top["images"]) >= 2
+    shown = [p for p in fake.t("products") if p["id"] in {r["product_id"] for r in results}]
+    top = next(p for p in shown if p["specs"])
+    assert len(top["images"]) >= 2  # the first products of each store
 
     assert msg["status"] == "complete" and msg["search_id"] == search["id"]
     assert "top picks" in msg["content"] and "trusted stores" in msg["content"]

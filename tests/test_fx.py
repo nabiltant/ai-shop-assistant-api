@@ -76,7 +76,7 @@ def test_fmt_money():
 
 
 def test_budget_is_applied_in_the_budget_currency(monkeypatch):
-    """Budget 500 MAD (~46 EUR): a 40 EUR offer fits, a 60 EUR offer is penalised."""
+    """Budget 500 MAD (~46 EUR): a 40 EUR offer fits, a 60 EUR offer is not shown."""
     _use(monkeypatch, lambda r: httpx.Response(200, json=PAYLOAD))
     fx._rates.update({"MAD": 11.0})  # 1 EUR = 11 MAD
     products = [{"id": "a", "title": "A", "rating": 4.5, "review_count": 500},
@@ -85,7 +85,7 @@ def test_budget_is_applied_in_the_budget_currency(monkeypatch):
               "b": [{"id": "ob", "provider_id": "x", "price": 60.0, "currency": "EUR"}]}
     intent = Intent(query="x", budget_max=500, currency="MAD")
     rows = {r.product["id"]: r for r in ranking.rank(products, offers, {}, intent, "MAD")}
-    assert rows["a"].parts["price"] == 1.0 and rows["b"].parts["price"] == 0.0  # b: over budget
+    assert rows["a"].parts["price"] == 1.0 and "b" not in rows  # b: over budget
     intent_big = Intent(query="x", budget_max=1000, currency="MAD")  # ~91 EUR: both fit
     rows = {r.product["id"]: r for r in ranking.rank(products, offers, {}, intent_big, "MAD")}
     assert rows["b"].parts["price"] == 0.0  # lowest-priced is 1.0, the other the worst of two but not penalised

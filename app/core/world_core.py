@@ -4,11 +4,10 @@ The user's phone loads them, so a refusal of our SERVER (provider_markets.status
 leave them out. Without a phone only the ones our server can reach are used. Other shops (local ones first) are a
 bonus: they come after the core and never hold up the answer (orchestrator.discover)."""
 
-from app.core import device_fetch
+from app.core import categories, device_fetch
 from app.core.regions import GLOBAL, amazon_host, cc, ebay_host, shopping_region
 
 FAMILIES = ("ebay", "amazon", "aliexpress", "google", "etsy")  # the phone loads 3 pages at a time, in this order
-BONUS_MIN = 2  # places for other shops (local ones first) even when the core fills MAX_PROVIDERS_PER_SEARCH
 ETSY_SEARCH = "https://www.etsy.com/search?q={q}"  # used when its market row has no search address
 MIN_PHONE_TRIES = 5
 
@@ -34,6 +33,29 @@ def poor_on_phone(row: dict | None) -> bool:
     """Phones mostly failed to load this shop: not worth one of the few bonus places."""
     ok, bad = int((row or {}).get("device_ok_count") or 0), int((row or {}).get("device_fail_count") or 0)
     return ok + bad >= MIN_PHONE_TRIES and ok * 2 < bad
+
+
+BONUS_MIN = 3  # places for other shops, the user's local ones first, even when the core fills the limit
+_NO_PAGE = ("name_not_resolved", "not on the store's host", "http_404", "http 404")
+
+
+def local_shops(providers: list[dict], rows: list[dict], homes: set[str] | tuple | list,
+                accepts: tuple[str, ...] | None) -> list[tuple[dict, dict]]:
+    """(shop, its market row) of the shops of the user's country the phone can try, best first: those that sell such
+    products, then those a phone read before. Not the ones whose address is known to be wrong."""
+    by_id = {p["id"]: p for p in providers}
+    out = []
+    for r in rows:
+        p = by_id.get(r["provider_id"])
+        if (not p or not p.get("is_enabled", True) or cc(p.get("country")) not in homes or family(p)
+                or cc(r.get("country")) not in homes or r.get("ships_to_country") is False
+                or not device_fetch.supported(p) or categories.store_fit(p, r, accepts) == categories.MISMATCH):
+            continue
+        ok, bad = int(r.get("device_ok_count") or 0), int(r.get("device_fail_count") or 0)
+        if not ok and any(k in str(r.get("last_error") or "").lower() for k in _NO_PAGE):
+            continue
+        out.append(((not ok, categories.fit_rank(p, r, accepts), -ok / (ok + bad + 1), p["id"]), p, r))
+    return [(p, r) for _, p, r in sorted(out, key=lambda x: x[0])]
 
 
 def pick(providers: list[dict], rows: list[dict] | None, country: str | None, currency: str | None, device: bool,
