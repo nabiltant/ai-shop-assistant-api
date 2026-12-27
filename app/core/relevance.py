@@ -620,10 +620,21 @@ def model_tokens(query: str) -> list[str]:
     return [t for t in tokens(clean_search_text(query)) if is_model_token(t)]
 
 
+# "mid-range", "high end", "entry level": a price level, not words a product title has to contain.
+_PRICE_TIER = re.compile(
+    r"\b(?:(?:mid|high|low|entry)[\s-]?(?:range|end)|entry[\s-]level|budget[\s-]friendly|"
+    r"(?:haut|milieu|entree|entrée|bas)[\s-]de[\s-]gamme)\b", re.IGNORECASE)
+
+
+def strip_price_tier(query: str) -> str:
+    """The query without its price-level phrase (kept as it is when nothing else would be left)."""
+    return " ".join(_PRICE_TIER.sub(" ", query).split()) or query
+
+
 def content_tokens(query: str) -> list[str]:
     """Query words that say something about the product (no stop words, colors, sizes, countries)."""
     out = []
-    for t in tokens(clean_search_text(query)):
+    for t in tokens(clean_search_text(strip_price_tier(query))):
         if t in STOP_WORDS or t in COLOR_WORDS or t in COUNTRY_WORDS or t in SIZE_WORDS or len(t) < 2:
             continue
         out.append(t)
@@ -690,6 +701,21 @@ _SOLD_AS_KITS = {"fishing", "lure", "lures", "bait", "baits", "tackle", "hook", 
 _KITS = {"kit", "kits", "box", "boxes", "set", "pack", "bag"}
 
 
+_COMPUTER_WORDS = {"pc", "computer", "ordinateur"}
+_CASE_NOUNS = {"case", "cases", "chassis", "boitier"}
+_CASE_PHRASES = (" pc case", " computer case", " gaming case", " case pc ", " boitier pc ", " boitier gaming ")
+_TOWER_WORDS = {"tower", "atx", "matx", "itx"}
+_CPU_NAMED = re.compile(r"\b(?:ryzen|intel|i[3579]|celeron|pentium|xeon|athlon|threadripper)")
+
+
+def _is_empty_pc_case(norm: str, toks: list[str]) -> bool:
+    """An empty computer case ("Mid Tower Gaming PC Case"): a title that names a processor is a full PC."""
+    words = set(toks)
+    if not words & _CASE_NOUNS or _CPU_NAMED.search(norm):
+        return False
+    return bool(words & _TOWER_WORDS) or any(p in f" {norm} " for p in _CASE_PHRASES)
+
+
 def is_accessory(title: str, query_words: set[str] | None = None) -> bool:
     """True when the title says the item is FOR a product instead of being it ("Hard Case for ProSensor 710").
 
@@ -700,6 +726,8 @@ def is_accessory(title: str, query_words: set[str] | None = None) -> bool:
         return False
     norm = normalize(title)
     toks = norm.split()
+    if qw & _COMPUTER_WORDS and _is_empty_pc_case(norm, toks):
+        return True
     kits = _KITS if qw & _SOLD_AS_KITS else set()
     if any(p in norm for p in _ACCESSORY_PHRASES if p.split()[0] not in kits):
         return True
@@ -1205,6 +1233,7 @@ def core_terms(query: str, brands: list[str] | None = None) -> list[tuple[str, f
     """The query's content words with their IDF-style weights, most distinctive first. Spec values ("1200w") are
     not terms (see `spec_gaps`); soft words weigh little; a long pasted title is reduced to its distinctive core
     (a brand the user did not type as such weighs W_BRAND_SOFT: a missing one makes the item CLOSE, not wrong)."""
+    query = strip_price_tier(query)
     bset = {normalize(b) for b in (brands or [])}
     bwords = {w for b in bset for w in b.split()}
     if is_long_query(query):
