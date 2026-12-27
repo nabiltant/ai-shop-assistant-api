@@ -54,6 +54,8 @@ services:
       ENVIRONMENT: production
       REDIS_URL: redis://redis:6379/0
       INLINE_WORKER: "false"
+      # price alerts: the worker re-prices tracked products every 15 minutes (may spend Hermes tokens)
+      PRICE_TRACKING: "true"
     command: ["arq", "app.workers.settings.WorkerSettings"]
     depends_on:
       redis:
