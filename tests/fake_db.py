@@ -4,6 +4,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 UNIQUE = {
+    "push_tokens": ("token",),
     "products": ("fingerprint",),
     "offers": ("product_id", "provider_id", "url"),
     "search_results": ("search_id", "product_id"),

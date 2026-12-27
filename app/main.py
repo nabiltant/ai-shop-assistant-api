@@ -8,7 +8,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api import admin, chat, device, health, links, messages, public, schedules, searches
+from app.api import admin, chat, device, health, links, messages, public, push, schedules, searches
 from app.config import get_settings
 from app.core import fx, photo_search
 from app.core.body_limit import ChatBodyLimit
@@ -85,3 +85,4 @@ app.include_router(admin.router)
 app.include_router(links.router)
 app.include_router(public.router)
 app.include_router(device.router)
+app.include_router(push.router)

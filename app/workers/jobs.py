@@ -38,6 +38,7 @@ from app.core.schedule_time import next_for_row
 from app.core.schemas import FollowUp, Intent, Location, clean_images
 from app.db import repo
 from app.db.postgrest import db, eq, gte, in_, is_, lt
+from app.workers import deals, notifier
 from app.workers import queue as queue_mod
 from app.workers.notifier import notify_and_push
 
@@ -1100,7 +1101,20 @@ async def markets_tick(ctx) -> dict:
     return await onboard.markets_tick()
 
 
+# --------------------------------------------------------------------------- push
+async def deals_tick(ctx) -> int:
+    """Every hour: the daily deal for the phones whose noon it is."""
+    await fx.ensure_fresh()
+    return await deals.send_daily_deals()
+
+
+async def check_receipts(ctx, *, tickets: dict[str, str]) -> None:
+    await notifier.check_receipts(tickets)
+
+
 JOBS = {
+    "deals_tick": deals_tick,
+    "check_receipts": check_receipts,
     "process_chat_turn": process_chat_turn,
     "run_search_job": run_search_job,
     "run_research_offer": run_research_offer,

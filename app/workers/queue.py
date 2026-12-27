@@ -60,6 +60,7 @@ def start_inline_loops() -> list[asyncio.Task]:
         asyncio.create_task(_loop("scheduler_tick", 60, 5)),
         asyncio.create_task(_loop("repair_tick", week, week)),
         asyncio.create_task(_loop("markets_tick", 900, 90)),
+        asyncio.create_task(_loop("deals_tick", 900, 60)),
     ]
     if get_settings().price_tracking:
         loops.append(asyncio.create_task(_loop("tracker_tick", 900, 30)))
