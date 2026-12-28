@@ -3,7 +3,8 @@
 import pytest
 
 from app.core import dialogue, followup, suggest
-from app.core.orchestrator import SearchRun  # noqa: F401 - import order check
+from app.core.context import ConversationContext, ResultItem
+from app.core.schemas import Intent
 from tests.test_assistant import _say
 from tests.test_pipeline import USER, _search, fake  # noqa: F401
 
@@ -33,3 +34,12 @@ def test_one_just_search_button_and_few_choices():
     _, quick = dialogue.clarify_from_llm({"term": "iphone", "question": "Which?",
                                           "options": [{"label": "Just search"}, *options]})
     assert quick.count("Just search") == 1 and len(quick) == dialogue.MAX_OPTIONS + 1
+
+
+def test_most_reviews_is_not_best_rated():
+    ctx = ConversationContext(search_intent=Intent(query="headphones"), results=[
+        ResultItem(rank=1, product_id="a", title="Small", price=5, currency="EUR", rating=4.9, review_count=10),
+        ResultItem(rank=2, product_id="b", title="Big", price=9, currency="EUR", rating=4.2, review_count=9000)])
+    for text in ("which has more reviews?", "which has the most reviews?"):
+        content, _ = followup.answer(followup.detect(text, ctx), ctx, "EUR")
+        assert content.startswith("**Big** has the most reviews: 9,000"), content

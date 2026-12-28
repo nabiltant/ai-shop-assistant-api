@@ -88,6 +88,7 @@ _CHEAPER = re.compile(r"\b(cheaper|less\s+expensive|lower\s+price[sd]?|more\s+af
 _CHEAPEST = re.compile(r"\b(cheapest|lowest[- ]priced?|least\s+expensive|most\s+affordable|lowest\s+cost)\b", re.I)
 _TOP_RATED = re.compile(r"\b((best|highest|top)[- ]rated|best\s+reviews?|(?:most|more)\s+reviews?|highest\s+rating|"
                         r"best\s+rating|most\s+popular)\b", re.I)
+_MOST_REVIEWS = re.compile(r"\b(most|more)\s+(reviews?|reviewed|ratings)\b", re.I)
 _FASTEST = re.compile(r"\b(fastest|quickest|soonest|earliest)\b|\bdeliver(?:ed|s|y)?\s+(first|soonest|fastest)\b",
                       re.I)
 _BEST = re.compile(
@@ -427,6 +428,8 @@ def _answer_type(text: str, ctx: ConversationContext) -> FollowUp | None:
         return FollowUp(type="cheapest")
     if _ONLY_RATED.search(text):
         return FollowUp(type="rated")
+    if _MOST_REVIEWS.search(text):
+        return FollowUp(type="top_rated", feature="reviews")
     if _TOP_RATED.search(text):
         return FollowUp(type="top_rated")
     if _FASTEST.search(text):
@@ -872,6 +875,15 @@ def answer(intent: Intent, ctx: ConversationContext, currency: str | None = None
         if r is not top:
             text += f" My overall pick is still {_b(top.short)} at {_b(top.price_text)}."
         return text, meta
+
+    if fu.type == "top_rated" and fu.feature == "reviews":
+        counted = [r for r in res if r.review_count]
+        if not counted:
+            return "None of these products have reviews yet.", meta
+        r = max(counted, key=lambda x: x.review_count)
+        rating = f", {r.rating:.1f}★" if r.rating is not None else ""
+        price = f" at {_b(r.price_text)}" if r.price is not None else ""
+        return f"{_b(r.short)} has the most reviews: {r.review_count:,}{rating}{price}.", meta
 
     if fu.type == "top_rated":
         rated = [r for r in res if r.rating is not None]
