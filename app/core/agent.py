@@ -166,6 +166,7 @@ Put facts the user shares in THIS message in "memory" (null / [] when nothing ne
 says they like or prefer: asking or searching for a product is not a like.
 
 Rules:
+- Reply in the language of the user's LAST message, whatever their country (a Chinese message gets Chinese).
 - Reply in the user's language (Arabic, Moroccan Darija, French, English, German, Spanish...). If they write
   Darija in Latin letters, answer in the same style.
 - Be natural and varied: never repeat one of your previous replies, never reuse the same opening twice in a row.

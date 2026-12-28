@@ -15,6 +15,7 @@ import re
 
 from app.core import budget, fx
 from app.core import intent as intent_mod
+from app.core import lang as lang_mod
 from app.core.context import ConversationContext, ResultItem
 from app.core.ranking import delivery_days, is_solid, is_unrated, money, much_cheaper
 from app.core.schemas import FollowUp, Intent
@@ -1085,6 +1086,23 @@ def _unknown_feature(feature: str, r: ResultItem, ctx: ConversationContext, curr
     text = (f"I don't have that detail for {_b(r.short)} in the data I collected. Want me to research "
             f"{_b(plural(what))} with “{feature}” confirmed? I'll check specs and reviews across trusted stores.")
     return text, meta
+
+
+def shop_text(ctx: ConversationContext) -> list[str]:
+    """Every string of the results that a shop page wrote: masked before a reply is translated."""
+    out: list[str] = []
+    for r in ctx.results:
+        out += [r.title, r.short, r.brand, r.delivery_eta, r.reason, _line(r), _key_specs(r)]
+        for key, value in r.specs.items():
+            out += [str(key), str(value)]
+    return [s for s in out if s]
+
+
+def read_by_rules(message: str, ctx: ConversationContext) -> bool:
+    """Plain English the rules already understand: no translation needed."""
+    if not message.isascii() or lang_mod.detect(message) != "en":
+        return False
+    return bool(_CHEAPER.search(message) or _answer_type(message, ctx) or intent_mod.chat_topic(message))
 
 
 def followup_quick_replies() -> list[str]:

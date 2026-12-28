@@ -12,7 +12,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 
 from app.config import get_settings
-from app.core import budget, convo, fx, llm
+from app.core import budget, convo, fx, llm, understand
 from app.core.context import short_title
 from app.core.ranking import Ranked, money, user_money
 from app.core.schemas import Intent
@@ -215,7 +215,10 @@ def template_answer(query: str, ranked: list[Ranked], providers: dict[str, dict]
                  f"{store_part}."]
     else:
         lines = [f"Here are my top picks for “{query}”{for_you}: {coverage}."]
-    for item, r in zip(ranked_payload(ranked, currency=currency)[:4], ranked[:4], strict=False):
+    top = ranked[:5]
+    shown = [r for r in top if r.badge == "best_price" or r.product.get("rating") is not None]
+    shown = sorted([*shown, *(r for r in top if r not in shown)][:4], key=lambda r: r.rank)
+    for item, r in zip(ranked_payload(shown, currency=currency), shown, strict=False):
         tag = labels.get(item["badge"] or "", f"#{item['rank']}")
         if getattr(r, "tier", 1) == 2 and exact:
             tag = "Close match"
@@ -256,8 +259,13 @@ async def stream_answer(message_id: str, query: str, ranked: list[Ranked], provi
             return await _pump(message_id, llm.stream(msgs), clean=lambda t: scrub_stores(t, providers))
         except Exception as e:  # noqa: BLE001
             log.warning("LLM answer failed, using template: %s", e)
-    return await _pump(message_id, _fake_stream(template_answer(query, ranked, where=where, currency=currency,
-                                                                 tried=tried, stores_named=stores_named)))
+    text = template_answer(query, ranked, where=where, currency=currency, tried=tried, stores_named=stores_named)
+    private = [query, where]
+    for r in ranked:
+        title = r.product.get("title")
+        private += [title, short_title(title), r.reason, (r.best_offer or {}).get("delivery_eta")]
+    text = await understand.localize(text, language, [x for x in private if x])
+    return await _pump(message_id, _fake_stream(text))
 
 
 # ------------------------------------------------------------------ chat replies

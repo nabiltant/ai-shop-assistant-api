@@ -25,6 +25,7 @@ from app.core import (
     smalltalk,
     store_names,
     suggest,
+    understand,
     writer,
 )
 from app.core import context as context_mod
@@ -107,9 +108,22 @@ async def process_chat_turn(
         state = convo.build_state(ctx, country)
         route = convo.classify(message, state)
         reply_lang = smalltalk.reply_language(message)
+        translated = None
+        # a short answer under an offer that our word lists don't know: "sí", "evet", "好的" ...
+        if state.pending_offer and route.role == "other" and not route.location and not ctx.untrusted_words \
+                and len(message.split()) <= 3 and not any(c.isdigit() or c in "?？؟" for c in message):
+            read = await understand.to_english(message, followup.shop_text(ctx))
+            if read and (answer := convo.typed_reply(read[0])):
+                route, reply_lang = convo.Route(role=answer), read[1]
+                translated = read[1]
         if route.role in ("accept", "decline"):
             await _typed_offer_reply(route.role, state, user_id, assistant_message_id, reply_lang,
                                      _buttons(ctx, currency, reply_lang))
+            if translated and route.role == "decline":
+                said = await db.select_one("messages", columns="content", filters={"id": eq(assistant_message_id)})
+                content = await understand.localize((said or {}).get("content") or "", translated)
+                if content:
+                    await writer.set_message(assistant_message_id, content=content)
             return
         if route.role == "orphan_accept":
             text = convo.orphan_yes_reply(reply_lang, ctx.history)
@@ -134,8 +148,10 @@ async def process_chat_turn(
             except Exception as e:  # noqa: BLE001 - the rules always answer
                 log.warning("LLM agent failed, using rules: %s", e)
 
-        if ctx.has_results:
-            message = followup.in_english(message)
+        spoken = None  # the language of a message the rules read in translation
+        if ctx.has_results and not followup.read_by_rules(message, ctx):
+            read = None if ctx.untrusted_words else await understand.to_english(message, followup.shop_text(ctx))
+            message, spoken = read if read else (followup.in_english(message), None)
         sig = intent_mod.Signals(message)
         product_ask = bool(sig.shop_verb or sig.priced or sig.brands or sig.models)
         if smalltalk.is_personal(message) and not product_ask:  # "my name is X", "how are you", "and you?"...
@@ -176,6 +192,7 @@ async def process_chat_turn(
             # a question about the previous research: answered from the stored results, no new research
             content, metadata = followup.answer(intent, ctx, currency)
             metadata = _with_store_limit(metadata, ctx)
+            content = await understand.localize(content, spoken, followup.shop_text(ctx))
             await writer.set_message(assistant_message_id, status="complete", content=content, metadata=metadata)
             return
 
