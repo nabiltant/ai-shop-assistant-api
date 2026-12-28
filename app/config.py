@@ -36,6 +36,12 @@ class Settings(BaseSettings):
     supabase_jwt_secret: str = ""
     supabase_jwt_audience: str = "authenticated"
 
+    # Sign in with Apple, used to cancel the Apple login when an account is deleted. The key is a secret.
+    apple_team_id: str = ""
+    apple_key_id: str = ""
+    apple_private_key: str = ""
+    apple_client_id: str = "com.noblemanexpo.shopout"
+
     # Queue
     redis_url: str = ""
 
