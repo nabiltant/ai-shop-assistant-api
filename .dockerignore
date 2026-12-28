@@ -1,5 +1,6 @@
 .env
 .env.*
+*.p8
 !.env.example
 .git
 .venv

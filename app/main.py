@@ -29,6 +29,9 @@ async def lifespan(app: FastAPI):
         log.info("inline worker mode: scheduler/tracker loops running in the API process")
     if not s.supabase_url or not s.supabase_service_role_key:
         log.warning("SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY missing: database calls will fail")
+    if s.environment == "production" and not (s.apple_team_id and s.apple_key_id and s.apple_private_key):
+        log.warning("APPLE_TEAM_ID / APPLE_KEY_ID / APPLE_PRIVATE_KEY missing: deleting an account will not "
+                    "cancel its Apple login (an App Store rule)")
     loops.append(asyncio.create_task(fx.ensure_fresh()))  # live exchange rates, without delaying startup
     if s.image_search and not s.image_search_enabled:
         log.warning("photo search stays off: HERMES_VISION_URL and HERMES_VISION_API_KEY must be set, and be different "
