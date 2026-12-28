@@ -28,6 +28,8 @@ services:
       ENVIRONMENT: production
       REDIS_URL: redis://redis:6379/0
       INLINE_WORKER: "false"
+      # browsers only: the web app on a developer machine. Add the real web address here or in CORS_ORIGINS.
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8081,http://localhost:8083,http://localhost:8099}
       # Photo search on the main Hermes. It has tools (a terminal): the owner accepted this risk on 2026-12-25.
       # Set IMAGE_SEARCH to "false" to turn photo search off.
       IMAGE_SEARCH: "true"
