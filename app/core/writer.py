@@ -41,6 +41,8 @@ Use the user's language."""
 
 
 async def set_message(message_id: str, **values) -> None:
+    if (say := understand.SPEAKING.get()) and values.get("content"):
+        values["content"] = await understand.localize(values["content"], *say)
     await db.update("messages", values, {"id": eq(message_id)})
 
 

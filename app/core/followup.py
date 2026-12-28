@@ -86,7 +86,7 @@ _CHEAPER = re.compile(r"\b(cheaper|less\s+expensive|lower\s+price[sd]?|more\s+af
                       r"cheap\s+(ones?|options?|alternatives?)|moins\s+ch[eè]re?s?|a?rkhes|günstiger|billiger|"
                       r"más\s+barat[oa]s?|[أا]رخص)\b", re.I)
 _CHEAPEST = re.compile(r"\b(cheapest|lowest[- ]priced?|least\s+expensive|most\s+affordable|lowest\s+cost)\b", re.I)
-_TOP_RATED = re.compile(r"\b((best|highest|top)[- ]rated|best\s+reviews?|most\s+reviews?|highest\s+rating|"
+_TOP_RATED = re.compile(r"\b((best|highest|top)[- ]rated|best\s+reviews?|(?:most|more)\s+reviews?|highest\s+rating|"
                         r"best\s+rating|most\s+popular)\b", re.I)
 _FASTEST = re.compile(r"\b(fastest|quickest|soonest|earliest)\b|\bdeliver(?:ed|s|y)?\s+(first|soonest|fastest)\b",
                       re.I)

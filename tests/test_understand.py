@@ -52,3 +52,19 @@ async def test_follow_up_in_any_language_is_answered_in_it(fake, monkeypatch):  
     monkeypatch.setattr(understand, "localize", write)
     m = await _say(fake, answer["conversation_id"], "hangisi en iyi?")
     assert m["metadata"]["type"] == "chat" and m["content"].startswith("tr: I'd go for")
+
+
+async def test_rule_replies_come_back_in_the_users_language(fake, monkeypatch):  # noqa: F811
+    _, offer = await _turn(fake, "wireless headphones")
+
+    async def write(text, language, private=None):
+        return f"{language}: {text}"
+
+    async def read(message, private=None):
+        return "no", "es"
+
+    monkeypatch.setattr(understand, "to_english", read)
+    monkeypatch.setattr(understand, "localize", write)
+    m = await _say(fake, offer["conversation_id"], "no, gracias")
+    assert m["content"].startswith("es: ")
+    assert understand.SPEAKING.get() is None
