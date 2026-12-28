@@ -44,6 +44,8 @@ and use `src/lib/api.ts`.
 | POST | `/v1/admin/providers/{id}/learn` | `X-Admin-Key`: learn / repair one store |
 | GET | `/v1/admin/stats` | `X-Admin-Key`: executor mix (cache / api_anything / hermes), latency, tokens |
 | GET | `/v1/go?url=<offer url>` | JWT. `{"url": <link for the user's country>, "country": "MA" \| null}` (see "Links per country") |
+| DELETE | `/v1/account` | Login needed. Deletes the account and all its data. 204 · 502 Supabase refused |
+| GET | `/privacy`, `/support`, `/email/{confirmation,recovery}.html` | No login. Store pages and the Supabase Auth email templates |
 | POST | `/v1/push/register` | Login optional. `{token, platform, country, timezone, deals}`: saves the phone for push (guest without login). 204 · 422 bad token · 429. Needs migration `20261227000000` |
 | GET | `/v1/public/features` | No login. `{"image_search": bool}`: which optional parts are on |
 | GET | `/v1/public/products?country=MA&q=&page=1` | No login. `{items, page, page_size: 12, has_more}` (see "Public products"). 422 bad `country` / `q` / `page` · 429 too many requests |

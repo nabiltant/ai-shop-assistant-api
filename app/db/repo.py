@@ -61,6 +61,22 @@ async def account_created(user_id: str) -> datetime | None:
         return None
 
 
+async def delete_account(user_id: str) -> bool:
+    """Removes the login account in Supabase Auth. True = it is gone (also when it was already gone)."""
+    s = get_settings()
+    try:
+        r = await client("gotrue").delete(
+            f"{s.supabase_url.rstrip('/')}/auth/v1/admin/users/{uuid.UUID(user_id)}", timeout=15,
+            headers={"apikey": s.supabase_service_role_key, "Authorization": f"Bearer {s.supabase_service_role_key}"})
+    except Exception as e:  # noqa: BLE001
+        log.warning("account deletion failed: %s", type(e).__name__)
+        return False
+    if r.status_code not in (200, 204, 404):
+        log.warning("account deletion refused: %s", r.status_code)
+        return False
+    return True
+
+
 async def providers(enabled_only: bool = True) -> list[dict]:
     global _providers_cache
     if _providers_cache and time.monotonic() - _providers_cache[0] < 60:
