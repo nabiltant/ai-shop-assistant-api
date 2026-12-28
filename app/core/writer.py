@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator, Callable
 
 from app.config import get_settings
 from app.core import budget, convo, fx, llm
+from app.core.context import short_title
 from app.core.ranking import Ranked, money, user_money
 from app.core.schemas import Intent
 from app.db.postgrest import db, eq
@@ -175,6 +176,12 @@ def no_match_quick_replies(query: str, country: str | None = None) -> list[str]:
     return [f"Find {x}" for x in relevance.suggest_queries(query, country)[:2]]
 
 
+def over_budget_quick_replies(off_budget: dict, query: str, country: str | None = None) -> list[str]:
+    """Products exist but cost more than the limit: the first button raises it to the cheapest one."""
+    replies = no_match_quick_replies(query, country)
+    return [off_budget["retry"], *replies[:1]] if off_budget.get("retry") else replies
+
+
 def template_answer(query: str, ranked: list[Ranked], providers: dict[str, dict] | None = None,
                     where: str | None = None, currency: str | None = None, tried: dict | None = None,
                     stores_named: list[str] | None = None) -> str:
@@ -212,7 +219,7 @@ def template_answer(query: str, ranked: list[Ranked], providers: dict[str, dict]
         tag = labels.get(item["badge"] or "", f"#{item['rank']}")
         if getattr(r, "tier", 1) == 2 and exact:
             tag = "Close match"
-        lines.append(f"• {tag}: **{item['title']}**: {item['why']}")
+        lines.append(f"• {tag}: **{short_title(item['title'])}**: {item['why']}")
     lines.append("Tap a product to see all offers, photos and specs, or track the price and I'll tell you when it "
                  "drops.")
     return "\n".join(lines)

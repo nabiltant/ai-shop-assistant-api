@@ -6,6 +6,7 @@ searches / agent_tasks / search_results / offers / messages) fills in live.
 
 import asyncio
 import logging
+import math
 import time
 from collections import defaultdict
 from dataclasses import dataclass, replace
@@ -423,7 +424,8 @@ class SearchRun:
         low = bool(i.budget_max and min(prices) > i.budget_max)
         price = ranking.money(min(prices) if low else max(prices), i.currency)
         return {"limits": budget.phrase(i.budget_min, i.budget_max, lambda v: ranking.money(v, i.currency)),
-                "nearest": f"the {'cheapest' if low else 'most expensive'} one costs {price}"}
+                "nearest": f"the {'cheapest' if low else 'most expensive'} one costs {price}",
+                **({"retry": f"Under {math.ceil(min(prices) / 5) * 5} {i.currency}"} if low else {})}
 
     async def write_results(self) -> list[ranking.Ranked]:
         """Rank what we have and write the result rows. Irrelevant products are dropped by the relevance gate
@@ -1590,8 +1592,8 @@ class SearchRun:
             "type": "search_answer",
             "quick_replies": suggest.for_product(
                 self.intent.model_copy(update={"stores": self.stores}), self.currency,
-                has_results=True) if ranked else writer.no_match_quick_replies(
-                self.search["query"], getattr(self.intent, "country", None)),
+                has_results=True) if ranked else writer.over_budget_quick_replies(
+                self._off_budget, self.search["query"], getattr(self.intent, "country", None)),
             # additive fields (older apps ignore them): how many cards there really are and how they were picked
             "result_count": len(ranked),
             "offer_count": sum(r.offer_count for r in ranked),

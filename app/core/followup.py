@@ -53,6 +53,31 @@ def _refs(text: str, n_results: int) -> list[int]:
     return [n for n in out if 1 <= n <= max(n_results, 1)]
 
 
+# Once results exist the rules answer (the model never sees shop text), and they read English. Short, whole-message
+# follow-ups in the app's other languages are put into the English the rules know.
+_FOREIGN = [(re.compile(rf"\W*(?:{words})\W*", re.IGNORECASE), english) for english, words in (
+    ("which is best?",
+     r"(?:chno|chnou|achno|ashno|ach?men|ina)(?:\s+(?:howa|hiya))?\s+(?:a7sen|hsen|afdal)(?:\s+(?:wahed|we7da|wahda))?"
+     r"|(?:chkoun|chno)\s+li\s+(?:a7sen|hsen)"
+     r"|(?:lequel|laquelle)\s+est\s+(?:le|la)\s+(?:meilleure?|mieux)|c'?est\s+quoi\s+le\s+meilleur"
+     r"|(?:le\s+)?quel\s+est\s+le\s+meilleur"
+     r"|(?:ما\s+هو\s+|ما\s+|أيهم\s+|ايهم\s+|أيها\s+|شنو\s+|اشنو\s+|شكون\s+)(?:هو\s+)?(?:ال)?(?:أفضل|افضل|أحسن|احسن)"
+     r"|welche[rs]?\s+ist\s+(?:am\s+besten|der\s+beste)|cu[aá]l\s+es\s+(?:el\s+)?mejor"),
+    ("cheaper",
+     r"(?:(?:bghit|bghina|3tini|werini)\s+)?(?:(?:chi\s+)?(?:haja\s+)?)?(?:rkhes|arkhas|rkhass)(?:\s+(?:men|mn)\s+hadchi)?"
+     r"|(?:(?:je\s+veux|des|un|une|quelque\s+chose\s+de)\s+)*(?:moins\s+chers?|moins\s+ch[eè]res?)"
+     r"|(?:(?:أريد|اريد|بغيت|عطيني)\s+)?(?:شي\s+حاجة\s+)?(?:أرخص|ارخص|رخص)"
+     r"|g[uü]nstiger|billiger|m[aá]s\s+barato"),
+    ("compare top 2",
+     r"(?:9aren|qaren)\s+(?:bin|bine)?\s*(?:lwlin|louwlin|jouj)(?:\s+lwlin)?"
+     r"|compare[rz]?\s+les\s+(?:deux|2)(?:\s+premiers)?|قارن(?:\s+بين)?(?:\s+(?:الأول\s+والثاني|الاثنين|أول\s+اثنين))?"),
+)]
+
+
+def in_english(message: str) -> str:
+    return next((english for rx, english in _FOREIGN if rx.fullmatch(message)), message)
+
+
 # ------------------------------------------------------------------ questions about the results
 _COMPARE = re.compile(r"\b(compare|comparison|vs\.?|versus|difference|differences|side[ -]by[ -]side)\b", re.I)
 _CHEAPER = re.compile(r"\b(cheaper|less\s+expensive|lower\s+price[sd]?|more\s+affordable|lower\s+budget|"

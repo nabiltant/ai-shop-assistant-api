@@ -134,6 +134,8 @@ async def process_chat_turn(
             except Exception as e:  # noqa: BLE001 - the rules always answer
                 log.warning("LLM agent failed, using rules: %s", e)
 
+        if ctx.has_results:
+            message = followup.in_english(message)
         sig = intent_mod.Signals(message)
         product_ask = bool(sig.shop_verb or sig.priced or sig.brands or sig.models)
         if smalltalk.is_personal(message) and not product_ask:  # "my name is X", "how are you", "and you?"...

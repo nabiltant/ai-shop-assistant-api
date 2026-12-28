@@ -8,7 +8,8 @@ _LINK = re.compile(r"https?://\S+", re.IGNORECASE)
 _COUNT = re.compile(r"\d+(pcs?|pieces?|pack|set)?", re.IGNORECASE)
 MAX_WORDS = 6
 
-UNREADABLE = "I can't read a product name from this link. Please type the name of the product, for example “bass lure”."
+UNREADABLE = ("I can't read a product name from this link. Please type the name of the product, "
+              "for example “wireless headphones”.")
 
 
 def _name(link: str) -> str:

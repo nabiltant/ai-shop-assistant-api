@@ -734,6 +734,9 @@ def budget_note(query: str, message: str, budget_known: bool, currency: str, lan
             "ar": f" الأسعار تتفاوت كثيراً: أخبرني بميزانيتك (مثلاً أقل من {ex}) لأضيّق النتائج."}[lang]
 
 
+MAX_OPTIONS = 5
+
+
 def clarify_from_llm(data: dict | None, lang: str = "en") -> tuple[dict, list[str]] | None:
     """Validate the `clarify` object an LLM returned -> (metadata.clarify, quick replies), or None."""
     if not isinstance(data, dict):
@@ -749,6 +752,9 @@ def clarify_from_llm(data: dict | None, lang: str = "en") -> tuple[dict, list[st
                 options.append({"label": label, "query": str(o.get("query") or label).strip()[:80]})
             elif isinstance(o, str) and o.strip():
                 options.append({"label": o.strip()[:40], "query": o.strip()[:80]})
+    # the skip button is ours: the model likes to add its own "Just search" as an option
+    skips = {s.lower() for s in SKIP_LABEL.values()} | {"just search"}
+    options = [o for o in options if o["label"].lower() not in skips][:MAX_OPTIONS]
     if not term or not options:
         return None
     try:
@@ -757,10 +763,10 @@ def clarify_from_llm(data: dict | None, lang: str = "en") -> tuple[dict, list[st
         step = 1
     skip = {"label": SKIP_LABEL[_lang(lang)], "query": term}
     clarify = {"term": term, "question": question, "step": step, "max_steps": MAX_STEPS, "kind": "options",
-               "lang": lang, "original": term, "options": options[:8], "skip": skip,
+               "lang": lang, "original": term, "options": options, "skip": skip,
                "collected": data.get("collected") if isinstance(data.get("collected"), dict) else {},
                "parent": None, "repeats": 0}
-    return clarify, [o["label"] for o in options[:8]] + [skip["label"]]
+    return clarify, [o["label"] for o in options] + [skip["label"]]
 
 
 def vague_query(query: str, history: list[dict] | None, has_results: bool = False) -> Turn:

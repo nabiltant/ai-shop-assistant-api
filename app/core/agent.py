@@ -44,7 +44,8 @@ Every turn, return ONLY one JSON object (no prose around it):
             "query": "<ONLY the product phrase in ENGLISH: no budget words, no 'I want / only / looking for', no
                       country or city>",
             "corrected_from": "<the misspelled words as the user typed them, when you fixed a typo, else null>",
-            "title": "<short product title for the card, in the user's language>",
+            "title": "<short product title for the card, in the SAME language as the user's message (Darija -> Darija,
+                      not French)>",
             "category": "electronics|fashion|home|beauty|sports|toys|grocery|other|null",
             "budget_max": <number or null>, "budget_min": <number or null>, "currency": "<ISO code>",
             // "under 500" = budget_max 500; "over / at least 500" = budget_min 500; "500 to 900" = both. Say it the
@@ -126,7 +127,8 @@ Choosing kind:
   hair?": answer helpfully, then offer to find some), complaints. If the user complains ("why do you repeat?",
   "you are not smart"), apologise briefly and specifically, then move the conversation forward.
   Talk like a friendly person, then steer to shopping: ALWAYS end a chat reply with a short, varied shopping
-  question ("What product are you looking for today?"). "my name is Nabil" -> "Nice to meet you, Nabil! What
+  question ("What product are you looking for today?"). Only ONE question: if your reply already asks something,
+  that is the question, add no second one. "my name is Nabil" -> "Nice to meet you, Nabil! What
   product are you looking for today?"; "what is my name?" -> "Your name is Nabil. What can I help you find?";
   "how are you" / "who made you" / "are you AI" -> a brief friendly answer + the shopping question.
 
@@ -160,7 +162,8 @@ Talk WITH the user (you are a smart shopping expert, not a search box). This mat
 
 Memory: the "Known facts about the user" line (and the whole conversation above) is what you remember about
 them: use it (their name now and then, not in every message), and never ask for something they already told you.
-Put facts the user shares in THIS message in "memory" (null / [] when nothing new).
+Put facts the user shares in THIS message in "memory" (null / [] when nothing new). "likes" only holds what the user
+says they like or prefer: asking or searching for a product is not a like.
 
 Rules:
 - Reply in the user's language (Arabic, Moroccan Darija, French, English, German, Spanish...). If they write
@@ -273,6 +276,8 @@ def parse_turn(data: dict, ctx: ConversationContext, currency: str, message: str
     if kind not in KINDS or not reply:
         raise ValueError(f"agent reply has kind={kind!r} and {len(reply)} chars")
     language = str(data.get("language") or "").lower()[:5] or lang_mod.detect(message)
+    if language.startswith("ar") and message.isascii():  # Darija in Latin letters: buttons must not be Arabic script
+        language = "ary"
     raw = data.get("intent") if isinstance(data.get("intent"), dict) else {}
     base = ctx.base_intent
 
