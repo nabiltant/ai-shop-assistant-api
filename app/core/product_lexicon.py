@@ -533,7 +533,8 @@ def join_split_brands(text: str) -> str:
     return text
 
 
-def extract_product(message: str, history: list[dict] | None = None, language: str = "en") -> Extraction:
+def extract_product(message: str, history: list[dict] | None = None, language: str = "en",
+                    fix_typos: bool = True) -> Extraction:
     """The product phrase of a chat message + whether it is a shoppable product. Never raises."""
     text = join_split_brands(message.strip())
     if not text:
@@ -565,7 +566,7 @@ def extract_product(message: str, history: list[dict] | None = None, language: s
     extra = {w for h in (history or []) if h.get("role") == "user"
              for w in _tokenize(str(h.get("content") or ""))[0]}
     corrected_from = None
-    if language == "en":
+    if language == "en" and fix_typos:
         toks, orig, corrected_from = _correct(toks, orig, extra)
     sig = _signals(toks)
     phrase = " ".join(toks)
@@ -607,9 +608,10 @@ def extract_product(message: str, history: list[dict] | None = None, language: s
 
 
 # ------------------------------------------------------------------ the chat-turn decision
-def analyze(message: str, language: str = "en", history: list[dict] | None = None) -> Analysis:
+def analyze(message: str, language: str = "en", history: list[dict] | None = None,
+            fix_typos: bool = True) -> Analysis:
     """research | clarify | discover | none for one chat message (see module docstring)."""
-    ex = extract_product(message, history, language)
+    ex = extract_product(message, history, language, fix_typos)
     if ex.verdict == "discovery":
         return Analysis("discover", ex)
     if ex.verdict == "yes":

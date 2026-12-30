@@ -42,7 +42,7 @@ A request body over 32 KB gets 413 before the login is checked. Only `/v1/chat` 
 | POST | `/v1/products/{id}/refresh` | re-price all offers (pull-to-refresh) |
 | POST | `/v1/schedules` | create a scheduled prompt (validates, computes `next_run_at`) |
 | PATCH | `/v1/schedules/{id}` | edit / pause |
-| POST | `/v1/schedules/{id}/run-now` | test a schedule |
+| POST | `/v1/schedules/{id}/run-now` | test a schedule; 429 + `Retry-After` while it runs, within 5 minutes of its last run, or when the runs of the day are used up (80 free, 300 paid) |
 | POST | `/v1/admin/bootstrap` | `X-Admin-Key`: Hermes learns api-anything ops for every store (one-time setup) |
 | POST | `/v1/admin/providers/{id}/learn` | `X-Admin-Key`: learn / repair one store |
 | GET | `/v1/admin/stats` | `X-Admin-Key`: executor mix (cache / api_anything / hermes), latency, tokens |
@@ -75,6 +75,7 @@ Simple CRUD (saved products, tracking, notifications, profile) goes **directly f
 | `{"type": "research_offer", "state": "pending", "offer": {"query", "title", "budget_max", "currency", "category", "must_have": [], "brands": [], "exclude_brands": [], "stores"?: ["Amazon"], "refines"?: "cheaper", "intent": {...}}}` | the message is about a product, or refines the previous research ("cheaper options", "other brands", …) | `POST /v1/messages/{id}/research` → `state` becomes `accepted` (+ `search_id`) or `declined` |
 | `{"type": "chat", "guidance": "store_unavailable", "stores": ["Best Buy"], "draft": {...}, "quick_replies": ["Search all stores"]}` | the user named only stores we can not search (see "Named stores") | "yes" or the quick reply → an offer for all stores |
 | `{"type": "schedule_confirm", "state": "pending", "schedule": {title, prompt, frequency, time_of_day, days_of_week, cron_expression, timezone}}` | recurring request | `POST /v1/messages/{id}/schedule` → `state` `accepted` (+ `schedule_id`) or `declined` |
+| `{"type": "price_check", "product_id"}` | a schedule made from a product: its offers are read again (`app/workers/price_check.py`), never a search; push only on a drop of more than 3 %, or back in stock | nothing |
 | `{"type": "search_answer", "quick_replies"?: ["Which is best?", "Compare top 2", "Cheaper options", "Track price"]}` | the NEW assistant message inserted when a research offer is accepted (has `search_id`, starts `streaming` with "Researching…") | live research (below); every quick reply is understood as a follow-up |
 
 **`compare` shape** (additive field of a `chat` message; 2 or 3 products, `refs` = ranks: "compare 1 and 3", "compare top 3"):

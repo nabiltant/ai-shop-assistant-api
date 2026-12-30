@@ -1,7 +1,8 @@
 """Who wrote an offer: our server or the phone of a user. Everybody's searches share one catalog and guests see it
 (app/core/storefront.py), so what a phone reports is public only when its account is old enough and writes no flood.
 
-`offers.meta.source` = {"by": "server" | "device", "trusted": bool, "acct": sealed account key (device only)}
+`offers.meta.source` = {"by": "server" | "device", "trusted": bool, "acct": sealed account key (device only),
+                        "price_at": when our server read this price from the product page (server only)}
 `offers.meta.public` = the last price of a trusted writer, kept while the row holds a price that is not trusted
 Rows without a source are older than this rule and count as trusted. Offers can be read by every logged-in user, so the
 account is sealed: only this server can tell that two rows come from the same phone."""
@@ -62,10 +63,13 @@ def _box(secret: str) -> Fernet:
     return Fernet(base64.urlsafe_b64encode(hashlib.sha256(b"offer-source:" + secret.encode()).digest()))
 
 
-def _seal(user_id: str | None) -> str:
+def _account_key(user_id: str | None) -> str:
     secret = get_settings().supabase_service_role_key
-    key = hmac.new(secret.encode(), str(user_id).encode(), hashlib.sha256).hexdigest()[:24]
-    return _box(secret).encrypt(key.encode()).decode()
+    return hmac.new(secret.encode(), str(user_id).encode(), hashlib.sha256).hexdigest()[:24]
+
+
+def _seal(user_id: str | None) -> str:
+    return _box(get_settings().supabase_service_role_key).encrypt(_account_key(user_id).encode()).decode()
 
 
 def account_of(meta: object) -> str | None:
@@ -91,6 +95,17 @@ def is_trusted(meta: object) -> bool:
 
 def read_by_server(meta: object) -> bool:
     return _source(meta).get("by") == "server"
+
+
+def server_read_at(meta: object) -> str | None:
+    """When our server itself read the price this row holds from the product page. None = somebody else wrote last, or
+    the server only saw the listing."""
+    return _source(meta).get("price_at") if read_by_server(meta) else None
+
+
+def not_from_others(meta: object, user_id: str | None) -> bool:
+    """The price was not written by the phone of another user. A row without a source is older than the sources."""
+    return _source(meta).get("by") != "device" or account_of(meta) == _account_key(user_id)
 
 
 def was_public(meta: object) -> bool:

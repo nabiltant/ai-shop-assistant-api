@@ -176,6 +176,10 @@ VERIFIED_TTL = timedelta(hours=12)
 _CERTAIN_SOURCES = ("page", "meta", "symbol", "host")  # a real reading of the page (never 'requested' / unknown)
 
 
+def certain_currency(item: dict) -> bool:
+    return item.get("currency_source") in _CERTAIN_SOURCES
+
+
 def _roots(domain: str | None) -> set[str]:
     parts = (domain or "").lower().removeprefix("www.").split(".")
     return {x for x in parts[:-1] if x}
@@ -248,7 +252,7 @@ async def apply_verified_price(offer: dict, page: dict, *, tolerance: float | No
     Returns {action: overwritten | kept | skipped, diff, price, currency}."""
     tol = get_settings().price_verify_tolerance if tolerance is None else tolerance
     price, cur = page.get("price"), page.get("currency")
-    if page.get("currency_source") not in _CERTAIN_SOURCES:
+    if not certain_currency(page):
         return {"action": "skipped", "reason": "page currency not read from the page"}
     verdict, diff = judge_price((offer.get("price"), offer.get("currency")), (price, cur), tol)
     if verdict == "skip":
@@ -370,7 +374,9 @@ async def apply_enrichment(task_type: str, data: dict, *, product_id: str | None
         if writer and product_id:
             old = next((o for o in await _offers_of(product_id) if o["id"] == offer_id), None)
             if old:
-                values["meta"] = await provenance.next_meta(old, writer, listing=False)
+                values["meta"] = meta = await provenance.next_meta(old, writer, listing=False)
+                if writer.by == "server" and provenance.read_by_server(meta) and values.get("price") is not None:
+                    meta["source"] = {**meta["source"], "price_at": values["last_checked_at"]}
         await _update_offer(values, offer_id)
     elif task_type == "images" and product_id and data.get("images"):
         row = await db.select_one("products", columns="images", filters={"id": eq(product_id)})

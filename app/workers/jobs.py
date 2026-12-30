@@ -17,7 +17,6 @@ from app.core import (
     dialogue,
     followup,
     fx,
-    matching,
     offers,
     photo_search,
     product_link,
@@ -32,14 +31,12 @@ from app.core import context as context_mod
 from app.core import intent as intent_mod
 from app.core import lang as lang_mod
 from app.core import product_lexicon as lex
-from app.core.executors.base import TaskSpec
-from app.core.orchestrator import execute, run_search
-from app.core.provenance import SERVER
-from app.core.schedule_time import next_for_row
+from app.core.orchestrator import run_search
+from app.core.schedule_time import next_for_row, runs_per_day
 from app.core.schemas import FollowUp, Intent, Location, clean_images
 from app.db import repo
 from app.db.postgrest import db, eq, gte, in_, is_, lt
-from app.workers import deals, notifier
+from app.workers import deals, notifier, price_check
 from app.workers import queue as queue_mod
 from app.workers.notifier import notify_and_push
 
@@ -883,33 +880,60 @@ async def _conversation_for_schedule(schedule: dict) -> str:
     return (await db.insert("conversations", {"user_id": schedule["user_id"], "title": title}))[0]["id"]
 
 
+async def _plan_next(schedule: dict) -> None:
+    """Writes next_run_at. A row without a valid next run (timezone "x") is switched off: it must not stop
+    the others."""
+    try:
+        values = {"next_run_at": next_for_row(schedule).isoformat()}
+    except Exception as e:  # noqa: BLE001 - whatever is wrong is in the row itself
+        log.warning("schedule %s switched off, it has no next run: %s", schedule["id"], e)
+        values = {"next_run_at": None, "is_active": False}
+    await db.update("schedules", values, {"id": eq(schedule["id"])})
+
+
 async def run_schedule(ctx, *, schedule_id: str, manual: bool = False) -> None:
     schedule = await db.select_one("schedules", filters={"id": eq(schedule_id)})
     if not schedule:
         return
+    try:
+        profile = await repo.get_profile(schedule["user_id"])
+        if await repo.claim_schedule_run(schedule["user_id"], runs_per_day(profile.get("plan"))):
+            await _run_schedule(schedule, profile)
+        else:
+            log.warning("schedule %s skipped: daily limit of the user reached", schedule_id)
+    finally:
+        if not manual:
+            fresh = await db.select_one("schedules", filters={"id": eq(schedule_id)})
+            if fresh and fresh["is_active"]:
+                await _plan_next(fresh)
+
+
+async def _run_schedule(schedule: dict, profile: dict) -> None:
+    schedule_id = schedule["id"]
     run = (await db.insert("schedule_runs", {"schedule_id": schedule_id, "user_id": schedule["user_id"],
                                              "status": "running", "started_at": repo.now_iso()}))[0]
     try:
-        profile = await repo.get_profile(schedule["user_id"])
         conv_id = await _conversation_for_schedule(schedule)
+        if await price_check.wanted(schedule):  # one product: its own offers are read again, nothing is searched
+            text, result, push = await price_check.run(schedule, conv_id, profile)
+            await db.update("schedule_runs", {"status": "completed", "summary": text, "result": result,
+                                              "finished_at": repo.now_iso()}, {"id": eq(run["id"])})
+            if push:  # only a real price drop or back in stock
+                await notify_and_push(schedule["user_id"], **push, product_id=schedule["product_id"],
+                                      data={"route": "/product", "id": schedule["product_id"]})
+            return
         # the saved text can hold a shop title or anything else: it never goes to Hermes, which has tools
         use_llm = not get_settings().llm_is_hermes
         prompt = schedule["prompt"]
-        ask = store_names.Ask(prompt)
-        if not schedule.get("product_id"):  # else the prompt holds a shop's title
-            ask = store_names.read(prompt, await _providers())
-        intent = await intent_mod.parse(ask.text or prompt, currency=profile.get("currency") or "EUR",
-                                        country=profile.get("country"), use_llm=use_llm)
+        ask = store_names.read(prompt, await _providers())
+        intent = await intent_mod.parse(intent_mod.saved_request(ask.text or prompt),
+                                        currency=profile.get("currency") or "EUR", country=profile.get("country"),
+                                        use_llm=use_llm, fix_typos=False)
         intent.kind = "research"
         intent.stores = ask.stores
-        if schedule.get("product_id") and not intent.query:
-            p = await db.select_one("products", columns="title", filters={"id": eq(schedule["product_id"])})
-            intent.query = p["title"] if p else schedule["title"]
-        # made from a product: the search words are its shop title, so no store may be asked through Hermes. The same
-        # for the words of a photo
-        stored = intent.model_dump(mode="json") | ({"shop_text": True} if (
-            schedule.get("product_id")
-            or await _repeats_untrusted_search(schedule["user_id"], [prompt, intent.query])) else {})
+        # the words of a photo or a shop page: no store may be asked through Hermes
+        stored = intent.model_dump(mode="json") | ({"shop_text": True} if await _repeats_untrusted_search(
+            schedule["user_id"], [prompt, intent.query]) else {})
         limit = store_names.limit(intent, await _providers(), profile)
         stored |= limit
 
@@ -934,7 +958,6 @@ async def run_schedule(ctx, *, schedule_id: str, manual: bool = False) -> None:
                               filters={"search_id": eq(search["id"])}, order="rank.asc", limit=5)
         await db.update("schedule_runs", {"status": "completed", "summary": summary, "result": {"top": top},
                                           "finished_at": repo.now_iso()}, {"id": eq(run["id"])})
-        await repo.bump_usage(schedule["user_id"], schedule_runs=1)
         await notify_and_push(
             schedule["user_id"], "schedule_result", schedule["title"],
             (top[0]["reason"] if top else "Your scheduled check finished.")[:200],
@@ -944,12 +967,6 @@ async def run_schedule(ctx, *, schedule_id: str, manual: bool = False) -> None:
         log.exception("schedule %s failed", schedule_id)
         await db.update("schedule_runs", {"status": "failed", "summary": str(e)[:500],
                                           "finished_at": repo.now_iso()}, {"id": eq(run["id"])})
-    finally:
-        if not manual:
-            fresh = await db.select_one("schedules", filters={"id": eq(schedule_id)})
-            if fresh and fresh["is_active"]:
-                await db.update("schedules", {"next_run_at": next_for_row(fresh).isoformat()},
-                                {"id": eq(schedule_id)})
 
 
 async def scheduler_tick(ctx) -> int:
@@ -961,7 +978,10 @@ async def scheduler_tick(ctx) -> int:
     stuck = await db.select("schedules", filters={"is_active": eq(True), "next_run_at": is_("null"),
                                                   "last_run_at": lt(stuck_before)}, limit=200)
     for s in [*new, *stuck]:
-        await db.update("schedules", {"next_run_at": next_for_row(s).isoformat()}, {"id": eq(s["id"])})
+        try:
+            await _plan_next(s)
+        except Exception:  # noqa: BLE001 - the database refused this one: the others still run
+            log.exception("planning schedule %s failed", s["id"])
 
     due = await db.rpc("claim_due_schedules", {"p_limit": 20}) or []
     await asyncio.gather(*(run_schedule(ctx, schedule_id=s["id"]) for s in due), return_exceptions=True)
@@ -970,25 +990,8 @@ async def scheduler_tick(ctx) -> int:
 
 # --------------------------------------------------------------------------- tracking
 async def refresh_product(ctx, *, product_id: str, ttl_s: int = 3600) -> None:
-    """Re-price every offer of a product (no agent_tasks rows: it isn't tied to a user search)."""
-    provs = await repo.providers_by_id()
-    offers = await db.select("offers", filters={"product_id": eq(product_id)})
-    specs = []
-    for o in offers:
-        p = provs.get(o["provider_id"])
-        if p:
-            specs.append(TaskSpec(task_type="price", provider=p, url=o["url"], product_id=product_id,
-                                  offer_id=o["id"], currency=o.get("currency") or "EUR",
-                                  session_key=f"refresh:{product_id}:{p['id']}",
-                                  context={"ttl_s": ttl_s, "last_price": o.get("price")}))
-
-    async def one(spec: TaskSpec) -> None:
-        data = await execute(spec)
-        if data:
-            await matching.apply_enrichment("price", data, product_id=product_id, offer_id=spec.offer_id,
-                                            writer=spec.context.get("read_by", SERVER))
-
-    await asyncio.gather(*(one(sp) for sp in specs), return_exceptions=True)
+    """Re-price every offer of a product."""
+    await price_check.read_offers(product_id, await db.select("offers", filters={"product_id": eq(product_id)}), ttl_s)
 
 
 async def tracker_tick(ctx) -> int:
@@ -1038,7 +1041,8 @@ async def _evaluate_alert(t: dict, product: dict, offers: list[dict]) -> int:
     kind = None
     if price is not None and target is not None and price <= target and (last is None or last > target):
         kind = "target_reached"
-    elif price is not None and last is not None and t["notify_any_drop"] and price < last * 0.97 and not recently:
+    elif price is not None and last is not None and t["notify_any_drop"] and not recently \
+            and price < last * price_check.DROP:
         kind = "price_drop"
     elif (t["notify_back_in_stock"] and in_stock_now and last is None and t.get("last_checked_at")
           and not recently):

@@ -107,7 +107,7 @@ async def test_a_bad_learned_name_stops_a_product_task(env):  # noqa: F811
 
 
 @pytest.mark.parametrize("product_id", ["p1", None])
-async def test_a_product_schedule_searches_without_hermes(fake, monkeypatch, product_id):  # noqa: F811
+async def test_a_product_schedule_never_searches(fake, monkeypatch, product_id):  # noqa: F811
     from app.core import orchestrator
     from app.workers import jobs
 
@@ -129,7 +129,7 @@ async def test_a_product_schedule_searches_without_hermes(fake, monkeypatch, pro
                                            "cron_expression": None}))[0]
     await jobs.run_schedule({}, schedule_id=row["id"])
     assert fake.t("schedule_runs")[0]["status"] == "completed", fake.t("schedule_runs")
-    assert fake.t("searches")[0]["query"] and bool(asked) is (product_id is None)
+    assert bool(fake.t("searches")) is bool(asked) is (product_id is None)
 
 
 def test_hermes_is_told_to_quote_links_it_reads():
@@ -321,4 +321,4 @@ async def test_schedule_text_is_never_sent_to_hermes(fake, monkeypatch, hermes_m
         await jobs.run_schedule({}, schedule_id=row["id"])
     except RuntimeError:
         pass
-    assert seen == [not hermes_model]
+    assert seen == ([] if product_id else [not hermes_model])  # a product is checked, its prompt is never read

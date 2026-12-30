@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime, timedelta
 
 from app.config import get_settings
 from app.core.http import client
-from app.db.postgrest import db, eq, in_
+from app.db.postgrest import DBError, db, eq, in_
 
 log = logging.getLogger(__name__)
 _providers_cache: tuple[float, list[dict]] | None = None
@@ -109,14 +109,30 @@ async def usage_today(user_id: str) -> dict:
     return row or {"searches": 0, "schedule_runs": 0, "tokens_used": 0}
 
 
-async def bump_usage(user_id: str, *, searches: int = 0, schedule_runs: int = 0, tokens: int = 0) -> None:
+async def bump_usage(user_id: str, *, searches: int = 0, tokens: int = 0) -> None:
     cur = await usage_today(user_id)
     await db.insert("user_daily_usage", {
         "user_id": user_id, "day": date.today().isoformat(),
         "searches": cur["searches"] + searches,
-        "schedule_runs": cur["schedule_runs"] + schedule_runs,
         "tokens_used": cur["tokens_used"] + tokens,
     }, upsert=True, on_conflict="user_id,day", returning=False)
+
+
+async def claim_schedule_run(user_id: str, limit: int) -> bool:
+    """Counts one scheduled run of this user today; False = the daily limit is reached. Deleted schedules count too."""
+    try:
+        return bool(await db.rpc("claim_schedule_run", {"p_user_id": user_id, "p_limit": limit}))
+    except DBError as e:
+        if e.status != 404:
+            raise
+    # migration 20261230000000 is not applied yet: the same, but runs at the same moment can be counted as one
+    used = (await usage_today(user_id))["schedule_runs"]
+    if used >= limit:
+        return False
+    await db.insert("user_daily_usage", {"user_id": user_id, "day": date.today().isoformat(),
+                                         "schedule_runs": used + 1},
+                    upsert=True, on_conflict="user_id,day", returning=False)
+    return True
 
 
 async def products_with_offers(product_ids: list[str]) -> tuple[list[dict], dict[str, list[dict]]]:

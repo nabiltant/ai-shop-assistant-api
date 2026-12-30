@@ -560,6 +560,41 @@ def offer_title(query: str) -> str:
     return p[0].upper() + p[1:] if p and p[0].islower() and not (len(p) > 1 and p[1].isupper()) else p
 
 
+_EVERY = re.compile(r"\b(?:every|each)\s+(?:morning|evening|night|week|"
+                    r"(?:|week|mon|tues|wednes|thurs|fri|satur|sun)day)\b|\bremind\s+me(?:\s+to)?\b|^\W*(?:daily|weekly)\b|\b(?:daily|weekly)\W*$"
+                    r"|\bat\s+\d{1,2}(?::\d{2}(?:\s*(?:am|pm|h)\b)?|\s*(?:am|pm|h)\b)", re.IGNORECASE)
+_ASK_ME = r"(?:(?:tell|notify|alert|inform|warn|ping|message|email|text)\s+me|let\s+me\s+know)"
+_IF = r"(?:if|whether|when(?:ever)?|once|as\s+soon\s+as)"
+_SAVED_TAIL = re.compile(rf"(?<=\w)[\s,;.!)-]*\b(?:(?:and|then|also|please)\s+)*{_ASK_ME}\b(?P<rest>.*)$",
+                         re.IGNORECASE | re.DOTALL)
+_SAVED_ASK = re.compile(rf"^\W*(?:please\s+)?{_ASK_ME}\s+{_IF}\s+", re.IGNORECASE)
+_SAVED_LEAD = re.compile(rf"^\W*(?:please\s+)?"
+                         rf"(?:check\s+(?:{_IF}\s+)?|(?:track|monitor|watch|follow)\s+(?=(?:the\s+)?price))?"
+                         r"(?:(?:the\s+)?(?:current\s+)?prices?\s+(?:of|for)\s+)?", re.IGNORECASE)
+_SAVED_DROPS = re.compile(r"\s+(?:drops?|falls?|goes\s+down|decreases?|changes?|"
+                          r"(?:is|gets)\s+(?:lower|cheaper|reduced))"
+                          r"(?=\s*(?:$|[.!]|under\b|below\b|to\b))", re.IGNORECASE)
+_DROPS_TO = re.compile(r"\b(?:to|at|hits|reaches)\s*(?=[€$£₹]?\s*\d)", re.IGNORECASE)
+
+
+def saved_request(prompt: str) -> str:
+    """The product words (and the price limit) of a saved check, without the order around them: "Check the price of a
+    salmon rod and tell me if it drops below 50 euros" -> "a salmon rod below 50 euros"."""
+    text = _EVERY.sub(" ", prompt).strip()
+    if text != prompt.strip():  # "every morning track ...": an order here, not "track pants"
+        text = re.sub(r"^\W*(?:track|monitor|watch|follow)\s+", "", text, flags=re.I)
+    if m := _SAVED_TAIL.search(text):
+        rest = _DROPS_TO.sub("under ", m["rest"])
+        limit = _BUDGET.search(rest)
+        keep = limit.group(0) if limit and _limits(limit.group(0))[1] is not None else ""
+        text = f"{text[:m.start()]} {keep}"
+    asked = _SAVED_ASK.sub("", text)
+    if asked != text:
+        text = _DROPS_TO.sub("under ", _SAVED_DROPS.sub(" ", asked))
+    text = " ".join(_SAVED_LEAD.sub("", text).split())
+    return text if re.search(r"\w", text) else prompt
+
+
 def _schedule_draft(text: str, query: str) -> ScheduleDraft:
     low = text.lower()
     days = [d for name, d in _DAYS.items() if name in low]
@@ -618,12 +653,12 @@ def is_sentence(text: str, sig: "Signals | None" = None) -> bool:
             and sum(1 for w in words if w in _TALK_PRONOUNS | _TALK_MARKERS) >= 2)
 
 
-def rule_based(message: str, default_currency: str = "EUR") -> Intent:
+def rule_based(message: str, default_currency: str = "EUR", fix_typos: bool = True) -> Intent:
     """chat | research | schedule from the rules (the LLM-free path). `mode` is filled for research intents."""
-    return set_mode(_vet(_rule_based(message, default_currency), message))
+    return set_mode(_vet(_rule_based(message, default_currency), message, fix_typos))
 
 
-def _vet(intent: Intent, message: str) -> Intent:
+def _vet(intent: Intent, message: str, fix_typos: bool = True) -> Intent:
     """Smart product check on a rule-based research intent (app/core/product_lexicon.py): non-products ("girls")
     and discovery requests ("latest and best products") become chat (the chat turn then asks / suggests), and the
     query becomes the extracted product phrase ("I want only gtx 1060 ti GPU" -> "gtx 1060 ti gpu")."""
@@ -632,7 +667,7 @@ def _vet(intent: Intent, message: str) -> Intent:
     from app.core import product_lexicon as lex
 
     try:
-        an = lex.analyze(message, intent.language or "en")
+        an = lex.analyze(message, intent.language or "en", fix_typos=fix_typos)
     except Exception:  # noqa: BLE001 - the vetting must never break the chat
         log.exception("product vetting failed")
         return intent
@@ -707,13 +742,13 @@ def _rule_based(message: str, default_currency: str = "EUR") -> Intent:
     return chat()
 
 
-def _llm_safety_net(intent: Intent, message: str) -> Intent:
+def _llm_safety_net(intent: Intent, message: str, fix_typos: bool = True) -> Intent:
     """The LLM's research query is checked like a rule-based one: people / abstract words are never researched and
     country words / wrappers do not stay in the product phrase."""
     from app.core import product_lexicon as lex
 
     try:
-        ex = lex.extract_product(intent.query, language="en")
+        ex = lex.extract_product(intent.query, language="en", fix_typos=fix_typos)
     except Exception:  # noqa: BLE001
         return intent
     if ex.verdict == "no":
@@ -726,10 +761,11 @@ def _llm_safety_net(intent: Intent, message: str) -> Intent:
 
 async def parse(message: str, *, history: list[dict] | None = None, currency: str = "EUR",
                 country: str | None = None, context: "ConversationContext | None" = None,
-                use_llm: bool = True) -> Intent:
+                use_llm: bool = True, fix_typos: bool = True) -> Intent:
     """chat | research | schedule | answer. With a conversation `context` (previous research + results),
     follow-ups are understood: refinements become a research intent with followup.type == "refine",
-    questions about the results become kind "answer" (see app/core/followup.py)."""
+    questions about the results become kind "answer" (see app/core/followup.py). `fix_typos` False: a saved text runs
+    with nobody to say "I did not mean that", so no word is changed ("Salmon" is not the brand Salomon)."""
     from app.core import followup
 
     s = get_settings()
@@ -773,11 +809,11 @@ async def parse(message: str, *, history: list[dict] | None = None, currency: st
             if intent.kind == "schedule" and intent.schedule is None:
                 intent.kind = "research"
             if intent.kind == "research" and not intent.followup:
-                intent = _llm_safety_net(intent, message)
+                intent = _llm_safety_net(intent, message, fix_typos)
             return set_mode(intent)
         except Exception as e:  # noqa: BLE001 - always fall back, never fail the chat
             log.warning("LLM intent parsing failed, using rules: %s", e)
-    intent = followup.detect(message, context) or rule_based(message, currency)
+    intent = followup.detect(message, context) or rule_based(message, currency, fix_typos)
     intent.country = country
     set_mode(intent)
     if intent.language is None:

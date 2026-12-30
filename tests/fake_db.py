@@ -46,6 +46,11 @@ def _now() -> str:
 
 def _match(row: dict, filters: dict[str, str]) -> bool:
     for col, expr in (filters or {}).items():
+        if col == "or":  # "(a.is.null,a.lt."x")"
+            parts = [p.split(".", 1) for p in expr.strip("()").split(",")]
+            if not any(_match(row, {c: e.replace('"', "")}) for c, e in parts):
+                return False
+            continue
         op, _, val = expr.partition(".")
         cur = row.get(col)
         if "->>" in col:  # a key of a jsonb column
@@ -140,4 +145,13 @@ class FakeDB:
         self.tables[table] = [r for r in self.t(table) if not _match(r, filters)]
 
     async def rpc(self, fn, args=None):
+        if fn == "claim_schedule_run":
+            key = {"user_id": args["p_user_id"], "day": datetime.now(UTC).date().isoformat()}
+            row = next((r for r in self.t("user_daily_usage") if all(r[k] == v for k, v in key.items())), None)
+            if row is None:
+                row = (await self.insert("user_daily_usage", key)) and self.t("user_daily_usage")[-1]
+            if row["schedule_runs"] >= args["p_limit"]:
+                return False
+            row["schedule_runs"] += 1
+            return True
         return []

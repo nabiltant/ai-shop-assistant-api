@@ -1,28 +1,39 @@
-"""Next-run computation for schedules. days_of_week uses 0=Sunday..6=Saturday (same as the DB)."""
+"""Next-run computation and limits for schedules. days_of_week uses 0=Sunday..6=Saturday (same as the DB)."""
 
+import re
 from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import croniter
 
+# runs of all schedules of one user per UTC day, cron and "run now" together. The free plan has 3 active schedules of at
+# most one run per hour (72), so no allowed schedule is ever stopped.
+RUNS_PER_DAY = 80
+RUNS_PER_DAY_PAID = 300
+RUN_NOW_COOLDOWN_S = 300  # "run now" of one schedule, counted from its last run
+RUN_MAX_S = 600  # a run that is "running" for longer died with its worker (arq job_timeout)
+
+
+def runs_per_day(plan: str | None) -> int:
+    return RUNS_PER_DAY if (plan or "free") == "free" else RUNS_PER_DAY_PAID
+
 
 def validate_schedule(frequency: str, days_of_week: list[int], cron_expression: str | None, timezone: str) -> None:
     try:
         ZoneInfo(timezone)
-    except (ZoneInfoNotFoundError, ValueError) as e:
+    except (ZoneInfoNotFoundError, ValueError, OSError) as e:  # OSError: "America" is a folder
         raise ValueError(f"unknown timezone '{timezone}'") from e
     if any(d not in range(7) for d in days_of_week):
         raise ValueError("days_of_week must be integers 0 (Sunday) .. 6 (Saturday)")
     if frequency == "weekly" and not days_of_week:
         raise ValueError("weekly schedules need at least one day in days_of_week")
     if frequency == "custom":
-        if not cron_expression or not croniter.is_valid(cron_expression):
+        fields = (cron_expression or "").split()
+        if len(fields) != 5 or not croniter.is_valid(cron_expression):
             raise ValueError("custom schedules need a valid 5-field cron_expression")
-        # Guard against abuse: at most once per hour
-        it = croniter(cron_expression, datetime(2026, 1, 1))
-        a, b = it.get_next(datetime), it.get_next(datetime)
-        if (b - a) < timedelta(hours=1):
+        if not re.fullmatch(r"\d{1,2}", fields[0]):  # one fixed minute = at most once per hour
             raise ValueError("custom schedules can run at most once per hour")
+        croniter(cron_expression, datetime(2026, 1, 1)).get_next(datetime)  # ValueError: it never runs (30 February)
 
 
 def _as_time(t: time | str) -> time:

@@ -106,6 +106,7 @@ class ConversationContext:
     # words that came from a photo or a shop page can be in this conversation (a photo was sent, or an old search with
     # such words is asked again)
     untrusted_words: bool = False
+    price_checked: bool = False  # a scheduled price check wrote a shop title here (app/workers/price_check.py)
     store_limit: dict = field(default_factory=dict)  # {stores, store_ids} of the search when the user named stores
     loaded: bool = True  # False = loading failed half-way: what the history holds is not known
 
@@ -121,9 +122,10 @@ class ConversationContext:
     @property
     def has_shop_text(self) -> bool:
         """Text of shop pages (titles, brands, specs ...) may be in this conversation: a search was run in it, so its
-        results, comparisons and every later answer can hold some. The same goes for words read from a photo. Never sent
-        to Hermes (Settings.llm_is_hermes)."""
-        return bool(not self.loaded or self.untrusted_words or self.search or self.results or self.last_compare
+        results, comparisons and every later answer can hold some. The same goes for a price check and for words read
+        from a photo. Never sent to Hermes (Settings.llm_is_hermes)."""
+        return bool(not self.loaded or self.untrusted_words or self.price_checked or self.search or self.results
+                    or self.last_compare
                     or any(h.get("type") == "search_answer" or h.get("search_id") for h in self.history))
 
     def prices(self) -> list[float]:
@@ -256,6 +258,10 @@ async def load(conversation_id: str, *, current: str | None = None, history_limi
         if not ctx.untrusted_words and len(msgs) >= 40:  # an older one
             ctx.untrusted_words = bool(await db.select("messages", columns="id", limit=1, filters={
                 "conversation_id": eq(conversation_id), "metadata->>image": eq(True)}))
+        ctx.price_checked = any((m.get("metadata") or {}).get("type") == "price_check" for m in msgs)
+        if not ctx.price_checked and len(msgs) >= 40:
+            ctx.price_checked = bool(await db.select("messages", columns="id", limit=1, filters={
+                "conversation_id": eq(conversation_id), "metadata->>type": eq("price_check")}))
         complete = [m for m in msgs if m.get("status") == "complete" and m.get("content")]
         hist = list(reversed(complete[:history_limit]))
         if current is not None:  # the message being answered right now
