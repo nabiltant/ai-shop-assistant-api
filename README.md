@@ -37,12 +37,12 @@ A request body over 32 KB gets 413 before the login is checked. Only `/v1/chat` 
 |---|---|---|
 | POST | `/v1/chat` | `{message?, conversation_id?, image?: {data: <base64>, mime}}` (a message or a photo is needed) → `202 {conversation_id, user_message_id, assistant_message_id}` (text is never rate-limited). Errors have one easy sentence in `detail`: 413 photo over 2 MB · 422 bad photo / empty request · 429 too many photos · 503 photo search off (see "Photo search"). The assistant row always gets `created_at` = user row + 1 ms, so sorting by `created_at` never shows the reply above the message |
 | POST | `/v1/messages/{id}/research` | answer a research offer: `{accept: bool}` → `202 {conversation_id, assistant_message_id, search_id \| null}`. 404 not your pending offer · 409 already answered · 429 `daily search limit reached` (free plan, on accept only) |
-| POST | `/v1/messages/{id}/schedule` | answer a schedule proposal: `{accept: bool}` → `200 {schedule_id \| null}` (accept creates the schedule, computes `next_run_at`; 402 free plan limit) |
+| POST | `/v1/messages/{id}/schedule` | answer a schedule proposal: `{accept: bool}` → `200 {schedule_id \| null}` (accept creates the schedule, computes `next_run_at`; 402 when 4 are active already) |
 | POST | `/v1/searches/{id}/cancel` | stop a running search |
 | POST | `/v1/products/{id}/refresh` | re-price all offers (pull-to-refresh) |
-| POST | `/v1/schedules` | create a scheduled prompt (validates, computes `next_run_at`) |
-| PATCH | `/v1/schedules/{id}` | edit / pause |
-| POST | `/v1/schedules/{id}/run-now` | test a schedule; 429 + `Retry-After` while it runs, within 5 minutes of its last run, or when the runs of the day are used up (80 free, 300 paid) |
+| POST | `/v1/schedules` | create a scheduled prompt (validates, computes `next_run_at`); 402 with a text for the user when 4 are active already, on every plan |
+| PATCH | `/v1/schedules/{id}` | edit / pause / resume (402 as above) |
+| POST | `/v1/schedules/{id}/run-now` | test a schedule; 429 + `Retry-After` while it runs, within 5 minutes of its last run, or when the 10 runs of the UTC day are used up (cron and run now together) |
 | POST | `/v1/admin/bootstrap` | `X-Admin-Key`: Hermes learns api-anything ops for every store (one-time setup) |
 | POST | `/v1/admin/providers/{id}/learn` | `X-Admin-Key`: learn / repair one store |
 | GET | `/v1/admin/stats` | `X-Admin-Key`: executor mix (cache / api_anything / hermes), latency, tokens |

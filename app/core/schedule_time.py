@@ -6,16 +6,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import croniter
 
-# runs of all schedules of one user per UTC day, cron and "run now" together. The free plan has 3 active schedules of at
-# most one run per hour (72), so no allowed schedule is ever stopped.
-RUNS_PER_DAY = 80
-RUNS_PER_DAY_PAID = 300
+# Cost limits, the same for every plan. Not settings: the database has the same 4 (migration 20261231000000).
+MAX_ACTIVE_SCHEDULES = 4
+RUNS_PER_DAY = 10  # runs of all schedules of one user per UTC day, cron and "run now" together
 RUN_NOW_COOLDOWN_S = 300  # "run now" of one schedule, counted from its last run
 RUN_MAX_S = 600  # a run that is "running" for longer died with its worker (arq job_timeout)
-
-
-def runs_per_day(plan: str | None) -> int:
-    return RUNS_PER_DAY if (plan or "free") == "free" else RUNS_PER_DAY_PAID
 
 
 def validate_schedule(frequency: str, days_of_week: list[int], cron_expression: str | None, timezone: str) -> None:

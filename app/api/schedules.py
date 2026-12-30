@@ -1,18 +1,19 @@
+from collections.abc import Awaitable
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from app.config import get_settings
 from app.core.schedule_time import (
+    MAX_ACTIVE_SCHEDULES,
     RUN_MAX_S,
     RUN_NOW_COOLDOWN_S,
+    RUNS_PER_DAY,
     next_for_row,
-    runs_per_day,
     validate_schedule,
 )
 from app.core.schemas import ScheduleCreate, ScheduleUpdate
 from app.db import repo
-from app.db.postgrest import db, eq, gte, in_
+from app.db.postgrest import DBError, db, eq, gte, in_
 from app.deps import CurrentUser, current_user
 from app.workers.queue import enqueue
 
@@ -33,22 +34,35 @@ async def _owned(schedule_id: str, user_id: str) -> dict:
     return row
 
 
-async def _check_plan(user_id: str) -> None:
-    """402 when the free plan has no room for one more active schedule."""
-    profile = await repo.get_profile(user_id)
-    if profile.get("plan", "free") == "free":
-        existing = await db.select("schedules", columns="id", filters={"user_id": eq(user_id),
-                                                                         "is_active": eq(True)})
-        if len(existing) >= get_settings().free_max_schedules:
-            raise HTTPException(status.HTTP_402_PAYMENT_REQUIRED, "free plan schedule limit reached")
+def _full() -> HTTPException:
+    return HTTPException(status.HTTP_402_PAYMENT_REQUIRED,  # the app shows it as it is
+                         f"You can have {MAX_ACTIVE_SCHEDULES} scheduled checks. Delete or pause one first.")
+
+
+async def _check_room(user_id: str) -> None:
+    """402 when the user has no room for one more active schedule."""
+    active = await db.select("schedules", columns="id", filters={"user_id": eq(user_id), "is_active": eq(True)})
+    if len(active) >= MAX_ACTIVE_SCHEDULES:
+        raise _full()
+
+
+async def _write(call: Awaitable[list[dict]]) -> dict:
+    """The database checks the limit again: two requests at the same moment can both pass `_check_room`."""
+    try:
+        return (await call)[0]
+    except DBError as e:
+        if "PT402" in e.body:
+            raise _full() from e
+        raise
 
 
 async def insert_schedule(user_id: str, body: ScheduleCreate) -> dict:
-    """Plan limit check + next_run_at + insert. Shared by POST /v1/schedules and the chat schedule confirmation."""
-    await _check_plan(user_id)
+    """Limit check + next_run_at + insert. Shared by POST /v1/schedules and the chat schedule confirmation."""
+    if body.is_active:
+        await _check_room(user_id)
     row = _row(body.model_dump()) | {"user_id": user_id}
     row["next_run_at"] = next_for_row(row).isoformat() if body.is_active else None
-    return (await db.insert("schedules", row))[0]
+    return await _write(db.insert("schedules", row))
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -67,9 +81,9 @@ async def update_schedule(schedule_id: str, body: ScheduleUpdate, user: CurrentU
     except ValueError as e:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(e)) from e
     if merged["is_active"] and not current["is_active"]:  # resumed: the same limit as a new one
-        await _check_plan(user.id)
+        await _check_room(user.id)
     changes["next_run_at"] = next_for_row(merged).isoformat() if merged["is_active"] else None
-    return (await db.update("schedules", changes, {"id": eq(schedule_id)}, returning=True))[0]
+    return await _write(db.update("schedules", changes, {"id": eq(schedule_id)}, returning=True))
 
 
 def _too_soon(detail: str, retry_after: int) -> HTTPException:
@@ -82,10 +96,10 @@ async def run_now(schedule_id: str, user: CurrentUser = Depends(current_user)) -
     runs of today are used up."""
     await _owned(schedule_id, user.id)
     now = datetime.now(UTC)
-    plan = (await repo.get_profile(user.id)).get("plan")
-    if (await repo.usage_today(user.id))["schedule_runs"] >= runs_per_day(plan):
+    if (await repo.usage_today(user.id))["schedule_runs"] >= RUNS_PER_DAY:
         midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-        raise _too_soon("You have used all your checks for today. Try again tomorrow.", (midnight - now).seconds)
+        raise _too_soon(f"You have used all {RUNS_PER_DAY} checks for today. Try again tomorrow.",
+                        (midnight - now).seconds)
     if await db.select("schedule_runs", columns="id", limit=1, filters={
             "schedule_id": eq(schedule_id), "status": in_(["queued", "running"]),
             "created_at": gte((now - timedelta(seconds=RUN_MAX_S)).isoformat())}):

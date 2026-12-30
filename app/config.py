@@ -97,7 +97,6 @@ class Settings(BaseSettings):
 
     # Limits
     free_searches_per_day: int = 20
-    free_max_schedules: int = 3
     # re-price tracked products every 15 min and send price alerts (may use Hermes tokens)
     price_tracking: bool = False
 

@@ -32,7 +32,7 @@ from app.core import intent as intent_mod
 from app.core import lang as lang_mod
 from app.core import product_lexicon as lex
 from app.core.orchestrator import run_search
-from app.core.schedule_time import next_for_row, runs_per_day
+from app.core.schedule_time import RUNS_PER_DAY, next_for_row
 from app.core.schemas import FollowUp, Intent, Location, clean_images
 from app.db import repo
 from app.db.postgrest import db, eq, gte, in_, is_, lt
@@ -896,11 +896,10 @@ async def run_schedule(ctx, *, schedule_id: str, manual: bool = False) -> None:
     if not schedule:
         return
     try:
-        profile = await repo.get_profile(schedule["user_id"])
-        if await repo.claim_schedule_run(schedule["user_id"], runs_per_day(profile.get("plan"))):
-            await _run_schedule(schedule, profile)
+        if await repo.claim_schedule_run(schedule["user_id"], RUNS_PER_DAY):
+            await _run_schedule(schedule, await repo.get_profile(schedule["user_id"]))
         else:
-            log.warning("schedule %s skipped: daily limit of the user reached", schedule_id)
+            log.info("schedule %s skipped: daily limit of the user reached", schedule_id)
     finally:
         if not manual:
             fresh = await db.select_one("schedules", filters={"id": eq(schedule_id)})
