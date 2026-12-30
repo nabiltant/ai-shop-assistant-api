@@ -3,6 +3,8 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 
+from app.db.postgrest import DBError
+
 UNIQUE = {
     "push_tokens": ("token",),
     "products": ("fingerprint",),
@@ -12,6 +14,9 @@ UNIQUE = {
     "provider_operations": ("provider_id", "task_type", "operation"),
     "provider_markets": ("provider_id", "country"),
     "country_onboarding": ("country",),
+}
+UNIQUE_WHERE = {  # partial unique indexes: name, columns, condition
+    "support_messages": ("support_messages_one_report", ("user_id", "message_id"), {"kind": "eq.report"}),
 }
 DEFAULTS = {
     "products": lambda: {"images": [], "specs": {}, "pros": [], "cons": [], "rating": None, "review_count": None,
@@ -93,6 +98,12 @@ class FakeDB:
         out = []
         for row in rows if isinstance(rows, list) else [rows]:
             row = dict(row)
+            if table in UNIQUE_WHERE:
+                index, cols, where = UNIQUE_WHERE[table]
+                if _match(row, where) and any(_match(r, where) and all(r.get(c) == row.get(c) for c in cols)
+                                              for r in self.t(table)):
+                    raise DBError(409, f'{{"code":"23505","message":"violates unique constraint \\"{index}\\""}}',
+                                  f"insert {table}")
             keys = UNIQUE.get(table)
             existing = None
             if keys:

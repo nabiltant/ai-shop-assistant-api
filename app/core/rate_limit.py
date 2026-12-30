@@ -1,14 +1,19 @@
-"""Requests per minute per client address, for the endpoints that need no login. The counters live in this process (the
-stack runs one API process); with more replicas every replica counts for itself."""
+"""Requests per minute (and support messages per day) per client address, for the endpoints that need no login.
+The counters live in this process (one API process runs); with more replicas every replica counts for itself."""
 
 import ipaddress
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from fastapi import HTTPException, Request, status
 
 from app.config import get_settings
 
-MAX_CLIENTS = 50_000  # more addresses than this in one minute share one counter
+SUPPORT_PER_MINUTE = 10  # every support message is saved, so the limit is much lower
+SUPPORT_GUEST_PER_DAY = 5  # saved support messages per address without a login, in any 24 hours
+DAY = 86_400
+MAX_CLIENTS = 50_000  # more addresses than this in one minute (or day) share one counter
 
 # https://www.cloudflare.com/ips/ (checked 2026-12-24)
 _CLOUDFLARE = [ipaddress.ip_network(n) for n in (
@@ -19,12 +24,14 @@ _CLOUDFLARE = [ipaddress.ip_network(n) for n in (
 
 _minute = -1
 _counts: dict[str, int] = {}
+_guest_sent: dict[str, list[float]] = {}  # address -> times of its support messages in the last 24 hours
 
 
 def reset() -> None:
     global _minute
     _minute = -1
     _counts.clear()
+    _guest_sent.clear()
 
 
 def _ip(text: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -52,17 +59,55 @@ def client_key(request: Request) -> str:
     return str(ipaddress.ip_network(f"{ip}/64", strict=False)) if ip.version == 6 else str(ip)
 
 
-async def limit_public(request: Request) -> None:
-    """Dependency: 429 when this client made more than PUBLIC_RATE_PER_MINUTE requests in the current minute."""
+def _count(request: Request, limit: int, group: str = "") -> None:
+    """429 when this client made more than `limit` requests in the current minute; every group counts for itself."""
     global _minute
     now = time.time()
     if int(now // 60) != _minute:
         _minute = int(now // 60)
         _counts.clear()
-    key = client_key(request)
+    key = group + client_key(request)
     if key not in _counts and len(_counts) >= MAX_CLIENTS:
-        key = "others"
+        key = group + "others"
     _counts[key] = _counts.get(key, 0) + 1
-    if _counts[key] > get_settings().public_rate_per_minute:
+    if _counts[key] > limit:
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "too many requests, try again in a minute",
                             headers={"Retry-After": str(60 - int(now % 60))})
+
+
+async def limit_public(request: Request) -> None:
+    """Dependency: at most PUBLIC_RATE_PER_MINUTE requests per client."""
+    _count(request, get_settings().public_rate_per_minute)
+
+
+async def limit_support(request: Request) -> None:
+    """Dependency: at most SUPPORT_PER_MINUTE requests per client, counted apart from the other public endpoints."""
+    _count(request, SUPPORT_PER_MINUTE, "support:")
+
+
+def daily_limit(retry_after: float) -> HTTPException:
+    return HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "too many messages today, try again later",
+                         headers={"Retry-After": str(max(1, int(retry_after)))})
+
+
+@contextmanager
+def guest_support_day(request: Request) -> Iterator[None]:
+    """Takes one of the SUPPORT_GUEST_PER_DAY messages of this address (429 when none is left) and gives it back when
+    the message is not saved."""
+    now = time.time()
+    for key, times in list(_guest_sent.items()):
+        times[:] = [t for t in times if t > now - DAY]
+        if not times:
+            del _guest_sent[key]
+    key = client_key(request)
+    if key not in _guest_sent and len(_guest_sent) >= MAX_CLIENTS:
+        key = "others"
+    sent = _guest_sent.setdefault(key, [])
+    if len(sent) >= SUPPORT_GUEST_PER_DAY:
+        raise daily_limit(sent[0] + DAY - now)
+    sent.append(now)
+    try:
+        yield
+    except BaseException:
+        sent.remove(now)
+        raise

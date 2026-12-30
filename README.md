@@ -30,6 +30,9 @@ and use `src/lib/api.ts`.
 
 ## Endpoints
 
+A request body over 32 KB gets 413 before the login is checked. Only `/v1/chat` (a photo) and
+`/v1/device/jobs/{id}/result` (a page, 8 MB, read after the login check) may be bigger.
+
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/v1/chat` | `{message?, conversation_id?, image?: {data: <base64>, mime}}` (a message or a photo is needed) → `202 {conversation_id, user_message_id, assistant_message_id}` (text is never rate-limited). Errors have one easy sentence in `detail`: 413 photo over 2 MB · 422 bad photo / empty request · 429 too many photos · 503 photo search off (see "Photo search"). The assistant row always gets `created_at` = user row + 1 ms, so sorting by `created_at` never shows the reply above the message |
@@ -46,7 +49,8 @@ and use `src/lib/api.ts`.
 | GET | `/v1/go?url=<offer url>` | JWT. `{"url": <link for the user's country>, "country": "MA" \| null}` (see "Links per country") |
 | DELETE | `/v1/account` | Login needed. Deletes the account and all its data. 204 · 502 Supabase refused |
 | GET | `/privacy`, `/support`, `/email/{confirmation,recovery}.html` | No login. Store pages and the Supabase Auth email templates |
-| POST | `/v1/push/register` | Login optional. `{token, platform, country, timezone, deals}`: saves the phone for push (guest without login). 204 · 422 bad token · 429. Needs migration `20261227000000` |
+| POST | `/v1/push/register` | Login optional. `{token, platform, country, timezone, deals}`: saves the phone for push (guest without login). 204 · 413 over 32 KB · 422 bad token · 429. Needs migration `20261227000000` |
+| POST | `/v1/support` | Login optional. `{kind: contact \| report, reason, message, email, message_id}`: a message to the developer, or a reported AI answer (login needed). 204 · 401 · 404 not your answer · 413 over 32 KB · 422 (a guest must give an email) · 429 with `Retry-After` (10 requests per minute per address; in any 24 hours: 20 messages per user, 5 per guest address, 200 for all guests together). Reporting the same answer again gives 204 and saves nothing. Read them in Studio, table `support_messages`. Needs migration `20261229000000` |
 | GET | `/v1/public/features` | No login. `{"image_search": bool}`: which optional parts are on |
 | GET | `/v1/public/products?country=MA&q=&page=1` | No login. `{items, page, page_size: 12, has_more}` (see "Public products"). 422 bad `country` / `q` / `page` · 429 too many requests |
 | GET | `/v1/public/products/{id}?country=MA` | No login. One product with its offers. 404 unknown or not shown in this country |
@@ -218,7 +222,7 @@ app/
     intent.py        intent: chat | research | schedule | answer (rule-based classifier, the fallback)
     store_names.py   stores the user names in a message
     photo_search.py  a photo -> a product phrase (one Hermes call), limits
-    body_limit.py    refuses a too big chat request early
+    body_limit.py    refuses a too big request early (32 KB; chat has room for a photo)
     smalltalk.py     rule-based small talk + user memory (name, country, likes), steers back to shopping
     lang.py          rough language detection for rule-based replies + country names
     regions.py       which stores a user gets (country -> ordered store regions)

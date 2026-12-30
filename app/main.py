@@ -8,10 +8,24 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api import account, admin, chat, device, health, links, messages, pages, public, push, schedules, searches
+from app.api import (
+    account,
+    admin,
+    chat,
+    device,
+    health,
+    links,
+    messages,
+    pages,
+    public,
+    push,
+    schedules,
+    searches,
+    support,
+)
 from app.config import get_settings
 from app.core import fx, photo_search
-from app.core.body_limit import ChatBodyLimit
+from app.core.body_limit import BodyLimit
 from app.core.http import close_all
 from app.db.postgrest import DBError
 from app.workers import queue
@@ -46,7 +60,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="AI Shop Assistant API", version="0.1.0", lifespan=lifespan)
 
-app.add_middleware(ChatBodyLimit)  # before CORS: its answers get the CORS headers too
+app.add_middleware(BodyLimit)  # before CORS: its answers get the CORS headers too
 
 _settings = get_settings()
 if _settings.cors_origins:
@@ -89,5 +103,6 @@ app.include_router(links.router)
 app.include_router(public.router)
 app.include_router(device.router)
 app.include_router(push.router)
+app.include_router(support.router)
 app.include_router(account.router)
 app.include_router(pages.router)
